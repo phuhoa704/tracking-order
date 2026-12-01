@@ -1,0 +1,21 @@
+{
+  "name": "tracking-order",
+  "private": true,
+  "packageManager": "pnpm@11.15.1",
+  "scripts": {
+    "dev": "turbo run dev",
+    "build": "turbo run build",
+    "lint": "turbo run lint",
+    "typecheck": "turbo run typecheck",
+    "db:generate": "pnpm --filter @oms/database db:generate",
+    "db:push": "pnpm --filter @oms/database db:push",
+    "db:migrate": "pnpm --filter @oms/database db:migrate",
+    "db:seed": "pnpm --filter @oms/database db:seed",
+    "infra:up": "docker compose up -d",
+    "infra:down": "docker compose down"
+  },
+  "devDependencies": {
+    "turbo": "^2.5.0",
+    "typescript": "^5.8.0"
+  }
+}

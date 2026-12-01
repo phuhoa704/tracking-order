@@ -1,0 +1,146 @@
+'use client';
+
+import { useCallback, useEffect, useState } from 'react';
+import { SalesChannel } from '@oms/shared';
+import { apiClient } from '@/lib/api';
+
+export function useChannels(onDataChanged: () => void, onToast: (msg: string) => void) {
+  const [channels, setChannels] = useState<any[]>([]);
+  const [syncLogs, setSyncLogs] = useState<any[]>([]);
+  const [webhookEvents, setWebhookEvents] = useState<any[]>([]);
+  const [busy, setBusy] = useState<string | null>(null);
+
+  const loadChannels = useCallback(async () => {
+    try {
+      const [chRes, logRes] = await Promise.all([
+        apiClient.get<any[]>('/channels'),
+        apiClient.get<{ syncLogs: any[]; webhookEvents: any[] }>('/channels/logs'),
+      ]);
+      setChannels(chRes.data);
+      setSyncLogs(logRes.data.syncLogs);
+      setWebhookEvents(logRes.data.webhookEvents);
+      return chRes.data;
+    } catch (err: any) {
+      onToast(err.message || 'Failed to load channels');
+      return [];
+    }
+  }, [onToast]);
+
+  useEffect(() => {
+    loadChannels();
+  }, [loadChannels]);
+
+  const connectStore = useCallback(
+    async (channel: SalesChannel, shopId: string, shopName: string) => {
+      setBusy('connect');
+      try {
+        await apiClient.post('/channels/connect', {
+          channel,
+          shopId: shopId.trim(),
+          shopName: shopName.trim(),
+          isSandbox: true,
+        });
+        onToast('Marketplace store connected (Sandbox)');
+        await loadChannels();
+        return true;
+      } catch (err: any) {
+        onToast(err.message || 'Connect failed');
+        return false;
+      } finally {
+        setBusy(null);
+      }
+    },
+    [loadChannels, onToast],
+  );
+
+  const triggerChannelAction = useCallback(
+    async (connId: string, action: 'sync-orders' | 'push-inventory' | 'simulate-webhook') => {
+      setBusy(`${connId}:${action}`);
+      try {
+        await apiClient.post(`/channels/${connId}/${action}`);
+        const labels = {
+          'sync-orders': 'Order sync job queued in BullMQ',
+          'push-inventory': 'Inventory push job queued in BullMQ',
+          'simulate-webhook': 'Simulated webhook queued & processing',
+        };
+        onToast(labels[action]);
+        setTimeout(() => {
+          loadChannels();
+          onDataChanged();
+        }, 900);
+      } catch (err: any) {
+        onToast(err.message || 'Action failed');
+      } finally {
+        setBusy(null);
+      }
+    },
+    [loadChannels, onDataChanged, onToast],
+  );
+
+  const mapSku = useCallback(
+    async (connId: string, variantId: string, externalItemId: string, externalSku: string) => {
+      setBusy('map-sku');
+      try {
+        await apiClient.post(`/channels/${connId}/listings`, {
+          variantId,
+          externalItemId: externalItemId.trim(),
+          externalSku: externalSku.trim(),
+        });
+        onToast('SKU mapping saved');
+        await loadChannels();
+        return true;
+      } catch (err: any) {
+        onToast(err.message || 'Failed to map SKU');
+        return false;
+      } finally {
+        setBusy(null);
+      }
+    },
+    [loadChannels, onToast],
+  );
+
+  const deleteMapping = useCallback(
+    async (listingId: string) => {
+      setBusy(listingId);
+      try {
+        await apiClient.delete(`/channels/listings/${listingId}`);
+        onToast('SKU mapping removed');
+        await loadChannels();
+      } catch (err: any) {
+        onToast(err.message || 'Delete failed');
+      } finally {
+        setBusy(null);
+      }
+    },
+    [loadChannels, onToast],
+  );
+
+  const retrySyncLog = useCallback(
+    async (logId: string) => {
+      setBusy(logId);
+      try {
+        await apiClient.post(`/channels/logs/${logId}/retry`);
+        onToast('Retry job queued');
+        setTimeout(loadChannels, 800);
+      } catch (err: any) {
+        onToast(err.message || 'Retry failed');
+      } finally {
+        setBusy(null);
+      }
+    },
+    [loadChannels, onToast],
+  );
+
+  return {
+    channels,
+    syncLogs,
+    webhookEvents,
+    busy,
+    loadChannels,
+    connectStore,
+    triggerChannelAction,
+    mapSku,
+    deleteMapping,
+    retrySyncLog,
+  };
+}

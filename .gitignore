@@ -1,0 +1,9 @@
+node_modules/
+.turbo/
+.next/
+dist/
+.env
+.env.local
+*.log
+coverage/
+.DS_Store

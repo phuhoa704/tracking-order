@@ -1,0 +1,567 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  OWNER
+  MANAGER
+  ORDER_STAFF
+  WAREHOUSE_STAFF
+  ACCOUNTANT
+}
+
+enum SalesChannel {
+  MANUAL
+  FACEBOOK
+  ZALO
+  SHOPEE
+  TIKTOK_SHOP
+  LAZADA
+  POS
+}
+
+enum OrderStatus {
+  NEW
+  CONFIRMED
+  PACKING
+  READY_TO_SHIP
+  SHIPPING
+  DELIVERED
+  DELIVERY_FAILED
+  RETURNING
+  RETURNED
+  CANCELLED
+}
+
+enum PaymentMethod {
+  COD
+  BANK_TRANSFER
+  PREPAID
+}
+
+enum PaymentStatus {
+  UNPAID
+  PAID
+  COD_PENDING
+  COD_SETTLED
+  REFUNDED
+}
+
+enum StockMovementType {
+  ADJUSTMENT
+  RESERVE
+  RELEASE
+  DEDUCT
+  RESTOCK
+  TRANSFER
+}
+
+model Organization {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  phone     String?
+  address   String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  memberships        Membership[]
+  warehouses         Warehouse[]
+  products           Product[]
+  customers          Customer[]
+  orders             Order[]
+  channelConnections ChannelConnection[]
+  carrierConnections CarrierConnection[]
+  shipments          Shipment[]
+  codReconciliations CodReconciliation[]
+  notificationLogs   NotificationLog[]
+  syncJobLogs        SyncJobLog[]
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  fullName     String
+  phone        String?
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  memberships Membership[]
+}
+
+model Membership {
+  id             String   @id @default(cuid())
+  userId         String
+  organizationId String
+  role           Role     @default(ORDER_STAFF)
+  createdAt      DateTime @default(now())
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, organizationId])
+  @@index([organizationId])
+}
+
+model Warehouse {
+  id             String   @id @default(cuid())
+  organizationId String
+  name           String
+  code           String
+  address        String?
+  provinceCode   String?
+  districtCode   String?
+  wardCode       String?
+  isDefault      Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization    Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  inventoryLevels InventoryLevel[]
+  stockMovements  StockMovement[]
+  orders          Order[]
+
+  @@unique([organizationId, code])
+  @@index([organizationId])
+}
+
+model Product {
+  id             String   @id @default(cuid())
+  organizationId String
+  name           String
+  description    String?
+  category       String?
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  variants     ProductVariant[]
+
+  @@index([organizationId])
+}
+
+model ProductVariant {
+  id          String   @id @default(cuid())
+  productId   String
+  sku         String
+  name        String
+  barcode     String?
+  costPrice   Int      @default(0) // VND integer
+  sellPrice   Int      @default(0) // VND integer
+  weightGrams Int      @default(200)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  product         Product          @relation(fields: [productId], references: [id], onDelete: Cascade)
+  inventoryLevels InventoryLevel[]
+  stockMovements  StockMovement[]
+  orderItems      OrderItem[]
+  channelListings ChannelListing[]
+
+  @@unique([productId, sku])
+  @@index([sku])
+}
+
+model InventoryLevel {
+  id          String   @id @default(cuid())
+  warehouseId String
+  variantId   String
+  onHand      Int      @default(0)
+  reserved    Int      @default(0)
+  updatedAt   DateTime @updatedAt
+
+  warehouse Warehouse      @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  variant   ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+
+  @@unique([warehouseId, variantId])
+  @@index([variantId])
+}
+
+model StockMovement {
+  id          String            @id @default(cuid())
+  warehouseId String
+  variantId   String
+  type        StockMovementType
+  quantity    Int
+  referenceId String?
+  note        String?
+  createdAt   DateTime          @default(now())
+
+  warehouse Warehouse      @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  variant   ProductVariant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+
+  @@index([warehouseId, variantId])
+  @@index([referenceId])
+}
+
+model VnLocation {
+  code       String  @id
+  name       String
+  type       String  // PROVINCE | DISTRICT | WARD
+  parentCode String?
+  ghnId      Int?
+  ghtkName   String?
+
+  @@index([type, parentCode])
+}
+
+model Customer {
+  id             String   @id @default(cuid())
+  organizationId String
+  fullName       String
+  phone          String
+  email          String?
+  address        String?
+  provinceCode   String?
+  districtCode   String?
+  wardCode       String?
+  totalOrders    Int      @default(0)
+  returnedOrders Int      @default(0)
+  riskFlag       Boolean  @default(false)
+  note           String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  orders       Order[]
+
+  @@unique([organizationId, phone])
+  @@index([organizationId])
+}
+
+model Order {
+  id               String        @id @default(cuid())
+  organizationId   String
+  warehouseId      String
+  customerId       String?
+  orderCode        String
+  externalOrderId  String?
+  channel          SalesChannel  @default(MANUAL)
+  status           OrderStatus   @default(NEW)
+  paymentMethod    PaymentMethod @default(COD)
+  paymentStatus    PaymentStatus @default(COD_PENDING)
+  recipientName    String
+  recipientPhone   String
+  shippingAddress  String
+  provinceCode     String?
+  provinceName     String?
+  districtCode     String?
+  districtName     String?
+  wardCode         String?
+  wardName         String?
+  subtotalAmount   Int           @default(0) // VND
+  shippingFee      Int           @default(0) // VND
+  discountAmount   Int           @default(0) // VND
+  totalAmount      Int           @default(0) // VND
+  codAmount        Int           @default(0) // VND
+  carrierCode      String?       // GHN | GHTK | VTP | SELF
+  trackingNumber   String?
+  customerNote     String?
+  internalNote     String?
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  organization  Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  warehouse     Warehouse            @relation(fields: [warehouseId], references: [id])
+  customer      Customer?            @relation(fields: [customerId], references: [id])
+  items               OrderItem[]
+  statusHistory       OrderStatusHistory[]
+  shipments           Shipment[]
+  reconciliationItems CodReconciliationItem[]
+
+  @@unique([organizationId, orderCode])
+  @@index([organizationId, status])
+  @@index([organizationId, channel])
+  @@index([recipientPhone])
+}
+
+model OrderItem {
+  id          String @id @default(cuid())
+  orderId     String
+  variantId   String
+  sku         String
+  productName String
+  variantName String
+  quantity    Int
+  unitPrice   Int    // VND
+  totalPrice  Int    // VND
+
+  order   Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  variant ProductVariant @relation(fields: [variantId], references: [id])
+
+  @@index([orderId])
+}
+
+model OrderStatusHistory {
+  id        String       @id @default(cuid())
+  orderId   String
+  fromState OrderStatus?
+  toState   OrderStatus
+  note      String?
+  changedBy String?
+  createdAt DateTime     @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId])
+}
+
+enum ConnectionStatus {
+  CONNECTED
+  EXPIRED
+  DISCONNECTED
+}
+
+enum WebhookStatus {
+  PENDING
+  PROCESSED
+  FAILED
+  IGNORED
+}
+
+enum SyncJobStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+model ChannelConnection {
+  id              String           @id @default(cuid())
+  organizationId  String
+  channel         SalesChannel
+  shopId          String
+  shopName        String
+  isSandbox       Boolean          @default(true)
+  status          ConnectionStatus @default(CONNECTED)
+  accessTokenEnc  String?
+  refreshTokenEnc String?
+  tokenExpiresAt  DateTime?
+  lastSyncedAt    DateTime?
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  organization Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  listings     ChannelListing[]
+  syncJobLogs  SyncJobLog[]
+
+  @@unique([organizationId, channel, shopId])
+  @@index([organizationId])
+}
+
+model ChannelListing {
+  id                  String   @id @default(cuid())
+  channelConnectionId String
+  variantId           String
+  externalItemId      String
+  externalModelId     String?
+  externalSku         String
+  externalName        String?
+  lastPushedStock     Int?
+  lastPushedAt        DateTime?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  channelConnection ChannelConnection @relation(fields: [channelConnectionId], references: [id], onDelete: Cascade)
+  variant           ProductVariant    @relation(fields: [variantId], references: [id], onDelete: Cascade)
+
+  @@unique([channelConnectionId, externalSku])
+  @@index([variantId])
+}
+
+model WebhookEvent {
+  id              String        @id @default(cuid())
+  provider        SalesChannel
+  externalEventId String
+  shopId          String?
+  eventType       String
+  payload         Json
+  status          WebhookStatus @default(PENDING)
+  errorMessage    String?
+  attempts        Int           @default(0)
+  processedAt     DateTime?
+  createdAt       DateTime      @default(now())
+
+  @@unique([provider, externalEventId])
+  @@index([status, createdAt])
+}
+
+model SyncJobLog {
+  id                  String        @id @default(cuid())
+  organizationId      String
+  channelConnectionId String?
+  jobType             String        // SYNC_ORDERS | PUSH_INVENTORY | PROCESS_WEBHOOK
+  status              SyncJobStatus @default(QUEUED)
+  summary             String?
+  errorMessage        String?
+  payload             Json?
+  startedAt           DateTime?
+  finishedAt          DateTime?
+  createdAt           DateTime      @default(now())
+
+  organization      Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  channelConnection ChannelConnection? @relation(fields: [channelConnectionId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, createdAt])
+}
+
+enum CarrierCode {
+  GHN
+  GHTK
+  VTP
+  SELF
+}
+
+enum ShipmentStatus {
+  CREATED
+  PICKING
+  PICKED
+  IN_TRANSIT
+  DELIVERING
+  DELIVERED
+  DELIVERY_FAILED
+  RETURNING
+  RETURNED
+  CANCELLED
+}
+
+model CarrierConnection {
+  id             String           @id @default(cuid())
+  organizationId String
+  carrier        CarrierCode
+  accountName    String
+  shopId         String?
+  apiTokenEnc    String?
+  isSandbox      Boolean          @default(true)
+  status         ConnectionStatus @default(CONNECTED)
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, carrier])
+  @@index([organizationId])
+}
+
+model Shipment {
+  id             String         @id @default(cuid())
+  organizationId String
+  orderId        String
+  carrier        CarrierCode
+  trackingNumber String
+  status         ShipmentStatus @default(CREATED)
+  shippingFee    Int            @default(0) // VND
+  codAmount      Int            @default(0) // VND
+  weightGrams    Int            @default(500)
+  serviceName    String?
+  labelUrl       String?
+  rawResponse    Json?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  organization Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  order        Order           @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  events       ShipmentEvent[]
+
+  @@unique([carrier, trackingNumber])
+  @@index([organizationId, createdAt])
+  @@index([orderId])
+}
+
+model ShipmentEvent {
+  id          String         @id @default(cuid())
+  shipmentId  String
+  status      ShipmentStatus
+  description String
+  location    String?
+  occurredAt  DateTime       @default(now())
+
+  shipment Shipment @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+
+  @@index([shipmentId, occurredAt])
+}
+
+enum ReconciliationStatus {
+  DRAFT
+  COMPLETED
+}
+
+enum ReconciliationMatchStatus {
+  MATCHED
+  DISCREPANCY
+  UNMATCHED
+}
+
+model CodReconciliation {
+  id               String               @id @default(cuid())
+  organizationId   String
+  carrier          CarrierCode
+  referenceCode    String
+  fileName         String?
+  status           ReconciliationStatus @default(DRAFT)
+  totalExpectedCod Int                  @default(0) // VND
+  totalActualCod   Int                  @default(0) // VND
+  totalShippingFee Int                  @default(0) // VND
+  totalDiscrepancy Int                  @default(0) // VND (actual - expected)
+  matchedCount     Int                  @default(0)
+  discrepancyCount Int                  @default(0)
+  settledAt        DateTime?
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
+
+  organization Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  items        CodReconciliationItem[]
+
+  @@unique([organizationId, referenceCode])
+  @@index([organizationId, createdAt])
+}
+
+model CodReconciliationItem {
+  id               String                    @id @default(cuid())
+  reconciliationId String
+  orderId          String?
+  trackingNumber   String
+  expectedCod      Int                       @default(0)
+  actualCod        Int                       @default(0)
+  shippingFee      Int                       @default(0)
+  discrepancy      Int                       @default(0)
+  matchStatus      ReconciliationMatchStatus @default(UNMATCHED)
+  note             String?
+
+  reconciliation CodReconciliation @relation(fields: [reconciliationId], references: [id], onDelete: Cascade)
+  order          Order?            @relation(fields: [orderId], references: [id], onDelete: SetNull)
+
+  @@index([reconciliationId])
+  @@index([trackingNumber])
+}
+
+model NotificationLog {
+  id             String   @id @default(cuid())
+  organizationId String
+  orderId        String?
+  channel        String   @default("ZALO_ZNS") // ZALO_ZNS | EMAIL | TELEGRAM
+  templateCode   String   // ORDER_CONFIRMED | ORDER_SHIPPING | ORDER_DELIVERED
+  recipientPhone String
+  recipientName  String?
+  messagePreview String
+  status         String   @default("SENT") // SENT | FAILED
+  isSandbox      Boolean  @default(true)
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, createdAt])
+}
+
+
+
+

@@ -1,0 +1,13 @@
+packages:
+  - "apps/*"
+  - "packages/*"
+
+allowBuilds:
+  "@prisma/client": true
+  "@prisma/engines": true
+  "prisma": true
+  "esbuild": true
+  "@swc/core": true
+  "@parcel/watcher": false
+  "@scarf/scarf": false
+  "msgpackr-extract": false

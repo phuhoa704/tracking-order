@@ -1,0 +1,353 @@
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Headers,
+  HttpCode,
+  Param,
+  Post,
+  UnauthorizedException,
+  UseGuards,
+} from '@nestjs/common';
+import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { IsBoolean, IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
+import { ConnectionStatus, SalesChannel, WebhookStatus } from '@oms/database';
+import { PrismaService } from '../prisma/prisma.module';
+import { AuthUser, CurrentUser, JwtAuthGuard } from '../auth/auth.decorators';
+import { CryptoService } from './crypto.service';
+import { ChannelSyncService } from './channel-sync.service';
+
+class ConnectChannelDto {
+  @IsEnum(SalesChannel)
+  channel!: SalesChannel;
+
+  @IsString()
+  @IsNotEmpty()
+  shopId!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  shopName!: string;
+
+  @IsOptional()
+  @IsString()
+  authCode?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  isSandbox?: boolean;
+}
+
+class CreateListingMappingDto {
+  @IsString()
+  @IsNotEmpty()
+  variantId!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  externalItemId!: string;
+
+  @IsOptional()
+  @IsString()
+  externalModelId?: string;
+
+  @IsString()
+  @IsNotEmpty()
+  externalSku!: string;
+
+  @IsOptional()
+  @IsString()
+  externalName?: string;
+}
+
+@ApiTags('Channels & Sync')
+@ApiBearerAuth()
+@UseGuards(JwtAuthGuard)
+@Controller('channels')
+export class ChannelsController {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly crypto: CryptoService,
+    private readonly syncService: ChannelSyncService,
+  ) {}
+
+  @Get()
+  list(@CurrentUser() user: AuthUser) {
+    return this.prisma.channelConnection.findMany({
+      where: { organizationId: user.organizationId },
+      include: {
+        _count: { select: { listings: true } },
+        listings: {
+          include: {
+            variant: { include: { product: { select: { name: true } } } },
+          },
+          orderBy: { createdAt: 'desc' },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  @Post('connect')
+  async connect(@CurrentUser() user: AuthUser, @Body() dto: ConnectChannelDto) {
+    const adapter = this.syncService.getAdapter(dto.channel);
+    const tokenResult = await adapter.exchangeAuthCode(dto.authCode || 'sandbox_code', dto.shopId);
+
+    return this.prisma.channelConnection.upsert({
+      where: {
+        organizationId_channel_shopId: {
+          organizationId: user.organizationId,
+          channel: dto.channel,
+          shopId: dto.shopId,
+        },
+      },
+      update: {
+        shopName: dto.shopName,
+        isSandbox: dto.isSandbox ?? true,
+        status: ConnectionStatus.CONNECTED,
+        accessTokenEnc: this.crypto.encrypt(tokenResult.accessToken),
+        refreshTokenEnc: this.crypto.encrypt(tokenResult.refreshToken),
+        tokenExpiresAt: tokenResult.expiresAt,
+      },
+      create: {
+        organizationId: user.organizationId,
+        channel: dto.channel,
+        shopId: dto.shopId,
+        shopName: dto.shopName,
+        isSandbox: dto.isSandbox ?? true,
+        status: ConnectionStatus.CONNECTED,
+        accessTokenEnc: this.crypto.encrypt(tokenResult.accessToken),
+        refreshTokenEnc: this.crypto.encrypt(tokenResult.refreshToken),
+        tokenExpiresAt: tokenResult.expiresAt,
+      },
+    });
+  }
+
+  @Post(':id/listings')
+  async mapListing(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Body() dto: CreateListingMappingDto,
+  ) {
+    const conn = await this.prisma.channelConnection.findFirst({
+      where: { id, organizationId: user.organizationId },
+    });
+    if (!conn) throw new BadRequestException('Channel connection not found');
+
+    return this.prisma.channelListing.upsert({
+      where: {
+        channelConnectionId_externalSku: {
+          channelConnectionId: id,
+          externalSku: dto.externalSku.trim().toUpperCase(),
+        },
+      },
+      update: {
+        variantId: dto.variantId,
+        externalItemId: dto.externalItemId,
+        externalModelId: dto.externalModelId,
+        externalName: dto.externalName,
+      },
+      create: {
+        channelConnectionId: id,
+        variantId: dto.variantId,
+        externalItemId: dto.externalItemId,
+        externalModelId: dto.externalModelId,
+        externalSku: dto.externalSku.trim().toUpperCase(),
+        externalName: dto.externalName,
+      },
+    });
+  }
+
+  @Delete('listings/:listingId')
+  async removeListing(@CurrentUser() user: AuthUser, @Param('listingId') listingId: string) {
+    const listing = await this.prisma.channelListing.findFirst({
+      where: { id: listingId, channelConnection: { organizationId: user.organizationId } },
+    });
+    if (!listing) throw new BadRequestException('Listing mapping not found');
+    await this.prisma.channelListing.delete({ where: { id: listingId } });
+    return { deleted: true };
+  }
+
+  @Post(':id/sync-orders')
+  async syncOrders(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    const conn = await this.prisma.channelConnection.findFirst({
+      where: { id, organizationId: user.organizationId },
+    });
+    if (!conn) throw new BadRequestException('Channel connection not found');
+    return this.syncService.enqueueOrderSync(user.organizationId, id);
+  }
+
+  @Post(':id/push-inventory')
+  async pushInventory(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    const conn = await this.prisma.channelConnection.findFirst({
+      where: { id, organizationId: user.organizationId },
+    });
+    if (!conn) throw new BadRequestException('Channel connection not found');
+    return this.syncService.enqueueInventoryPush(user.organizationId, id);
+  }
+
+  @Post(':id/simulate-webhook')
+  async simulateWebhook(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    const conn = await this.prisma.channelConnection.findFirst({
+      where: { id, organizationId: user.organizationId },
+      include: { listings: { take: 1 } },
+    });
+    if (!conn) throw new BadRequestException('Channel connection not found');
+
+    const rand = Math.floor(10000 + Math.random() * 89999);
+    const sku = conn.listings[0]?.externalSku || 'TEE-BLK-M';
+    const externalEventId = `SIM-${conn.channel}-${Date.now()}-${rand}`;
+
+    const payload =
+      conn.channel === SalesChannel.SHOPEE
+        ? {
+            event_id: externalEventId,
+            shop_id: conn.shopId,
+            data: {
+              ordersn: `SPW${rand}`,
+              status: 'READY_TO_SHIP',
+              cod: true,
+              recipient_name: 'Võ Hoàng Yến (Webhook)',
+              recipient_phone: `093${Math.floor(1000000 + Math.random() * 8999999)}`,
+              shipping_address: '72 Lê Thánh Tôn',
+              province: 'TP. Hồ Chí Minh',
+              district: 'Quận 1',
+              ward: 'Phường Bến Nghé',
+              shipping_fee: 22000,
+              carrier_code: 'SPX',
+              tracking_number: `SPXVN${rand}`,
+              items: [{ sku, quantity: 1, unit_price: 289000 }],
+            },
+          }
+        : {
+            event_id: externalEventId,
+            shop_id: conn.shopId,
+            data: {
+              order_id: `TTW${rand}`,
+              order_status: 'AWAITING_SHIPMENT',
+              payment_method: 'COD',
+              recipient_name: 'Đặng Quốc Bảo (Webhook)',
+              recipient_phone: `097${Math.floor(1000000 + Math.random() * 8999999)}`,
+              shipping_address: '19 Hàng Bạc',
+              province: 'TP. Hà Nội',
+              district: 'Quận Hoàn Kiếm',
+              ward: 'Phường Hàng Bạc',
+              shipping_fee: 28000,
+              carrier_code: 'JNT',
+              tracking_number: `JNTVN${rand}`,
+              items: [{ sku, quantity: 1, unit_price: 245000 }],
+            },
+          };
+
+    const event = await this.prisma.webhookEvent.create({
+      data: {
+        provider: conn.channel,
+        externalEventId,
+        shopId: conn.shopId,
+        eventType: 'ORDER_STATUS_UPDATE',
+        payload,
+        status: WebhookStatus.PENDING,
+      },
+    });
+
+    await this.syncService.enqueueWebhookProcessing(event.id);
+    return { queued: true, webhookEventId: event.id, externalEventId };
+  }
+
+  @Get('logs')
+  async logs(@CurrentUser() user: AuthUser) {
+    const [syncLogs, webhookEvents] = await Promise.all([
+      this.prisma.syncJobLog.findMany({
+        where: { organizationId: user.organizationId },
+        include: { channelConnection: { select: { shopName: true, channel: true } } },
+        orderBy: { createdAt: 'desc' },
+        take: 30,
+      }),
+      this.prisma.webhookEvent.findMany({
+        orderBy: { createdAt: 'desc' },
+        take: 20,
+      }),
+    ]);
+
+    return { syncLogs, webhookEvents };
+  }
+
+  @Post('logs/:id/retry')
+  async retryLog(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    const log = await this.prisma.syncJobLog.findFirst({
+      where: { id, organizationId: user.organizationId },
+    });
+    if (!log) throw new BadRequestException('Sync log not found');
+
+    if (log.jobType === 'SYNC_ORDERS' && log.channelConnectionId) {
+      return this.syncService.enqueueOrderSync(user.organizationId, log.channelConnectionId);
+    }
+    if (log.jobType === 'PUSH_INVENTORY') {
+      return this.syncService.enqueueInventoryPush(user.organizationId, log.channelConnectionId ?? undefined);
+    }
+    throw new BadRequestException('Job type is not retryable from this endpoint');
+  }
+}
+
+@ApiTags('Webhooks (Public)')
+@Controller('webhooks')
+export class WebhooksController {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly syncService: ChannelSyncService,
+  ) {}
+
+  @Post('shopee')
+  @HttpCode(200)
+  async receiveShopee(@Body() body: any, @Headers('authorization') signature?: string) {
+    return this.handleWebhook(SalesChannel.SHOPEE, body, signature);
+  }
+
+  @Post('tiktok')
+  @HttpCode(200)
+  async receiveTikTok(@Body() body: any, @Headers('x-tts-signature') signature?: string) {
+    return this.handleWebhook(SalesChannel.TIKTOK_SHOP, body, signature);
+  }
+
+  @Post('lazada')
+  @HttpCode(200)
+  async receiveLazada(@Body() body: any, @Headers('authorization') signature?: string) {
+    return this.handleWebhook(SalesChannel.LAZADA, body, signature);
+  }
+
+  private async handleWebhook(provider: SalesChannel, body: any, signature?: string) {
+    const adapter = this.syncService.getAdapter(provider);
+    if (!adapter.verifyWebhookSignature(JSON.stringify(body), signature)) {
+      throw new UnauthorizedException('Invalid webhook signature');
+    }
+
+    const externalEventId = String(
+      body?.event_id || body?.msg_id || body?.data?.ordersn || body?.data?.order_id || Date.now(),
+    );
+    const shopId = body?.shop_id ? String(body.shop_id) : undefined;
+
+    // Idempotent deduplication via unique (provider, externalEventId)
+    const existing = await this.prisma.webhookEvent.findUnique({
+      where: { provider_externalEventId: { provider, externalEventId } },
+    });
+    if (existing) {
+      return { ok: true, deduplicated: true, webhookEventId: existing.id };
+    }
+
+    const event = await this.prisma.webhookEvent.create({
+      data: {
+        provider,
+        externalEventId,
+        shopId,
+        eventType: String(body?.type || body?.code || 'ORDER_EVENT'),
+        payload: body,
+        status: WebhookStatus.PENDING,
+      },
+    });
+
+    await this.syncService.enqueueWebhookProcessing(event.id);
+    return { ok: true, deduplicated: false, webhookEventId: event.id };
+  }
+}
