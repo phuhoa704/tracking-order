@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   Body,
+  ConflictException,
   Controller,
   Delete,
   Get,
@@ -8,16 +9,19 @@ import {
   HttpCode,
   Param,
   Post,
+  RawBodyRequest,
+  Req,
   UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import type { Request } from 'express';
 import { IsBoolean, IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
 import { ConnectionStatus, SalesChannel, WebhookStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { AuthUser, CurrentUser, JwtAuthGuard } from '../auth/auth.decorators';
 import { CryptoService } from './crypto.service';
-import { ChannelSyncService } from './channel-sync.service';
+import { ChannelSyncService, SIMULATED_CONNECTION_KEY } from './channel-sync.service';
 
 class ConnectChannelDto {
   @IsEnum(SalesChannel)
@@ -92,6 +96,18 @@ export class ChannelsController {
 
   @Post('connect')
   async connect(@CurrentUser() user: AuthUser, @Body() dto: ConnectChannelDto) {
+    const heldElsewhere = await this.prisma.channelConnection.findFirst({
+      where: {
+        channel: dto.channel,
+        shopId: dto.shopId,
+        organizationId: { not: user.organizationId },
+      },
+      select: { id: true },
+    });
+    if (heldElsewhere) {
+      throw new ConflictException('This shop is already connected by another organization');
+    }
+
     const adapter = this.syncService.getAdapter(dto.channel);
     const tokenResult = await adapter.exchangeAuthCode(dto.authCode || 'sandbox_code', dto.shopId);
 
@@ -195,6 +211,9 @@ export class ChannelsController {
       include: { listings: { take: 1 } },
     });
     if (!conn) throw new BadRequestException('Channel connection not found');
+    if (!conn.isSandbox) {
+      throw new BadRequestException('Simulated webhooks are only available for sandbox connections');
+    }
 
     const rand = Math.floor(10000 + Math.random() * 89999);
     const sku = conn.listings[0]?.externalSku || 'TEE-BLK-M';
@@ -205,6 +224,7 @@ export class ChannelsController {
         ? {
             event_id: externalEventId,
             shop_id: conn.shopId,
+            [SIMULATED_CONNECTION_KEY]: conn.id,
             data: {
               ordersn: `SPW${rand}`,
               status: 'READY_TO_SHIP',
@@ -224,6 +244,7 @@ export class ChannelsController {
         : {
             event_id: externalEventId,
             shop_id: conn.shopId,
+            [SIMULATED_CONNECTION_KEY]: conn.id,
             data: {
               order_id: `TTW${rand}`,
               order_status: 'AWAITING_SHIPMENT',
@@ -258,6 +279,11 @@ export class ChannelsController {
 
   @Get('logs')
   async logs(@CurrentUser() user: AuthUser) {
+    const connections = await this.prisma.channelConnection.findMany({
+      where: { organizationId: user.organizationId },
+      select: { channel: true, shopId: true },
+    });
+
     const [syncLogs, webhookEvents] = await Promise.all([
       this.prisma.syncJobLog.findMany({
         where: { organizationId: user.organizationId },
@@ -265,10 +291,13 @@ export class ChannelsController {
         orderBy: { createdAt: 'desc' },
         take: 30,
       }),
-      this.prisma.webhookEvent.findMany({
-        orderBy: { createdAt: 'desc' },
-        take: 20,
-      }),
+      connections.length === 0
+        ? Promise.resolve([])
+        : this.prisma.webhookEvent.findMany({
+            where: { OR: connections.map((c) => ({ provider: c.channel, shopId: c.shopId })) },
+            orderBy: { createdAt: 'desc' },
+            take: 20,
+          }),
     ]);
 
     return { syncLogs, webhookEvents };
@@ -301,25 +330,43 @@ export class WebhooksController {
 
   @Post('shopee')
   @HttpCode(200)
-  async receiveShopee(@Body() body: any, @Headers('authorization') signature?: string) {
-    return this.handleWebhook(SalesChannel.SHOPEE, body, signature);
+  async receiveShopee(
+    @Req() req: RawBodyRequest<Request>,
+    @Body() body: any,
+    @Headers('authorization') signature?: string,
+  ) {
+    return this.handleWebhook(SalesChannel.SHOPEE, req, body, signature);
   }
 
   @Post('tiktok')
   @HttpCode(200)
-  async receiveTikTok(@Body() body: any, @Headers('x-tts-signature') signature?: string) {
-    return this.handleWebhook(SalesChannel.TIKTOK_SHOP, body, signature);
+  async receiveTikTok(
+    @Req() req: RawBodyRequest<Request>,
+    @Body() body: any,
+    @Headers('x-tts-signature') signature?: string,
+  ) {
+    return this.handleWebhook(SalesChannel.TIKTOK_SHOP, req, body, signature);
   }
 
   @Post('lazada')
   @HttpCode(200)
-  async receiveLazada(@Body() body: any, @Headers('authorization') signature?: string) {
-    return this.handleWebhook(SalesChannel.LAZADA, body, signature);
+  async receiveLazada(
+    @Req() req: RawBodyRequest<Request>,
+    @Body() body: any,
+    @Headers('authorization') signature?: string,
+  ) {
+    return this.handleWebhook(SalesChannel.LAZADA, req, body, signature);
   }
 
-  private async handleWebhook(provider: SalesChannel, body: any, signature?: string) {
+  private async handleWebhook(
+    provider: SalesChannel,
+    req: RawBodyRequest<Request>,
+    body: any,
+    signature?: string,
+  ) {
     const adapter = this.syncService.getAdapter(provider);
-    if (!adapter.verifyWebhookSignature(JSON.stringify(body), signature)) {
+    const rawBody = req.rawBody?.toString('utf8') ?? '';
+    if (!adapter.verifyWebhookSignature(rawBody, signature)) {
       throw new UnauthorizedException('Invalid webhook signature');
     }
 

@@ -17,6 +17,7 @@ import { TikTokShopAdapter } from './adapters/tiktok.adapter';
 import { LazadaAdapter } from './adapters/lazada.adapter';
 
 export const CHANNEL_SYNC_QUEUE = 'channel-sync';
+export const SIMULATED_CONNECTION_KEY = 'simulatedConnectionId';
 
 @Injectable()
 export class ChannelSyncService {
@@ -230,14 +231,32 @@ export class ChannelSyncService {
         return;
       }
 
-      const conn = event.shopId
-        ? await this.prisma.channelConnection.findFirst({
-            where: { channel: event.provider, shopId: event.shopId },
-          })
-        : await this.prisma.channelConnection.findFirst({ where: { channel: event.provider } });
+      const payload = event.payload as Record<string, unknown> | null;
+      const simulatedConnectionId = payload?.[SIMULATED_CONNECTION_KEY];
+      const conn = !event.shopId
+        ? null
+        : typeof simulatedConnectionId === 'string'
+          ? await this.prisma.channelConnection.findFirst({
+              where: { id: simulatedConnectionId, channel: event.provider, shopId: event.shopId },
+            })
+          : await this.prisma.channelConnection.findFirst({
+              where: { channel: event.provider, shopId: event.shopId },
+              orderBy: { createdAt: 'asc' },
+            });
 
       if (!conn) {
-        throw new Error(`No connected ${event.provider} store matches shopId=${event.shopId}`);
+        await this.prisma.webhookEvent.update({
+          where: { id: event.id },
+          data: {
+            status: WebhookStatus.IGNORED,
+            errorMessage: event.shopId
+              ? `No connected ${event.provider} shop ${event.shopId}`
+              : 'Webhook has no shop id',
+            processedAt: new Date(),
+            attempts: { increment: 1 },
+          },
+        });
+        return;
       }
 
       const created = await this.ingestNormalizedOrder(conn.organizationId, conn.id, normalized);

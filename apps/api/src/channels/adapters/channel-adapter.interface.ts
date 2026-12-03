@@ -53,6 +53,6 @@ export interface IChannelAdapter {
     items: StockPushItem[],
     isSandbox: boolean,
   ): Promise<{ updated: number; mode: 'LIVE' | 'SANDBOX' }>;
-  verifyWebhookSignature(rawBody: string, signatureHeader: string | undefined, url?: string): boolean;
+  verifyWebhookSignature(rawBody: string, signatureHeader: string | undefined): boolean;
   normalizeWebhookPayload(payload: any): NormalizedExternalOrder | null;
 }
