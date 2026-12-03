@@ -1,6 +1,6 @@
 import axios, { AxiosError } from 'axios';
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api';
+const API_BASE = '/api';
 const TOKEN_KEY = 'vietoms_access_token';
 
 export function getToken(): string | null {

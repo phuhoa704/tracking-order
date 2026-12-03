@@ -1,0 +1,145 @@
+{
+  "language": "English",
+  "codeLanguage": "English",
+  "commands": {
+    "lint": "",
+    "typecheck": "pnpm --filter @oms/shared --filter @oms/database exec tsc -p tsconfig.json && pnpm exec turbo run typecheck --only",
+    "test": "pnpm --filter @oms/api test",
+    "testFiles": "pnpm --filter @oms/api exec jest {files}",
+    "e2e": "",
+    "e2eFiles": "node .harness/e2e.mjs -c {sprintDir}/e2e/playwright.config.ts {files}",
+    "e2eKeepFiles": "",
+    "regression": "",
+    "dev": "",
+    "devStop": "",
+    "build": "pnpm build",
+    "worktreeSetup": ""
+  },
+  "check": {
+    "required": [
+      "typecheck",
+      "test"
+    ],
+    "extra": []
+  },
+  "dev": {
+    "url": "http://localhost:3030",
+    "port": 3030,
+    "readyPath": "/dashboard",
+    "external": true,
+    "account": "Seeded admin user from packages/database/prisma/seed.ts (pnpm db:seed); email and password are in that file"
+  },
+  "design": {
+    "assetsDir": "apps/web/public/images",
+    "theme": "default",
+    "themes": [
+      {
+        "name": "default",
+        "path": "apps/web/src/app/globals.css",
+        "parent": "",
+        "preview": ""
+      }
+    ],
+    "noSource": "ask"
+  },
+  "tests": {
+    "keep": [
+      "apps/api/src/**/*.spec.ts"
+    ],
+    "e2eDir": "",
+    "component": "",
+    "regression": "shared",
+    "regressionCovers": [
+      "unit",
+      "e2e"
+    ],
+    "failPattern": ""
+  },
+  "stack": {
+    "name": "",
+    "tag": "",
+    "features": [],
+    "version": "",
+    "root": "",
+    "webroot": "",
+    "cli": ""
+  },
+  "parallel": {
+    "max": 1,
+    "serial": [
+      "package.json",
+      "pnpm-lock.yaml",
+      "pnpm-workspace.yaml",
+      "turbo.json",
+      "apps/*/package.json",
+      "packages/*/package.json",
+      "apps/web/src/app/layout.tsx",
+      "apps/web/src/app/(oms)/layout.tsx",
+      "apps/api/src/app.module.ts",
+      "packages/database/prisma/schema.prisma"
+    ]
+  },
+  "paths": {
+    "sensitive": [
+      "apps/api/src/auth/**",
+      "**/*auth*",
+      "**/*permission*",
+      "**/*guard*",
+      "**/*crypt*",
+      "**/*token*",
+      "apps/api/src/channels/**",
+      "apps/web/src/app/api/**",
+      ".env*"
+    ],
+    "schema": [
+      "packages/database/prisma/**"
+    ],
+    "api": [
+      "apps/api/src/**/*.controller.ts",
+      "apps/api/src/**/dto/**",
+      "apps/web/src/app/api/**",
+      "apps/web/src/lib/api.ts",
+      "packages/shared/src/**"
+    ],
+    "shared": [
+      "packages/shared/src/**",
+      "packages/database/src/**",
+      "apps/web/src/lib/**",
+      "apps/web/src/hooks/**",
+      "apps/web/src/components/**",
+      "apps/web/src/i18n/**",
+      "apps/web/messages/**"
+    ],
+    "generated": [
+      "apps/web/tsconfig.tsbuildinfo",
+      "apps/web/next-env.d.ts"
+    ],
+    "owned": [
+      "**"
+    ],
+    "vendored": [],
+    "patched": []
+  },
+  "budget": {
+    "lines": 400,
+    "files": 15,
+    "modules": 3
+  },
+  "limits": {
+    "designMdLines": 200,
+    "componentLines": 160,
+    "ruleLines": 70,
+    "gotchas": 40,
+    "sprintTasks": 12
+  },
+  "rounds": {
+    "max": 3
+  },
+  "approval": "auto",
+  "pixel": {
+    "tolerancePx": 1,
+    "diff": true,
+    "maxDiffRatio": 0.02,
+    "maxBlobPx": 24
+  }
+}
