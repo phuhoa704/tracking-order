@@ -152,7 +152,13 @@
     "summaryError": "Summary / Error",
     "retry": "Retry",
     "allStores": "All Connected Stores",
-    "noLogs": "No sync jobs yet. Click \"Sync Orders\", \"Push Stock\", or \"Simulate Webhook\" above."
+    "noLogs": "No sync jobs yet. Click \"Sync Orders\", \"Push Stock\", or \"Simulate Webhook\" above.",
+    "connectShopee": "Connect Shopee shop",
+    "shopeeConnecting": "Connecting your Shopee shop…",
+    "shopeeConnected": "Shopee shop {name} connected",
+    "shopeeCallbackFailed": "Could not connect the Shopee shop",
+    "shopeeCallbackMissing": "Shopee did not return an authorization code and shop. Start again from Channels.",
+    "backToChannels": "Back to Channels"
   },
   "fulfillment": {
     "pendingTitle": "Pending Waybill Creation",
