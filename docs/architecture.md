@@ -38,7 +38,15 @@ None.
 ## Main data flow
 Browser -> Next.js `/api/*` proxy -> NestJS (`/api`, JWT) -> Prisma -> Postgres. Marketplace and carrier webhooks (`/webhooks/*`) and sync jobs update orders, stock and shipments; sync work runs through BullMQ. Without marketplace credentials the adapters run in sandbox/mock mode (`.env.example`).
 
+## Marketplace live mode
+- Shopee: `SHOPEE_ENV` (test | live) picks the Open Platform host; Partner ID/Key come only from the deployment .env; shop access/refresh tokens are stored encrypted (`crypto.service.ts`, AES-256-GCM). Live mode requires a real `ENCRYPTION_KEY`.
+- OAuth: the API issues the authorize URL with a one-time state kept in Redis (bound to organization and user); Shopee redirects to the web page `/channels/callback/shopee`, which posts code, shop id and state to the API.
+- Tokens are refreshed by a scheduled BullMQ job before expiry; a failed refresh marks the connection EXPIRED.
+- Orders arrive by scheduled polling per live shop (docs/adr/001-marketplace-polling-first.md); webhooks are a fast path through the same idempotent ingest.
+- Webhooks: the API is created with `rawBody: true`; signatures are checked on `req.rawBody`; events are routed by channel + shop id only.
+- Marketplace API details are unverified until checked against the official docs; tests mock HTTP.
+
 ## Conventions
 - API: REST under `/api`, one controller per resource; webhooks under `/webhooks/<provider>`.
-- Errors:
-- Authentication and authorization: JWT bearer; roles Owner, Manager, Order staff, Warehouse staff, Accountant (`apps/api/src/auth/auth.decorators.ts`); tenancy by Organization and Membership.
+- Errors: Nest HTTP exceptions; 400 for a bad request or a resource not in the caller's organization, 401 for a missing JWT or a bad webhook signature, 403 for a role that may not perform the action.
+- Authentication and authorization: JWT bearer; roles Owner, Manager, Order staff, Warehouse staff, Accountant (`apps/api/src/auth/auth.decorators.ts`); tenancy by Organization and Membership; every query filters by the caller's organizationId, including logs of shared tables such as WebhookEvent (matched through the organization's ChannelConnections).
