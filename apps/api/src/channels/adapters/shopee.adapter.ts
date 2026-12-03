@@ -52,6 +52,18 @@ export class ShopeeAdapter implements IChannelAdapter {
     return { ...tokens, shopId, shopName: `Shopee shop ${shopId}` };
   }
 
+  async getShopName(accessToken: string, shopId: string): Promise<string> {
+    const info = await this.client.shopRequest<{ shop_name?: unknown }>(
+      'GET',
+      '/api/v2/shop/get_shop_info',
+      accessToken,
+      shopId,
+    );
+    const name = typeof info.shop_name === 'string' ? info.shop_name.trim() : '';
+    if (!name) throw new Error('Shopee get_shop_info returned no shop_name');
+    return name;
+  }
+
   async refreshAccessToken(refreshToken: string, shopId: string): Promise<OAuthTokenResult> {
     if (!this.client.isConfigured) return this.sandboxTokens(shopId);
     const tokens = await this.client.refreshAccessToken(refreshToken, shopId);

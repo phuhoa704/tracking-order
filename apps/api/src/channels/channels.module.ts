@@ -7,6 +7,7 @@ import { LazadaAdapter } from './adapters/lazada.adapter';
 import { CHANNEL_SYNC_QUEUE, ChannelSyncService } from './channel-sync.service';
 import { ChannelSyncProcessor } from './channel-sync.processor';
 import { ChannelsController, WebhooksController } from './channels.controller';
+import { ShopeeOAuthController, ShopeeOAuthService } from './shopee-oauth.controller';
 
 @Global()
 @Module({
@@ -15,7 +16,7 @@ import { ChannelsController, WebhooksController } from './channels.controller';
       name: CHANNEL_SYNC_QUEUE,
     }),
   ],
-  controllers: [ChannelsController, WebhooksController],
+  controllers: [ChannelsController, WebhooksController, ShopeeOAuthController],
   providers: [
     CryptoService,
     ShopeeAdapter,
@@ -23,6 +24,7 @@ import { ChannelsController, WebhooksController } from './channels.controller';
     LazadaAdapter,
     ChannelSyncService,
     ChannelSyncProcessor,
+    ShopeeOAuthService,
   ],
   exports: [ChannelSyncService, CryptoService],
 })

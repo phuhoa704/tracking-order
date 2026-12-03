@@ -22,9 +22,10 @@ export function ChannelsView() {
   const t = useTranslations('channels');
   const tCommon = useTranslations('common');
   const tConfirm = useTranslations('confirm');
-  const { oms, showToast: onToast, confirm } = useOmsContext();
+  const { oms, user, showToast: onToast, confirm } = useOmsContext();
   const variants = oms.allVariants;
   const onDataChanged = oms.reload;
+  const canManageChannels = user?.role === 'OWNER' || user?.role === 'MANAGER';
 
   const {
     channels,
@@ -32,6 +33,7 @@ export function ChannelsView() {
     webhookEvents,
     busy,
     connectStore,
+    startShopeeConnect,
     triggerChannelAction,
     mapSku,
     deleteMapping,
@@ -159,6 +161,16 @@ export function ChannelsView() {
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <form onSubmit={handleConnect} className="card-surface p-6 space-y-4">
           <h2 className="text-[15px] font-semibold text-foreground">{t('connectTitle')}</h2>
+          {canManageChannels && (
+            <button
+              type="button"
+              disabled={busy === 'shopee-connect'}
+              onClick={startShopeeConnect}
+              className="btn-primary px-4 py-2 text-xs"
+            >
+              <Store className="h-3.5 w-3.5" /> {t('connectShopee')}
+            </button>
+          )}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <select
               value={newChannel}

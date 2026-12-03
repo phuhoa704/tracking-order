@@ -1,0 +1,54 @@
+'use client';
+
+import { useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { useTranslations } from 'next-intl';
+import { useChannels } from '@/hooks';
+import { useOmsContext } from '@/components/OmsShell';
+import { Loading } from '@/components/Loading';
+
+interface ShopeeCallbackViewProps {
+  code: string;
+  shopId: string;
+  state: string;
+}
+
+export function ShopeeCallbackView({ code, shopId, state }: ShopeeCallbackViewProps) {
+  const t = useTranslations('channels');
+  const router = useRouter();
+  const { oms, showToast } = useOmsContext();
+  const { completeShopeeConnect } = useChannels(oms.reload, showToast);
+  const missing = !code || !shopId || !state;
+  const [error, setError] = useState<string | null>(null);
+  const posted = useRef(false);
+
+  useEffect(() => {
+    if (missing || posted.current) return;
+    posted.current = true;
+    completeShopeeConnect(code, shopId, state)
+      .then((connection) => {
+        showToast(t('shopeeConnected', { name: connection.shopName }));
+        router.replace('/channels');
+      })
+      .catch((err: unknown) => {
+        setError(err instanceof Error ? err.message : String(err));
+      });
+  }, [missing, code, shopId, state, completeShopeeConnect, showToast, router, t]);
+
+  if (missing || error !== null) {
+    return (
+      <div className="card-surface p-6 space-y-4">
+        <h2 className="text-[15px] font-semibold text-foreground">
+          {missing ? t('shopeeCallbackMissing') : t('shopeeCallbackFailed')}
+        </h2>
+        {!missing && <p className="text-sm text-error">{error}</p>}
+        <Link href="/channels" className="btn-secondary px-4 py-2 text-xs">
+          {t('backToChannels')}
+        </Link>
+      </div>
+    );
+  }
+
+  return <Loading label={t('shopeeConnecting')} />;
+}

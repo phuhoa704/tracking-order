@@ -152,7 +152,13 @@
     "summaryError": "Tóm tắt / Lỗi",
     "retry": "Thử lại",
     "allStores": "Tất cả gian hàng",
-    "noLogs": "Chưa có tác vụ đồng bộ nào. Nhấn \"Đồng bộ đơn\", \"Đẩy tồn kho\" hoặc \"Giả lập Webhook\"."
+    "noLogs": "Chưa có tác vụ đồng bộ nào. Nhấn \"Đồng bộ đơn\", \"Đẩy tồn kho\" hoặc \"Giả lập Webhook\".",
+    "connectShopee": "Kết nối shop Shopee",
+    "shopeeConnecting": "Đang kết nối shop Shopee…",
+    "shopeeConnected": "Đã kết nối shop Shopee {name}",
+    "shopeeCallbackFailed": "Không thể kết nối shop Shopee",
+    "shopeeCallbackMissing": "Shopee không trả về mã ủy quyền và gian hàng. Hãy bắt đầu lại từ trang Kênh bán.",
+    "backToChannels": "Quay lại Kênh bán"
   },
   "fulfillment": {
     "pendingTitle": "Đơn chờ tạo vận đơn",
