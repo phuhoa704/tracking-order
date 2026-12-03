@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 import {
+  ConnectionStatus,
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
@@ -18,6 +19,37 @@ import { LazadaAdapter } from './adapters/lazada.adapter';
 
 export const CHANNEL_SYNC_QUEUE = 'channel-sync';
 export const SIMULATED_CONNECTION_KEY = 'simulatedConnectionId';
+export const ORDER_SYNC_MAX_LOOKBACK_MS = 15 * 24 * 60 * 60_000;
+export const ORDER_SYNC_OVERLAP_MS = 10 * 60_000;
+
+const LIST_CAP = 20;
+
+export type IngestResult =
+  | { kind: 'created' }
+  | { kind: 'updated' }
+  | { kind: 'unchanged' }
+  | { kind: 'unmapped'; skus: string[] };
+
+function uniqueInOrder(values: string[]): string[] {
+  return [...new Set(values)];
+}
+
+function capList(values: string[]): string {
+  const shown = values.slice(0, LIST_CAP).join(', ');
+  const rest = values.length - LIST_CAP;
+  return rest > 0 ? `${shown} (+${rest} more)` : shown;
+}
+
+function unmappedMessage(skus: string[], orderNumbers: string[]): string {
+  return (
+    `${orderNumbers.length} order(s) not imported. Unmapped SKUs: ${capList(uniqueInOrder(skus))}. ` +
+    `Orders: ${capList(orderNumbers)}. Map or import these SKUs; the next sync imports the orders.`
+  );
+}
+
+function isUsablePhone(phone: string | null | undefined): phone is string {
+  return !!phone && phone.trim() !== '' && !phone.includes('*');
+}
 
 @Injectable()
 export class ChannelSyncService {
@@ -100,28 +132,66 @@ export class ChannelSyncService {
       const conn = await this.prisma.channelConnection.findUniqueOrThrow({
         where: { id: channelConnectionId },
       });
-      const adapter = this.getAdapter(conn.channel);
-      const accessToken = conn.accessTokenEnc ? this.crypto.decrypt(conn.accessTokenEnc) : '';
-      const externalOrders = await adapter.fetchRecentOrders(accessToken, conn.shopId, conn.isSandbox);
-
-      let imported = 0;
-      let skipped = 0;
-      for (const ext of externalOrders) {
-        const created = await this.ingestNormalizedOrder(conn.organizationId, conn.id, ext);
-        if (created) imported++;
-        else skipped++;
+      if (conn.status !== ConnectionStatus.CONNECTED) {
+        await this.prisma.syncJobLog.update({
+          where: { id: logId },
+          data: {
+            status: SyncJobStatus.FAILED,
+            errorMessage:
+              conn.status === ConnectionStatus.EXPIRED
+                ? 'Shop authorization expired. Reconnect the shop.'
+                : 'Shop is disconnected.',
+            finishedAt: new Date(),
+          },
+        });
+        return;
       }
 
-      await this.prisma.channelConnection.update({
-        where: { id: conn.id },
-        data: { lastSyncedAt: new Date() },
-      });
+      const adapter = this.getAdapter(conn.channel);
+      const accessToken = conn.accessTokenEnc ? this.crypto.decrypt(conn.accessTokenEnc) : '';
+      const syncStartedAt = new Date();
+      const floor = syncStartedAt.getTime() - ORDER_SYNC_MAX_LOOKBACK_MS;
+      const since = new Date(
+        conn.lastSyncedAt ? Math.max(conn.lastSyncedAt.getTime() - ORDER_SYNC_OVERLAP_MS, floor) : floor,
+      );
+      const externalOrders = await adapter.fetchRecentOrders(accessToken, conn.shopId, conn.isSandbox, since);
 
+      let imported = 0;
+      let updated = 0;
+      let unchanged = 0;
+      const heldSkus: string[] = [];
+      const heldOrders: string[] = [];
+      for (const ext of externalOrders) {
+        const result = await this.ingestNormalizedOrder(conn.organizationId, conn.id, ext);
+        if (result.kind === 'created') imported++;
+        else if (result.kind === 'updated') updated++;
+        else if (result.kind === 'unchanged') unchanged++;
+        else {
+          heldSkus.push(...result.skus);
+          heldOrders.push(ext.externalOrderId);
+        }
+      }
+
+      const summary = `Imported ${imported} order(s), updated ${updated}, unchanged ${unchanged}`;
+      if (heldOrders.length === 0) {
+        await this.prisma.channelConnection.update({
+          where: { id: conn.id },
+          data: { lastSyncedAt: syncStartedAt },
+        });
+        await this.prisma.syncJobLog.update({
+          where: { id: logId },
+          data: { status: SyncJobStatus.COMPLETED, summary, finishedAt: new Date() },
+        });
+        return;
+      }
+
+      this.logger.warn(`Order sync ${logId}: ${heldOrders.length} order(s) not imported for unmapped SKUs`);
       await this.prisma.syncJobLog.update({
         where: { id: logId },
         data: {
-          status: SyncJobStatus.COMPLETED,
-          summary: `Imported ${imported} order(s), skipped ${skipped} existing`,
+          status: SyncJobStatus.FAILED,
+          summary: `${summary}, not imported ${heldOrders.length}`,
+          errorMessage: unmappedMessage(heldSkus, heldOrders),
           finishedAt: new Date(),
         },
       });
@@ -259,7 +329,28 @@ export class ChannelSyncService {
         return;
       }
 
-      const created = await this.ingestNormalizedOrder(conn.organizationId, conn.id, normalized);
+      const result = await this.ingestNormalizedOrder(conn.organizationId, conn.id, normalized);
+      const sn = normalized.externalOrderId;
+
+      if (result.kind === 'unmapped') {
+        const errorMessage = unmappedMessage(result.skus, [sn]);
+        await this.prisma.webhookEvent.update({
+          where: { id: event.id },
+          data: { status: WebhookStatus.FAILED, errorMessage, attempts: { increment: 1 } },
+        });
+        await this.prisma.syncJobLog.create({
+          data: {
+            organizationId: conn.organizationId,
+            channelConnectionId: conn.id,
+            jobType: 'PROCESS_WEBHOOK',
+            status: SyncJobStatus.FAILED,
+            errorMessage,
+            startedAt: new Date(),
+            finishedAt: new Date(),
+          },
+        });
+        return;
+      }
 
       await this.prisma.webhookEvent.update({
         where: { id: event.id },
@@ -272,9 +363,12 @@ export class ChannelSyncService {
           channelConnectionId: conn.id,
           jobType: 'PROCESS_WEBHOOK',
           status: SyncJobStatus.COMPLETED,
-          summary: created
-            ? `Webhook ${event.externalEventId}: imported order ${normalized.externalOrderId}`
-            : `Webhook ${event.externalEventId}: updated existing order ${normalized.externalOrderId}`,
+          summary:
+            result.kind === 'created'
+              ? `Webhook ${event.externalEventId}: imported order ${sn}`
+              : result.kind === 'updated'
+                ? `Webhook ${event.externalEventId}: updated status of order ${sn}`
+                : `Webhook ${event.externalEventId}: order ${sn} unchanged`,
           startedAt: new Date(),
           finishedAt: new Date(),
         },
@@ -296,19 +390,27 @@ export class ChannelSyncService {
     organizationId: string,
     channelConnectionId: string,
     ext: NormalizedExternalOrder,
-  ): Promise<boolean> {
+  ): Promise<IngestResult> {
     const existing = await this.prisma.order.findFirst({
-      where: { organizationId, externalOrderId: ext.externalOrderId },
+      where: { organizationId, channel: ext.channel, externalOrderId: ext.externalOrderId },
     });
     if (existing) {
-      return false;
-    }
+      const note = `Synced from ${ext.channel}`;
+      const lastSynced = await this.prisma.orderStatusHistory.findFirst({
+        where: { orderId: existing.id, note, changedBy: null },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (lastSynced && lastSynced.toState === ext.status) return { kind: 'unchanged' };
 
-    const warehouse = await this.prisma.warehouse.findFirst({
-      where: { organizationId },
-      orderBy: { isDefault: 'desc' },
-    });
-    if (!warehouse) throw new Error('Organization has no warehouse');
+      await this.prisma.order.update({
+        where: { id: existing.id },
+        data: {
+          status: ext.status,
+          statusHistory: { create: { fromState: existing.status, toState: ext.status, note } },
+        },
+      });
+      return { kind: 'updated' };
+    }
 
     const resolvedItems: {
       variantId: string;
@@ -319,31 +421,13 @@ export class ChannelSyncService {
       unitPrice: number;
       totalPrice: number;
     }[] = [];
+    const unmapped: string[] = [];
 
     for (const item of ext.items) {
-      const listing = await this.prisma.channelListing.findUnique({
-        where: {
-          channelConnectionId_externalSku: {
-            channelConnectionId,
-            externalSku: item.externalSku,
-          },
-        },
-        include: { variant: { include: { product: true } } },
-      });
-
-      const variant =
-        listing?.variant ??
-        (await this.prisma.productVariant.findFirst({
-          where: { sku: item.externalSku, product: { organizationId } },
-          include: { product: true },
-        })) ??
-        (await this.prisma.productVariant.findFirst({
-          where: { product: { organizationId } },
-          include: { product: true },
-        }));
-
+      const variant = await this.resolveVariant(organizationId, channelConnectionId, item.externalSku);
       if (!variant) {
-        throw new Error(`No SKU found in catalog to map external SKU ${item.externalSku}`);
+        unmapped.push(item.externalSku.trim() ? item.externalSku : `(no SKU) ${item.productName}`);
+        continue;
       }
 
       resolvedItems.push({
@@ -356,6 +440,13 @@ export class ChannelSyncService {
         totalPrice: item.unitPrice * item.quantity,
       });
     }
+    if (unmapped.length > 0) return { kind: 'unmapped', skus: uniqueInOrder(unmapped) };
+
+    const warehouse = await this.prisma.warehouse.findFirst({
+      where: { organizationId },
+      orderBy: { isDefault: 'desc' },
+    });
+    if (!warehouse) throw new Error('Organization has no warehouse');
 
     const subtotalAmount = resolvedItems.reduce((s, i) => s + i.totalPrice, 0);
     const totalAmount = Math.max(0, subtotalAmount + ext.shippingFee - ext.discountAmount);
@@ -367,23 +458,26 @@ export class ChannelSyncService {
     const orderCode = `OMS-${datePart}-${Math.floor(1000 + Math.random() * 9000)}`;
 
     await this.prisma.$transaction(async (tx) => {
-      const customer = await tx.customer.upsert({
-        where: { organizationId_phone: { organizationId, phone: ext.recipientPhone } },
-        update: { fullName: ext.recipientName, address: ext.shippingAddress, totalOrders: { increment: 1 } },
-        create: {
-          organizationId,
-          fullName: ext.recipientName,
-          phone: ext.recipientPhone,
-          address: ext.shippingAddress,
-          totalOrders: 1,
-        },
-      });
+      const phone = ext.recipientPhone;
+      const customer = isUsablePhone(phone)
+        ? await tx.customer.upsert({
+            where: { organizationId_phone: { organizationId, phone } },
+            update: { fullName: ext.recipientName, address: ext.shippingAddress, totalOrders: { increment: 1 } },
+            create: {
+              organizationId,
+              fullName: ext.recipientName,
+              phone,
+              address: ext.shippingAddress,
+              totalOrders: 1,
+            },
+          })
+        : null;
 
       await tx.order.create({
         data: {
           organizationId,
           warehouseId: warehouse.id,
-          customerId: customer.id,
+          customerId: customer?.id ?? null,
           orderCode,
           externalOrderId: ext.externalOrderId,
           channel: ext.channel,
@@ -412,6 +506,19 @@ export class ChannelSyncService {
       });
     });
 
-    return true;
+    return { kind: 'created' };
+  }
+
+  private async resolveVariant(organizationId: string, channelConnectionId: string, externalSku: string) {
+    if (!externalSku.trim()) return null;
+    const listing = await this.prisma.channelListing.findUnique({
+      where: { channelConnectionId_externalSku: { channelConnectionId, externalSku } },
+      include: { variant: { include: { product: true } } },
+    });
+    if (listing) return listing.variant;
+    return this.prisma.productVariant.findFirst({
+      where: { sku: externalSku, product: { organizationId } },
+      include: { product: true },
+    });
   }
 }
