@@ -158,7 +158,9 @@
     "shopeeConnected": "Đã kết nối shop Shopee {name}",
     "shopeeCallbackFailed": "Không thể kết nối shop Shopee",
     "shopeeCallbackMissing": "Shopee không trả về mã ủy quyền và gian hàng. Hãy bắt đầu lại từ trang Kênh bán.",
-    "backToChannels": "Quay lại Kênh bán"
+    "backToChannels": "Quay lại Kênh bán",
+    "expiredNotice": "Ủy quyền Shopee đã hết hạn. Chủ sở hữu (Owner) hoặc Quản lý (Manager) cần kết nối lại gian hàng.",
+    "reconnect": "Kết nối lại"
   },
   "fulfillment": {
     "pendingTitle": "Đơn chờ tạo vận đơn",

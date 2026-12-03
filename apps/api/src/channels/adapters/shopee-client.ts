@@ -19,6 +19,7 @@ export class ShopeeApiError extends Error {
     readonly code: string,
     message: string,
     readonly requestId?: string,
+    readonly status?: number,
   ) {
     super(`Shopee ${path} failed: ${code} ${message}`.trim());
     this.name = 'ShopeeApiError';
@@ -178,6 +179,7 @@ export class ShopeeClient {
         error || `http_${response.status}`,
         this.redact(message, secrets),
         requestId,
+        response.status,
       );
     }
     return payload as T;
