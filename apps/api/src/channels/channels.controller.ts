@@ -4,6 +4,7 @@ import {
   ConflictException,
   Controller,
   Delete,
+  ForbiddenException,
   Get,
   Headers,
   HttpCode,
@@ -17,11 +18,14 @@ import {
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import type { Request } from 'express';
 import { IsBoolean, IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
-import { ConnectionStatus, SalesChannel, WebhookStatus } from '@oms/database';
+import { ConnectionStatus, Role, SalesChannel, WebhookStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { AuthUser, CurrentUser, JwtAuthGuard } from '../auth/auth.decorators';
+import { FORBIDDEN_ROLE_MESSAGE, membershipRole, Roles, RolesGuard } from '../auth/roles.guard';
 import { CryptoService } from './crypto.service';
 import { ChannelSyncService, SIMULATED_CONNECTION_KEY } from './channel-sync.service';
+
+export const CHANNEL_MANAGER_ROLES: Role[] = [Role.OWNER, Role.MANAGER];
 
 class ConnectChannelDto {
   @IsEnum(SalesChannel)
@@ -68,7 +72,7 @@ class CreateListingMappingDto {
 
 @ApiTags('Channels & Sync')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('channels')
 export class ChannelsController {
   constructor(
@@ -95,6 +99,7 @@ export class ChannelsController {
   }
 
   @Post('connect')
+  @Roles(CHANNEL_MANAGER_ROLES)
   async connect(@CurrentUser() user: AuthUser, @Body() dto: ConnectChannelDto) {
     const heldElsewhere = await this.prisma.channelConnection.findFirst({
       where: {
@@ -142,6 +147,7 @@ export class ChannelsController {
   }
 
   @Post(':id/listings')
+  @Roles(CHANNEL_MANAGER_ROLES)
   async mapListing(
     @CurrentUser() user: AuthUser,
     @Param('id') id: string,
@@ -177,6 +183,7 @@ export class ChannelsController {
   }
 
   @Delete('listings/:listingId')
+  @Roles(CHANNEL_MANAGER_ROLES)
   async removeListing(@CurrentUser() user: AuthUser, @Param('listingId') listingId: string) {
     const listing = await this.prisma.channelListing.findFirst({
       where: { id: listingId, channelConnection: { organizationId: user.organizationId } },
@@ -196,6 +203,7 @@ export class ChannelsController {
   }
 
   @Post(':id/push-inventory')
+  @Roles(CHANNEL_MANAGER_ROLES)
   async pushInventory(@CurrentUser() user: AuthUser, @Param('id') id: string) {
     const conn = await this.prisma.channelConnection.findFirst({
       where: { id, organizationId: user.organizationId },
@@ -205,6 +213,7 @@ export class ChannelsController {
   }
 
   @Post(':id/simulate-webhook')
+  @Roles(CHANNEL_MANAGER_ROLES)
   async simulateWebhook(@CurrentUser() user: AuthUser, @Param('id') id: string) {
     const conn = await this.prisma.channelConnection.findFirst({
       where: { id, organizationId: user.organizationId },
@@ -314,6 +323,10 @@ export class ChannelsController {
       return this.syncService.enqueueOrderSync(user.organizationId, log.channelConnectionId);
     }
     if (log.jobType === 'PUSH_INVENTORY') {
+      const role = await membershipRole(this.prisma, user);
+      if (!role || !CHANNEL_MANAGER_ROLES.includes(role)) {
+        throw new ForbiddenException(FORBIDDEN_ROLE_MESSAGE);
+      }
       return this.syncService.enqueueInventoryPush(user.organizationId, log.channelConnectionId ?? undefined);
     }
     throw new BadRequestException('Job type is not retryable from this endpoint');
