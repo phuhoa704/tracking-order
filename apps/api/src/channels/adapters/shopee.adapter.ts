@@ -27,6 +27,7 @@ export class ShopeeAdapter implements IChannelAdapter {
   private readonly partnerId: string;
   private readonly partnerKey: string;
   private readonly redirectUrl: string;
+  private readonly pushUrl: string;
   private readonly baseUrl = 'https://partner.shopeemobile.com';
 
   constructor(config: ConfigService) {
@@ -36,6 +37,7 @@ export class ShopeeAdapter implements IChannelAdapter {
       'SHOPEE_REDIRECT_URL',
       'http://localhost:3000/channels/callback/shopee',
     );
+    this.pushUrl = config.get<string>('SHOPEE_PUSH_URL', '');
   }
 
   private sign(path: string, timestamp: number, accessToken = '', shopId = ''): string {
@@ -130,14 +132,17 @@ export class ShopeeAdapter implements IChannelAdapter {
     return { updated: items.length, mode: 'LIVE' };
   }
 
-  verifyWebhookSignature(rawBody: string, signatureHeader: string | undefined, url = ''): boolean {
+  verifyWebhookSignature(rawBody: string, signatureHeader: string | undefined): boolean {
     if (!this.partnerKey) return true; // Sandbox/local mode accepts unsigned test webhooks
-    if (!signatureHeader) return false;
+    if (!signatureHeader || !this.pushUrl) return false;
     const expected = crypto
       .createHmac('sha256', this.partnerKey)
-      .update(`${url}|${rawBody}`)
+      .update(`${this.pushUrl}|${rawBody}`)
       .digest('hex');
-    return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signatureHeader));
+    const expectedBuf = Buffer.from(expected);
+    const actualBuf = Buffer.from(signatureHeader);
+    if (expectedBuf.length !== actualBuf.length) return false;
+    return crypto.timingSafeEqual(expectedBuf, actualBuf);
   }
 
   normalizeWebhookPayload(payload: any): NormalizedExternalOrder | null {
