@@ -23,6 +23,7 @@ Shops on marketplaces (Shopee first) feed real orders into OMS and receive stock
 - Shopee requests are signed with the partner key (HMAC-SHA256); the host follows SHOPEE_ENV (test, also when empty; or live), and SHOPEE_API_HOST overrides it. Any other SHOPEE_ENV value stops the API at start. Errors and logs never contain the partner key, signatures, authorization codes or tokens.
 - Startup safety: when Shopee credentials (SHOPEE_PARTNER_ID or SHOPEE_PARTNER_KEY) are set and ENCRYPTION_KEY is missing, empty or the .env.example value, the API refuses to start; without Shopee credentials the development fallback key stays.
 - Without Shopee credentials, connecting a Shopee shop keeps returning sandbox tokens with no outgoing request; with credentials the authorization code is exchanged with Shopee for real shop tokens.
+- Connect Shopee shop (OAuth): only Owner and Manager start Shopee's authorization and finish it; the button shows only to them. The authorization state is good once, for 10 minutes, and only for the user and organization that started it; an unknown, expired, used or foreign state is refused with 400 and nothing is exchanged. A shop held by another organization answers 409. A Shopee rejection of the code answers 502 with Shopee's error code and no secret. Without Shopee credentials both steps answer 400. The connected shop is live (not sandbox), named from Shopee's shop info, or `Shopee shop <id>` when that cannot be read; no token ever leaves the API.
 
 ## Acceptance criteria
 | ID | Criterion | Task |
@@ -44,11 +45,18 @@ Shops on marketplaces (Shopee first) feed real orders into OMS and receive stock
 | AC-15 | Every role can list channels, read the logs and run Sync orders | T-003 |
 | AC-16 | Retrying a PUSH_INVENTORY log answers 403 for roles other than Owner and Manager; retrying a SYNC_ORDERS log works for every role | T-003 |
 | AC-17 | A user whose token says Owner but whose membership is another role, or who has no membership in the organization, gets 403 on the Owner/Manager endpoints | T-003 |
+| AC-18 | Starting the Shopee authorization stores a one-time state for 10 minutes bound to the caller's organization and user; a callback with an unknown, expired, used or foreign state answers 400 and exchanges nothing | T-004 |
+| AC-19 | Roles other than Owner and Manager get 403 on starting and finishing the Shopee authorization, and nothing is stored, exchanged or written | T-004 |
+| AC-20 | A valid callback creates or updates a live (isSandbox false) CONNECTED connection with encrypted tokens and the Shopee shop name (fallback `Shopee shop <id>`); the answer holds no token field | T-004 |
+| AC-21 | The callback answers 409 for a shop held by another organization, 502 without secrets when Shopee rejects the code, and 400 for both steps without Shopee credentials | T-004 |
+| AC-22 | /channels/callback/shopee posts the callback once and returns to /channels with a success toast, or shows the error with a link back; Connect Shopee shop shows only to Owner and Manager | T-004 |
 
 ## API and data
 - GET /channels/logs: `{ syncLogs, webhookEvents }`, both limited to the caller's organization (webhook events matched by channel and shop id of the organization's connections).
 - POST /webhooks/shopee|tiktok|lazada: 200 `{ ok, deduplicated, webhookEventId }`; 401 on a bad signature.
 - POST /channels/:id/simulate-webhook: 400 for a live (isSandbox false) connection.
 - POST /channels/connect: 409 when the channel + shop id is held by another organization.
+- POST /channels/shopee/authorize: 201 `{ url }` (Shopee authorize URL with the state in the redirect); 400 without Shopee credentials; 403 for roles other than Owner and Manager.
+- POST /channels/shopee/callback `{ code, shopId, state }`: 201 `{ id, channel, shopId, shopName, status, isSandbox, tokenExpiresAt }`; 400 bad input, bad state or no credentials; 403 other roles; 409 shop held by another organization; 502 Shopee rejected the code.
 - 403 for roles other than Owner and Manager: POST /channels/connect, POST /channels/:id/listings, DELETE /channels/listings/:listingId, POST /channels/:id/push-inventory, POST /channels/:id/simulate-webhook, POST /channels/logs/:id/retry of a PUSH_INVENTORY log. Open to every role: GET /channels, GET /channels/logs, POST /channels/:id/sync-orders, retry of a SYNC_ORDERS log.
 - Env: SHOPEE_PARTNER_ID, SHOPEE_PARTNER_KEY, SHOPEE_ENV (test | live), SHOPEE_API_HOST (optional host override, no trailing slash), SHOPEE_REDIRECT_URL, SHOPEE_PUSH_URL; ENCRYPTION_KEY must be a real secret when Shopee credentials are set.

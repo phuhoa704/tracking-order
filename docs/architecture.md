@@ -41,7 +41,7 @@ Browser -> Next.js `/api/*` proxy -> NestJS (`/api`, JWT) -> Prisma -> Postgres.
 ## Marketplace live mode
 - Shopee: `SHOPEE_ENV` (test | live) picks the Open Platform host; Partner ID/Key come only from the deployment .env; shop access/refresh tokens are stored encrypted (`crypto.service.ts`, AES-256-GCM). Live mode requires a real `ENCRYPTION_KEY`.
 - Shopee client: `ShopeeClient` (`apps/api/src/channels/adapters/shopee-client.ts`, a plain class built by `ShopeeAdapter`) signs every request and calls the host chosen by `SHOPEE_ENV` (`SHOPEE_API_HOST` overrides it); later Shopee calls (orders, listings, stock) go through its `shopRequest`. An invalid `SHOPEE_ENV` stops the API at start.
-- OAuth: the API issues the authorize URL with a one-time state kept in Redis (bound to organization and user); Shopee redirects to the web page `/channels/callback/shopee`, which posts code, shop id and state to the API.
+- OAuth: the API issues the authorize URL with a one-time state kept in Redis (bound to organization and user); Shopee redirects to the web page `/channels/callback/shopee`, which posts code, shop id and state to the API. Endpoints in `apps/api/src/channels/shopee-oauth.controller.ts`; state keys `oauth:shopee:state:<state>` live on the BullMQ Redis connection (`queue.client`), TTL 10 minutes, read and deleted at once with GETDEL.
 - Tokens are refreshed by a scheduled BullMQ job before expiry; a failed refresh marks the connection EXPIRED.
 - Orders arrive by scheduled polling per live shop (docs/adr/001-marketplace-polling-first.md); webhooks are a fast path through the same idempotent ingest.
 - Webhooks: the API is created with `rawBody: true`; signatures are checked on `req.rawBody`; events are routed by channel + shop id only.
