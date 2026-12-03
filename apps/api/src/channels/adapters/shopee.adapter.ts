@@ -9,17 +9,7 @@ import {
   StockPushItem,
 } from './channel-adapter.interface';
 import { ShopeeClient } from './shopee-client';
-
-const SHOPEE_STATUS_MAP: Record<string, OrderStatus> = {
-  UNPAID: OrderStatus.NEW,
-  READY_TO_SHIP: OrderStatus.CONFIRMED,
-  PROCESSED: OrderStatus.READY_TO_SHIP,
-  SHIPPED: OrderStatus.SHIPPING,
-  COMPLETED: OrderStatus.DELIVERED,
-  IN_CANCEL: OrderStatus.CANCELLED,
-  CANCELLED: OrderStatus.CANCELLED,
-  TO_RETURN: OrderStatus.RETURNING,
-};
+import { SHOPEE_ORDER_STATUS, fetchShopeeOrders } from './shopee-orders';
 
 @Injectable()
 export class ShopeeAdapter implements IChannelAdapter {
@@ -81,11 +71,12 @@ export class ShopeeAdapter implements IChannelAdapter {
   }
 
   async fetchRecentOrders(
-    _accessToken: string,
+    accessToken: string,
     shopId: string,
     isSandbox: boolean,
+    since?: Date,
   ): Promise<NormalizedExternalOrder[]> {
-    if (isSandbox || !this.partnerId) {
+    if (isSandbox) {
       const rand = Math.floor(1000 + Math.random() * 9000);
       return [
         {
@@ -118,9 +109,11 @@ export class ShopeeAdapter implements IChannelAdapter {
       ];
     }
 
-    // Live Shopee Open Platform v2 endpoint hook
-    this.logger.log(`Fetching live Shopee orders for shop ${shopId}`);
-    return [];
+    if (!this.client.isConfigured) throw new Error('Shopee credentials are not configured');
+    if (!accessToken) throw new Error('Shopee shop has no access token');
+    const orders = await fetchShopeeOrders(this.client, accessToken, shopId, since, this.logger);
+    this.logger.log(`Fetched ${orders.length} Shopee orders for shop ${shopId}`);
+    return orders;
   }
 
   async pushInventory(
@@ -157,7 +150,7 @@ export class ShopeeAdapter implements IChannelAdapter {
     return {
       externalOrderId: String(data.ordersn),
       channel: SalesChannel.SHOPEE,
-      status: SHOPEE_STATUS_MAP[data.status] ?? OrderStatus.NEW,
+      status: SHOPEE_ORDER_STATUS[data.status] ?? OrderStatus.NEW,
       paymentMethod: data.cod === false ? PaymentMethod.PREPAID : PaymentMethod.COD,
       recipientName: data.recipient_name || 'Khách Shopee',
       recipientPhone: data.recipient_phone || '0900000000',
