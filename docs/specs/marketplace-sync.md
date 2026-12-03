@@ -14,6 +14,7 @@ Shops on marketplaces (Shopee first) feed real orders into OMS and receive stock
 - Stock push is manual (Push stock) and covers mapped listings only; pushed quantity = on hand minus reserved, summed over all warehouses, never below 0 (resolved S-01 Q7).
 - Import listings creates a product and variants per Shopee listing (master SKU = seller SKU) and the mappings; an existing master SKU is only mapped; listings without a seller SKU are reported for manual mapping (resolved S-01 Q8).
 - Owner and Manager connect and disconnect shops, map SKUs, import listings and push stock; other roles may view /channels and run Sync orders (resolved S-01 Q10).
+- Simulate webhook and retrying a stock push are Owner and Manager actions too; retrying an order sync is open to every role. The role is the user's current membership role in the organization, not the role at sign-in. On /channels the management controls show only to Owner and Manager; Sync orders and the logs show to every role.
 - Webhooks: the signature is checked on the raw request body; a wrong or missing signature is rejected with 401 when the channel has a secret configured; unsigned webhooks are accepted only in sandbox mode (no secret). Shopee signs the configured push URL plus "|" plus the raw body (unverified against Shopee docs).
 - A webhook is processed only for the connection whose channel and shop id match the event; an event with no shop id or no matching shop is IGNORED with a reason, never attached to another organization's shop.
 - Sync logs and webhook events are visible only to members of the organization owning the matching shop.
@@ -39,10 +40,15 @@ Shops on marketplaces (Shopee first) feed real orders into OMS and receive stock
 | AC-11 | Without Shopee credentials the Shopee adapter returns sandbox tokens with no HTTP request; with credentials it returns the client's tokens | T-002 |
 | AC-12 | With Shopee credentials set and ENCRYPTION_KEY missing, empty or the example value, the API refuses to start; otherwise tokens encrypt and decrypt | T-002 |
 | AC-13 | POST /channels/connect answers 409 when another organization already holds the same channel and shop id | T-001 |
+| AC-14 | Order staff, Warehouse staff and Accountant get 403 on connect, map SKU, remove mapping, push stock and simulate webhook, and nothing is written or queued; Owner and Manager keep the previous behavior | T-003 |
+| AC-15 | Every role can list channels, read the logs and run Sync orders | T-003 |
+| AC-16 | Retrying a PUSH_INVENTORY log answers 403 for roles other than Owner and Manager; retrying a SYNC_ORDERS log works for every role | T-003 |
+| AC-17 | A user whose token says Owner but whose membership is another role, or who has no membership in the organization, gets 403 on the Owner/Manager endpoints | T-003 |
 
 ## API and data
 - GET /channels/logs: `{ syncLogs, webhookEvents }`, both limited to the caller's organization (webhook events matched by channel and shop id of the organization's connections).
 - POST /webhooks/shopee|tiktok|lazada: 200 `{ ok, deduplicated, webhookEventId }`; 401 on a bad signature.
 - POST /channels/:id/simulate-webhook: 400 for a live (isSandbox false) connection.
 - POST /channels/connect: 409 when the channel + shop id is held by another organization.
+- 403 for roles other than Owner and Manager: POST /channels/connect, POST /channels/:id/listings, DELETE /channels/listings/:listingId, POST /channels/:id/push-inventory, POST /channels/:id/simulate-webhook, POST /channels/logs/:id/retry of a PUSH_INVENTORY log. Open to every role: GET /channels, GET /channels/logs, POST /channels/:id/sync-orders, retry of a SYNC_ORDERS log.
 - Env: SHOPEE_PARTNER_ID, SHOPEE_PARTNER_KEY, SHOPEE_ENV (test | live), SHOPEE_API_HOST (optional host override, no trailing slash), SHOPEE_REDIRECT_URL, SHOPEE_PUSH_URL; ENCRYPTION_KEY must be a real secret when Shopee credentials are set.
