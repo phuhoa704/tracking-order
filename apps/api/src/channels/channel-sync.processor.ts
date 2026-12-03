@@ -2,12 +2,16 @@ import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import { Job } from 'bullmq';
 import { CHANNEL_SYNC_QUEUE, ChannelSyncService } from './channel-sync.service';
+import { SHOPEE_TOKEN_REFRESH_JOB, ShopeeTokenRefreshService } from './shopee-token-refresh.service';
 
 @Processor(CHANNEL_SYNC_QUEUE)
 export class ChannelSyncProcessor extends WorkerHost {
   private readonly logger = new Logger(ChannelSyncProcessor.name);
 
-  constructor(private readonly syncService: ChannelSyncService) {
+  constructor(
+    private readonly syncService: ChannelSyncService,
+    private readonly tokenRefresh: ShopeeTokenRefreshService,
+  ) {
     super();
   }
 
@@ -30,6 +34,10 @@ export class ChannelSyncProcessor extends WorkerHost {
 
       case 'process-webhook':
         await this.syncService.executeWebhookEvent(job.data.webhookEventId);
+        return;
+
+      case SHOPEE_TOKEN_REFRESH_JOB:
+        await this.tokenRefresh.refreshDueTokens();
         return;
 
       default:

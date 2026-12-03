@@ -109,8 +109,16 @@ export function ChannelsView() {
                       SANDBOX
                     </span>
                   )}
-                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-medium text-success">
-                    <span className="h-1.5 w-1.5 rounded-full bg-success" />
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                      conn.status === 'CONNECTED'
+                        ? 'bg-emerald-50 border-emerald-200 text-success'
+                        : 'bg-red-50 border-red-200 text-error'
+                    }`}
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${conn.status === 'CONNECTED' ? 'bg-success' : 'bg-error'}`}
+                    />
                     {conn.status}
                   </span>
                 </div>
@@ -130,29 +138,45 @@ export function ChannelsView() {
               </div>
             </div>
 
-            <div className="mt-4 flex flex-wrap gap-2 border-t border-border/70 pt-3.5">
-              <button
-                disabled={busy === `${conn.id}:sync-orders`}
-                onClick={() => triggerChannelAction(conn.id, 'sync-orders')}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-primary-light px-2.5 py-1.5 text-xs font-medium text-primary-active hover:bg-primary hover:text-white border border-primary-200 transition-colors"
-              >
-                <RefreshCw className="h-3.5 w-3.5" /> {t('syncOrders')}
-              </button>
-              <button
-                disabled={busy === `${conn.id}:push-inventory`}
-                onClick={() => triggerChannelAction(conn.id, 'push-inventory')}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-success hover:bg-emerald-100 border border-emerald-200 transition-colors"
-              >
-                <UploadCloud className="h-3.5 w-3.5" /> {t('pushStock')}
-              </button>
-              <button
-                disabled={busy === `${conn.id}:simulate-webhook`}
-                onClick={() => triggerChannelAction(conn.id, 'simulate-webhook')}
-                className="btn-secondary px-2.5 py-1.5 text-xs"
-              >
-                <Webhook className="h-3.5 w-3.5 text-secondary" /> {t('simulateWebhook')}
-              </button>
-            </div>
+            {conn.status === 'EXPIRED' ? (
+              <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-border/70 pt-3.5">
+                <p className="text-xs text-error">{t('expiredNotice')}</p>
+                {canManageChannels && conn.channel === 'SHOPEE' && (
+                  <button
+                    type="button"
+                    disabled={busy === 'shopee-connect'}
+                    onClick={startShopeeConnect}
+                    className="btn-primary px-2.5 py-1.5 text-xs"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" /> {t('reconnect')}
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="mt-4 flex flex-wrap gap-2 border-t border-border/70 pt-3.5">
+                <button
+                  disabled={busy === `${conn.id}:sync-orders`}
+                  onClick={() => triggerChannelAction(conn.id, 'sync-orders')}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-primary-light px-2.5 py-1.5 text-xs font-medium text-primary-active hover:bg-primary hover:text-white border border-primary-200 transition-colors"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" /> {t('syncOrders')}
+                </button>
+                <button
+                  disabled={busy === `${conn.id}:push-inventory`}
+                  onClick={() => triggerChannelAction(conn.id, 'push-inventory')}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-success hover:bg-emerald-100 border border-emerald-200 transition-colors"
+                >
+                  <UploadCloud className="h-3.5 w-3.5" /> {t('pushStock')}
+                </button>
+                <button
+                  disabled={busy === `${conn.id}:simulate-webhook`}
+                  onClick={() => triggerChannelAction(conn.id, 'simulate-webhook')}
+                  className="btn-secondary px-2.5 py-1.5 text-xs"
+                >
+                  <Webhook className="h-3.5 w-3.5 text-secondary" /> {t('simulateWebhook')}
+                </button>
+              </div>
+            )}
           </div>
         ))}
       </div>
@@ -361,7 +385,8 @@ export function ChannelsView() {
                     )}
                   </td>
                   <td className="px-5 py-3 text-right">
-                    {log.status === 'FAILED' && (
+                    {log.status === 'FAILED' &&
+                      (log.jobType === 'SYNC_ORDERS' || log.jobType === 'PUSH_INVENTORY') && (
                       <button
                         onClick={() => retrySyncLog(log.id)}
                         className="btn-secondary px-2.5 py-1 text-xs"

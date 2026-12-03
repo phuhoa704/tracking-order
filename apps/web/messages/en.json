@@ -158,7 +158,9 @@
     "shopeeConnected": "Shopee shop {name} connected",
     "shopeeCallbackFailed": "Could not connect the Shopee shop",
     "shopeeCallbackMissing": "Shopee did not return an authorization code and shop. Start again from Channels.",
-    "backToChannels": "Back to Channels"
+    "backToChannels": "Back to Channels",
+    "expiredNotice": "Shopee authorization expired. An Owner or Manager must reconnect the shop.",
+    "reconnect": "Reconnect"
   },
   "fulfillment": {
     "pendingTitle": "Pending Waybill Creation",

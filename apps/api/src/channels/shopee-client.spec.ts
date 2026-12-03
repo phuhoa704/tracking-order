@@ -250,6 +250,22 @@ describe('ShopeeClient', () => {
       expect((error as ShopeeApiError).code).toBe('network_error');
     });
 
+    it('carries the HTTP status of an answered error and none for a failed request', async () => {
+      const client = new ShopeeClient(configOf(CREDENTIALS));
+      fetchSpy.mockResolvedValueOnce(jsonResponse({ message: 'busy' }, 503));
+      const answered = await client.refreshAccessToken('ref-1', SHOP_ID).catch((e: unknown) => e);
+
+      fetchSpy.mockRejectedValueOnce(new TypeError('fetch failed'));
+      const failed = await client.refreshAccessToken('ref-1', SHOP_ID).catch((e: unknown) => e);
+
+      expect(answered).toBeInstanceOf(ShopeeApiError);
+      expect((answered as ShopeeApiError).status).toBe(503);
+      expect((answered as ShopeeApiError).code).toBe('http_503');
+      expect(failed).toBeInstanceOf(ShopeeApiError);
+      expect((failed as ShopeeApiError).status).toBeUndefined();
+      expect((failed as ShopeeApiError).code).toBe('network_error');
+    });
+
     it('rejects a non-numeric shop id before any request', async () => {
       const client = new ShopeeClient(configOf(CREDENTIALS));
       await expect(client.getAccessToken('code', 'shop-a')).rejects.toThrow(/shop id/);
