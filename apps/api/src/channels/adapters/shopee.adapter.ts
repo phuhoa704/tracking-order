@@ -8,6 +8,7 @@ import {
   OAuthTokenResult,
   StockPushItem,
 } from './channel-adapter.interface';
+import { ShopeeClient } from './shopee-client';
 
 const SHOPEE_STATUS_MAP: Record<string, OrderStatus> = {
   UNPAID: OrderStatus.NEW,
@@ -24,13 +25,14 @@ const SHOPEE_STATUS_MAP: Record<string, OrderStatus> = {
 export class ShopeeAdapter implements IChannelAdapter {
   readonly channel = SalesChannel.SHOPEE;
   private readonly logger = new Logger(ShopeeAdapter.name);
+  readonly client: ShopeeClient;
   private readonly partnerId: string;
   private readonly partnerKey: string;
   private readonly redirectUrl: string;
   private readonly pushUrl: string;
-  private readonly baseUrl = 'https://partner.shopeemobile.com';
 
   constructor(config: ConfigService) {
+    this.client = new ShopeeClient(config);
     this.partnerId = config.get<string>('SHOPEE_PARTNER_ID', '');
     this.partnerKey = config.get<string>('SHOPEE_PARTNER_KEY', '');
     this.redirectUrl = config.get<string>(
@@ -40,36 +42,27 @@ export class ShopeeAdapter implements IChannelAdapter {
     this.pushUrl = config.get<string>('SHOPEE_PUSH_URL', '');
   }
 
-  private sign(path: string, timestamp: number, accessToken = '', shopId = ''): string {
-    const baseString = `${this.partnerId}${path}${timestamp}${accessToken}${shopId}`;
-    return crypto.createHmac('sha256', this.partnerKey || 'sandbox-key').update(baseString).digest('hex');
-  }
-
   getAuthorizationUrl(state: string): string {
-    const path = '/api/v2/shop/auth_partner';
-    const timestamp = Math.floor(Date.now() / 1000);
-    const sign = this.sign(path, timestamp);
-    const redirect = encodeURIComponent(`${this.redirectUrl}?state=${state}`);
-    return `${this.baseUrl}${path}?partner_id=${this.partnerId || 'SANDBOX'}&timestamp=${timestamp}&sign=${sign}&redirect=${redirect}`;
+    return this.client.authorizationUrl(`${this.redirectUrl}?state=${encodeURIComponent(state)}`);
   }
 
   async exchangeAuthCode(code: string, shopId = '88201944'): Promise<OAuthTokenResult> {
-    // In production with SHOPEE_PARTNER_ID & SHOPEE_PARTNER_KEY, call /api/v2/auth/token/get
-    this.logger.log(`Exchanging Shopee auth code (${code.slice(0, 6)}...) for shop ${shopId}`);
+    if (!this.client.isConfigured) return this.sandboxTokens(shopId);
+    const tokens = await this.client.getAccessToken(code, shopId);
+    return { ...tokens, shopId, shopName: `Shopee shop ${shopId}` };
+  }
+
+  async refreshAccessToken(refreshToken: string, shopId: string): Promise<OAuthTokenResult> {
+    if (!this.client.isConfigured) return this.sandboxTokens(shopId);
+    const tokens = await this.client.refreshAccessToken(refreshToken, shopId);
+    return { ...tokens, shopId, shopName: `Shopee shop ${shopId}` };
+  }
+
+  private sandboxTokens(shopId: string): OAuthTokenResult {
     return {
       accessToken: `sp_access_${crypto.randomBytes(12).toString('hex')}`,
       refreshToken: `sp_refresh_${crypto.randomBytes(12).toString('hex')}`,
       expiresAt: new Date(Date.now() + 4 * 60 * 60 * 1000), // Shopee access tokens last 4h
-      shopId,
-      shopName: `Shopee Store #${shopId}`,
-    };
-  }
-
-  async refreshAccessToken(_refreshToken: string, shopId: string): Promise<OAuthTokenResult> {
-    return {
-      accessToken: `sp_access_${crypto.randomBytes(12).toString('hex')}`,
-      refreshToken: `sp_refresh_${crypto.randomBytes(12).toString('hex')}`,
-      expiresAt: new Date(Date.now() + 4 * 60 * 60 * 1000),
       shopId,
       shopName: `Shopee Store #${shopId}`,
     };
