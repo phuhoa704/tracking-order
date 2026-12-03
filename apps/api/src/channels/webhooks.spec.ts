@@ -33,6 +33,7 @@ function matches(row: Row, where: Row = {}): boolean {
 
 function createPrisma(connections: Row[], events: Row[]) {
   return {
+    membership: { findUnique: jest.fn(async () => ({ role: 'OWNER' })) },
     channelConnection: {
       findMany: jest.fn(async (args: Row = {}) => connections.filter((c) => matches(c, args.where))),
       findFirst: jest.fn(async (args: Row = {}) => {
