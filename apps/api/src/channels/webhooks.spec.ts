@@ -23,7 +23,10 @@ const PUSH_URL = 'https://oms.example.com/api/webhooks/shopee';
 
 function matches(row: Row, where: Row = {}): boolean {
   return Object.entries(where).every(([key, value]) => {
-    if (value !== null && typeof value === 'object') return true;
+    if (value !== null && typeof value === 'object') {
+      if ('not' in value) return row[key] !== value.not;
+      return true;
+    }
     return row[key] === value;
   });
 }
@@ -36,6 +39,7 @@ function createPrisma(connections: Row[], events: Row[]) {
         const found = connections.find((c) => matches(c, args.where));
         return found ? { listings: [], ...found } : null;
       }),
+      upsert: jest.fn(async (args: Row) => ({ id: 'conn-upserted', ...args.create })),
     },
     syncJobLog: {
       findMany: jest.fn(async () => []),
@@ -51,7 +55,11 @@ function createPrisma(connections: Row[], events: Row[]) {
         if (args.where?.id) return events.find((e) => e.id === args.where.id) ?? null;
         return null;
       }),
-      create: jest.fn(async (args: Row) => ({ id: 'evt-new', ...args.data })),
+      create: jest.fn(async (args: Row) => {
+        const row = { id: 'evt-new', ...args.data };
+        events.push(row);
+        return row;
+      }),
       update: jest.fn(async (args: Row) => ({ id: args.where.id, ...args.data })),
     },
     order: { findFirst: jest.fn(async () => null) },
@@ -84,6 +92,13 @@ const CONNECTIONS: Row[] = [
     organizationId: ORG_B,
     channel: SalesChannel.SHOPEE,
     shopId: 'shop-b',
+    isSandbox: true,
+  },
+  {
+    id: 'conn-b-claimed',
+    organizationId: ORG_B,
+    channel: SalesChannel.SHOPEE,
+    shopId: 'shop-a',
     isSandbox: true,
   },
 ];
@@ -384,5 +399,74 @@ describe('simulate webhook', () => {
     expect(await res.json()).toMatchObject({ queued: true, webhookEventId: 'evt-new' });
     expect(h.prisma.webhookEvent.create).toHaveBeenCalledTimes(1);
     expect(h.queue.add).toHaveBeenCalledWith('process-webhook', { webhookEventId: 'evt-new' }, expect.anything());
+  });
+});
+
+describe('connect channel', () => {
+  let h: Harness;
+  beforeAll(async () => {
+    h = await createHarness();
+  });
+  afterAll(async () => {
+    await h.app.close();
+  });
+  beforeEach(() => {
+    h.prisma.channelConnection.upsert.mockClear();
+  });
+
+  function connect(organizationId: string, shopId: string) {
+    return fetch(`${h.baseUrl}/channels/connect`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-test-org': organizationId },
+      body: JSON.stringify({ channel: SalesChannel.SHOPEE, shopId, shopName: 'Shop', isSandbox: true }),
+    });
+  }
+
+  it('answers 409 when another organization already holds the shop id', async () => {
+    const res = await connect(ORG_EMPTY, 'shop-a');
+    expect(res.status).toBe(409);
+    expect(h.prisma.channelConnection.upsert).not.toHaveBeenCalled();
+  });
+
+  it('reconnects a shop the caller organization already holds', async () => {
+    const res = await connect(ORG_B, 'shop-b');
+    expect(res.status).toBe(201);
+    expect(h.prisma.channelConnection.upsert).toHaveBeenCalledTimes(1);
+  });
+
+  it('connects a shop id no organization holds', async () => {
+    const res = await connect(ORG_EMPTY, 'shop-new');
+    expect(res.status).toBe(201);
+    expect(h.prisma.channelConnection.upsert).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('simulated webhook routing', () => {
+  let h: Harness;
+  beforeAll(async () => {
+    h = await createHarness();
+  });
+  afterAll(async () => {
+    await h.app.close();
+  });
+
+  it('processes a simulated event only for the connection that created it', async () => {
+    const res = await fetch(`${h.baseUrl}/channels/conn-b-claimed/simulate-webhook`, {
+      method: 'POST',
+      headers: { 'x-test-org': ORG_B },
+    });
+    expect(res.status).toBe(201);
+    const { webhookEventId } = await res.json();
+
+    await h.syncService.executeWebhookEvent(webhookEventId);
+
+    const orgs = h.prisma.order.findFirst.mock.calls.map((c: Row[]) => c[0].where.organizationId);
+    expect(orgs.length).toBeGreaterThan(0);
+    expect(orgs).not.toContain(ORG_A);
+    expect(h.prisma.syncJobLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ organizationId: ORG_B, channelConnectionId: 'conn-b-claimed' }),
+      }),
+    );
   });
 });

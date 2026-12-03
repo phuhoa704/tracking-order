@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   Body,
+  ConflictException,
   Controller,
   Delete,
   Get,
@@ -20,7 +21,7 @@ import { ConnectionStatus, SalesChannel, WebhookStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { AuthUser, CurrentUser, JwtAuthGuard } from '../auth/auth.decorators';
 import { CryptoService } from './crypto.service';
-import { ChannelSyncService } from './channel-sync.service';
+import { ChannelSyncService, SIMULATED_CONNECTION_KEY } from './channel-sync.service';
 
 class ConnectChannelDto {
   @IsEnum(SalesChannel)
@@ -95,6 +96,18 @@ export class ChannelsController {
 
   @Post('connect')
   async connect(@CurrentUser() user: AuthUser, @Body() dto: ConnectChannelDto) {
+    const heldElsewhere = await this.prisma.channelConnection.findFirst({
+      where: {
+        channel: dto.channel,
+        shopId: dto.shopId,
+        organizationId: { not: user.organizationId },
+      },
+      select: { id: true },
+    });
+    if (heldElsewhere) {
+      throw new ConflictException('This shop is already connected by another organization');
+    }
+
     const adapter = this.syncService.getAdapter(dto.channel);
     const tokenResult = await adapter.exchangeAuthCode(dto.authCode || 'sandbox_code', dto.shopId);
 
@@ -211,6 +224,7 @@ export class ChannelsController {
         ? {
             event_id: externalEventId,
             shop_id: conn.shopId,
+            [SIMULATED_CONNECTION_KEY]: conn.id,
             data: {
               ordersn: `SPW${rand}`,
               status: 'READY_TO_SHIP',
@@ -230,6 +244,7 @@ export class ChannelsController {
         : {
             event_id: externalEventId,
             shop_id: conn.shopId,
+            [SIMULATED_CONNECTION_KEY]: conn.id,
             data: {
               order_id: `TTW${rand}`,
               order_status: 'AWAITING_SHIPMENT',
