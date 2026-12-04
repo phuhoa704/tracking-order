@@ -41,6 +41,18 @@ export interface StockPushItem {
   availableStock: number;
 }
 
+export interface StockPushFailure {
+  externalSku: string;
+  reason: string;
+}
+
+export interface StockPushResult {
+  updated: number;
+  mode: 'LIVE' | 'SANDBOX';
+  /** Listings the marketplace did not take; their last pushed stock stays as it was. */
+  failed?: StockPushFailure[];
+}
+
 export interface IChannelAdapter {
   readonly channel: SalesChannel;
   getAuthorizationUrl(state: string): string;
@@ -58,7 +70,7 @@ export interface IChannelAdapter {
     shopId: string,
     items: StockPushItem[],
     isSandbox: boolean,
-  ): Promise<{ updated: number; mode: 'LIVE' | 'SANDBOX' }>;
+  ): Promise<StockPushResult>;
   verifyWebhookSignature(rawBody: string, signatureHeader: string | undefined): boolean;
   normalizeWebhookPayload(payload: any): NormalizedExternalOrder | null;
 }

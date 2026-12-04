@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
-import { Queue } from 'bullmq';
+import { Queue, UnrecoverableError } from 'bullmq';
 import {
   ConnectionStatus,
   OrderStatus,
@@ -14,7 +14,11 @@ import {
 import { PrismaService } from '../prisma/prisma.module';
 import { lockOrder, markStockUntracked, moveOrderStock } from '../orders/order-stock';
 import { CryptoService } from './crypto.service';
-import { IChannelAdapter, NormalizedExternalOrder } from './adapters/channel-adapter.interface';
+import {
+  IChannelAdapter,
+  NormalizedExternalOrder,
+  StockPushFailure,
+} from './adapters/channel-adapter.interface';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
 import { TikTokShopAdapter } from './adapters/tiktok.adapter';
 import { LazadaAdapter } from './adapters/lazada.adapter';
@@ -32,6 +36,10 @@ export function orderSyncDeduplicationId(channelConnectionId: string): string {
 
 export function listingImportDeduplicationId(channelConnectionId: string): string {
   return `import-listings-${channelConnectionId}`;
+}
+
+export function pushInventoryDeduplicationId(channelConnectionId: string): string {
+  return `push-inventory-${channelConnectionId}`;
 }
 
 export function isUniqueConstraintError(err: unknown): boolean {
@@ -53,6 +61,11 @@ export function safeErrorText(err: unknown): string {
     return typeof code === 'string' && code ? `Database error ${err.name} ${code}` : `Database error ${err.name}`;
   }
   return err.name || 'Unknown error';
+}
+
+// BullMQ keeps a thrown error's message and stack in Redis, so jobs hand it only the safe text.
+export function safeJobError(err: unknown): Error {
+  return err instanceof UnrecoverableError ? err : new Error(safeErrorText(err));
 }
 
 export type IngestResult =
@@ -97,6 +110,24 @@ export function listingImportRefusal(conn: {
   if (conn.status === ConnectionStatus.EXPIRED) return 'Shop authorization expired. Reconnect the shop.';
   if (conn.status !== ConnectionStatus.CONNECTED) return 'Shop is disconnected.';
   return null;
+}
+
+function connectionRefusal(conn: { status: ConnectionStatus } | null): string | null {
+  if (!conn) return 'Channel connection not found';
+  if (conn.status === ConnectionStatus.EXPIRED) return 'Shop authorization expired. Reconnect the shop.';
+  if (conn.status !== ConnectionStatus.CONNECTED) return 'Shop is disconnected.';
+  return null;
+}
+
+function availableStock(levels: { onHand: number; reserved: number }[]): number {
+  const onHand = levels.reduce((sum, level) => sum + level.onHand, 0);
+  const reserved = levels.reduce((sum, level) => sum + level.reserved, 0);
+  return Math.max(0, onHand - reserved);
+}
+
+interface PushTally {
+  total: number;
+  failed: StockPushFailure[];
 }
 
 function isUsablePhone(phone: string | null | undefined): phone is string {
@@ -208,6 +239,8 @@ export class ChannelSyncService {
         deduplication: { id: listingImportDeduplicationId(conn.id) },
         attempts: 3,
         backoff: { type: 'exponential', delay: 2000 },
+        removeOnComplete: true,
+        removeOnFail: 20,
       },
     );
 
@@ -234,20 +267,35 @@ export class ChannelSyncService {
       },
     });
 
-    await this.syncQueue.add(
-      'push-inventory',
-      { logId: log.id, organizationId, channelConnectionId, variantId },
-      { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
-    );
+    const options = {
+      jobId: log.id,
+      attempts: 3,
+      backoff: { type: 'exponential', delay: 2000 },
+      removeOnComplete: true,
+      removeOnFail: 20,
+    };
+    const job = channelConnectionId
+      ? await this.syncQueue.add(
+          'push-inventory',
+          { logId: log.id, organizationId, channelConnectionId },
+          { ...options, deduplication: { id: pushInventoryDeduplicationId(channelConnectionId) } },
+        )
+      : await this.syncQueue.add('push-inventory', { logId: log.id, organizationId, variantId }, options);
 
-    return log;
+    if (job.id === log.id) return log;
+
+    // The queue kept the pending push of this shop and answered with its id instead of adding a job.
+    await this.prisma.syncJobLog.delete({ where: { id: log.id } });
+    return this.prisma.syncJobLog.findFirst({
+      where: { id: job.id, organizationId, jobType: 'PUSH_INVENTORY' },
+    });
   }
 
   async enqueueWebhookProcessing(webhookEventId: string) {
     await this.syncQueue.add(
       'process-webhook',
       { webhookEventId },
-      { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
+      { attempts: 3, backoff: { type: 'exponential', delay: 2000 }, removeOnComplete: true, removeOnFail: 20 },
     );
   }
 
@@ -337,7 +385,7 @@ export class ChannelSyncService {
           finishedAt: new Date(),
         },
       });
-      throw err;
+      throw safeJobError(err);
     }
   }
 
@@ -348,62 +396,8 @@ export class ChannelSyncService {
     });
 
     try {
-      const listings = await this.prisma.channelListing.findMany({
-        where: {
-          ...(channelConnectionId ? { channelConnectionId } : {}),
-          ...(variantId ? { variantId } : {}),
-          channelConnection: { organizationId },
-        },
-        include: {
-          channelConnection: true,
-          variant: { include: { inventoryLevels: true } },
-        },
-      });
-
-      const byConn = new Map<string, typeof listings>();
-      for (const l of listings) {
-        const list = byConn.get(l.channelConnectionId) ?? [];
-        list.push(l);
-        byConn.set(l.channelConnectionId, list);
-      }
-
-      let totalUpdated = 0;
-      for (const [, connListings] of byConn.entries()) {
-        const conn = connListings[0].channelConnection;
-        const adapter = this.getAdapter(conn.channel);
-        const accessToken = conn.accessTokenEnc ? this.crypto.decrypt(conn.accessTokenEnc) : '';
-
-        const items = connListings.map((l) => {
-          const onHand = l.variant.inventoryLevels.reduce((s, lv) => s + lv.onHand, 0);
-          const reserved = l.variant.inventoryLevels.reduce((s, lv) => s + lv.reserved, 0);
-          return {
-            listingId: l.id,
-            externalItemId: l.externalItemId,
-            externalModelId: l.externalModelId,
-            externalSku: l.externalSku,
-            availableStock: Math.max(0, onHand - reserved),
-          };
-        });
-
-        const res = await adapter.pushInventory(accessToken, conn.shopId, items, conn.isSandbox);
-        totalUpdated += res.updated;
-
-        for (const it of items) {
-          await this.prisma.channelListing.update({
-            where: { id: it.listingId },
-            data: { lastPushedStock: it.availableStock, lastPushedAt: new Date() },
-          });
-        }
-      }
-
-      await this.prisma.syncJobLog.update({
-        where: { id: logId },
-        data: {
-          status: SyncJobStatus.COMPLETED,
-          summary: `Pushed stock for ${totalUpdated} mapped listing(s)`,
-          finishedAt: new Date(),
-        },
-      });
+      if (channelConnectionId) await this.pushShopStock(logId, organizationId, channelConnectionId);
+      else await this.broadcastSandboxStock(logId, organizationId, variantId);
     } catch (err) {
       const errorMessage = safeErrorText(err);
       this.logger.error(`Inventory push failed (${logId}): ${errorMessage}`);
@@ -415,8 +409,122 @@ export class ChannelSyncService {
           finishedAt: new Date(),
         },
       });
-      throw err;
+      throw safeJobError(err);
     }
+  }
+
+  private async pushShopStock(logId: string, organizationId: string, channelConnectionId: string) {
+    const conn = await this.prisma.channelConnection.findFirst({ where: { id: channelConnectionId, organizationId } });
+    const refusal = connectionRefusal(conn);
+    if (!conn || refusal) {
+      await this.prisma.syncJobLog.update({
+        where: { id: logId },
+        data: { status: SyncJobStatus.FAILED, errorMessage: refusal, finishedAt: new Date() },
+      });
+      return;
+    }
+
+    const listings = await this.prisma.channelListing.findMany({
+      where: { channelConnectionId: conn.id, variant: { product: { organizationId } } },
+      include: { variant: { include: { inventoryLevels: { where: { warehouse: { organizationId } } } } } },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    const tally = await this.pushListings(conn, listings);
+    await this.finishPush(logId, tally);
+  }
+
+  // Stock adjustments reach sandbox shops only; a live shop is pushed only when someone presses Push stock.
+  private async broadcastSandboxStock(logId: string, organizationId: string, variantId?: string) {
+    const listings = await this.prisma.channelListing.findMany({
+      where: {
+        ...(variantId ? { variantId } : {}),
+        channelConnection: { organizationId, isSandbox: true, status: ConnectionStatus.CONNECTED },
+        variant: { product: { organizationId } },
+      },
+      include: {
+        channelConnection: true,
+        variant: { include: { inventoryLevels: { where: { warehouse: { organizationId } } } } },
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    const byConn = new Map<string, typeof listings>();
+    for (const listing of listings) {
+      const list = byConn.get(listing.channelConnectionId) ?? [];
+      list.push(listing);
+      byConn.set(listing.channelConnectionId, list);
+    }
+
+    const tally: PushTally = { total: 0, failed: [] };
+    for (const connListings of byConn.values()) {
+      const result = await this.pushListings(connListings[0].channelConnection, connListings);
+      tally.total += result.total;
+      tally.failed.push(...result.failed);
+    }
+    await this.finishPush(logId, tally);
+  }
+
+  private async pushListings(
+    conn: { channel: SalesChannel; shopId: string; isSandbox: boolean; accessTokenEnc: string | null },
+    listings: {
+      id: string;
+      externalItemId: string;
+      externalModelId: string | null;
+      externalSku: string;
+      variant: { inventoryLevels: { onHand: number; reserved: number }[] };
+    }[],
+  ): Promise<PushTally> {
+    if (listings.length === 0) return { total: 0, failed: [] };
+
+    const items = listings.map((listing) => ({
+      listingId: listing.id,
+      externalItemId: listing.externalItemId,
+      externalModelId: listing.externalModelId,
+      externalSku: listing.externalSku,
+      availableStock: availableStock(listing.variant.inventoryLevels),
+    }));
+    const adapter = this.getAdapter(conn.channel);
+    const accessToken = conn.accessTokenEnc ? this.crypto.decrypt(conn.accessTokenEnc) : '';
+    const result = await adapter.pushInventory(accessToken, conn.shopId, items, conn.isSandbox);
+
+    const failed = result.failed ?? [];
+    const refused = new Set(failed.map((failure) => failure.externalSku));
+    const pushedAt = new Date();
+    for (const item of items) {
+      if (refused.has(item.externalSku)) continue;
+      await this.prisma.channelListing.update({
+        where: { id: item.listingId },
+        data: { lastPushedStock: item.availableStock, lastPushedAt: pushedAt },
+      });
+    }
+    return { total: items.length, failed };
+  }
+
+  private async finishPush(logId: string, tally: PushTally) {
+    if (tally.failed.length === 0) {
+      await this.prisma.syncJobLog.update({
+        where: { id: logId },
+        data: {
+          status: SyncJobStatus.COMPLETED,
+          summary: `Pushed stock for ${tally.total} mapped listing(s)`,
+          finishedAt: new Date(),
+        },
+      });
+      return;
+    }
+
+    const refused = tally.failed.map((failure) => `${failure.externalSku} (${failure.reason})`);
+    this.logger.warn(`Inventory push ${logId}: ${tally.failed.length} listing(s) not taken by the marketplace`);
+    await this.prisma.syncJobLog.update({
+      where: { id: logId },
+      data: {
+        status: SyncJobStatus.FAILED,
+        summary: `Pushed stock for ${tally.total - tally.failed.length} of ${tally.total} mapped listing(s)`,
+        errorMessage: `Shopee did not take stock for ${tally.failed.length} listing(s): ${capList(refused)}`,
+        finishedAt: new Date(),
+      },
+    });
   }
 
   async executeWebhookEvent(webhookEventId: string) {
@@ -515,7 +623,7 @@ export class ChannelSyncService {
           attempts: { increment: 1 },
         },
       });
-      throw err;
+      throw safeJobError(err);
     }
   }
 

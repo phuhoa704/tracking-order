@@ -220,6 +220,8 @@ describe('queueing a listing import', () => {
         deduplication: { id: 'import-listings-conn-1' },
         attempts: 3,
         backoff: { type: 'exponential', delay: 2000 },
+        removeOnComplete: true,
+        removeOnFail: 20,
       },
     );
     expect(listingImportDeduplicationId('conn-1')).toBe('import-listings-conn-1');
@@ -375,7 +377,13 @@ describe('importing listings', () => {
     );
     const log = { id: 'log-fail', status: SyncJobStatus.QUEUED } as Row;
     t.db.logs.push(log);
-    await expect(new ListingImportService(t.prisma as any, { decrypt: () => TOKEN } as any, t.shopee as any).importListings('log-fail', ORG, 'conn-1')).rejects.toBeInstanceOf(ShopeeApiError);
+    const error = await new ListingImportService(t.prisma as any, { decrypt: () => TOKEN } as any, t.shopee as any)
+      .importListings('log-fail', ORG, 'conn-1')
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain('error_auth');
+    expect((error as Error).message).toBe(log.errorMessage);
+    expect((error as Error).message).not.toContain(TOKEN);
 
     expect(t.catalogSize()).toEqual(before);
     expect(log.status).toBe(SyncJobStatus.FAILED);
@@ -429,14 +437,19 @@ describe('importing listings', () => {
     t.prisma.product.create.mockRejectedValueOnce(failure);
     t.db.logs.push({ id: 'log-db', status: SyncJobStatus.QUEUED });
     t.shopee.fetchListings.mockResolvedValue([listing('810', undefined, 'NEW-1')]);
-    await expect(
-      new ListingImportService(t.prisma as any, t.crypto as any, t.shopee as any).importListings('log-db', ORG, 'conn-1'),
-    ).rejects.toBe(failure);
+    const error = await new ListingImportService(t.prisma as any, t.crypto as any, t.shopee as any)
+      .importListings('log-db', ORG, 'conn-1')
+      .catch((e: unknown) => e);
+    expect(error).not.toBe(failure);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).name).toBe('Error');
+    expect((error as Error).message).toBe(text);
     expect(t.db.logs[0]).toMatchObject({ status: SyncJobStatus.FAILED, errorMessage: text });
     expect(loggerOutput()).toContain(text);
     for (const secret of ['0912345678', '12 Secret Street']) {
       expect(t.db.logs[0].errorMessage).not.toContain(secret);
       expect(loggerOutput()).not.toContain(secret);
+      expect(String((error as Error).stack)).not.toContain(secret);
     }
   });
 

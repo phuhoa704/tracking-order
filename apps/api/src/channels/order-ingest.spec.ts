@@ -970,9 +970,10 @@ describe('order ingest: stock moves', () => {
       withLevel(h, 10, 4);
       h.prisma.order.create.mockRejectedValueOnce(uniqueError());
 
-      await expect(h.sync([newOrder(OrderStatus.CONFIRMED)])).rejects.toBeInstanceOf(
-        Prisma.PrismaClientKnownRequestError,
-      );
+      const error = await h.sync([newOrder(OrderStatus.CONFIRMED)]).catch((e: unknown) => e);
+      expect(error).not.toBeInstanceOf(Prisma.PrismaClientKnownRequestError);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe('Database error PrismaClientKnownRequestError P2002');
 
       expect(h.db.orders).toHaveLength(0);
       expect(h.db.movements).toHaveLength(0);

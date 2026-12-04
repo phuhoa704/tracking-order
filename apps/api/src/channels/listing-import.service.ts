@@ -5,7 +5,7 @@ import { PrismaService } from '../prisma/prisma.module';
 import { CryptoService } from './crypto.service';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
 import { ShopeeListing } from './adapters/shopee-listings';
-import { capList, listingImportRefusal, safeErrorText } from './channel-sync.service';
+import { capList, listingImportRefusal, safeErrorText, safeJobError } from './channel-sync.service';
 
 export const IMPORTED_STOCK_NOTE = 'Imported from Shopee';
 
@@ -232,7 +232,7 @@ export class ListingImportService {
           finishedAt: new Date(),
         },
       });
-      throw err;
+      throw safeJobError(err);
     }
   }
 }
