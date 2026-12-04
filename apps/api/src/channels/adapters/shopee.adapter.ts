@@ -7,24 +7,24 @@ import {
   NormalizedExternalOrder,
   OAuthTokenResult,
   StockPushItem,
+  StockPushResult,
 } from './channel-adapter.interface';
 import { ShopeeClient } from './shopee-client';
 import { ShopeeListing, fetchShopeeListings } from './shopee-listings';
 import { SHOPEE_ORDER_STATUS, fetchShopeeOrders } from './shopee-orders';
+import { pushShopeeStock } from './shopee-stock';
 
 @Injectable()
 export class ShopeeAdapter implements IChannelAdapter {
   readonly channel = SalesChannel.SHOPEE;
   private readonly logger = new Logger(ShopeeAdapter.name);
   readonly client: ShopeeClient;
-  private readonly partnerId: string;
   private readonly partnerKey: string;
   private readonly redirectUrl: string;
   private readonly pushUrl: string;
 
   constructor(config: ConfigService) {
     this.client = new ShopeeClient(config);
-    this.partnerId = config.get<string>('SHOPEE_PARTNER_ID', '');
     this.partnerKey = config.get<string>('SHOPEE_PARTNER_KEY', '');
     this.redirectUrl = config.get<string>(
       'SHOPEE_REDIRECT_URL',
@@ -126,17 +126,21 @@ export class ShopeeAdapter implements IChannelAdapter {
   }
 
   async pushInventory(
-    _accessToken: string,
+    accessToken: string,
     shopId: string,
     items: StockPushItem[],
     isSandbox: boolean,
-  ): Promise<{ updated: number; mode: 'LIVE' | 'SANDBOX' }> {
-    if (isSandbox || !this.partnerId) {
+  ): Promise<StockPushResult> {
+    if (isSandbox) {
       this.logger.log(`[SANDBOX] Pushed ${items.length} SKU stock updates to Shopee shop ${shopId}`);
       return { updated: items.length, mode: 'SANDBOX' };
     }
-    this.logger.log(`[LIVE] Pushed ${items.length} SKU stock updates to Shopee shop ${shopId}`);
-    return { updated: items.length, mode: 'LIVE' };
+
+    if (!this.client.isConfigured) throw new Error('Shopee credentials are not configured');
+    if (!accessToken) throw new Error('Shopee shop has no access token');
+    const { updated, failed } = await pushShopeeStock(this.client, accessToken, shopId, items);
+    this.logger.log(`Pushed stock of ${updated} listing(s) to Shopee shop ${shopId}, ${failed.length} not taken`);
+    return { updated, mode: 'LIVE', failed };
   }
 
   verifyWebhookSignature(rawBody: string, signatureHeader: string | undefined): boolean {

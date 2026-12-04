@@ -556,12 +556,16 @@ describe('job error text', () => {
     function createSync() {
       const logs: Row[] = [{ id: 'log-1', status: SyncJobStatus.QUEUED }];
       const events: Row[] = [];
+      const queue = { add: jest.fn(async (_name: string, _data: Row, opts: Row) => ({ id: opts?.jobId })) };
       const prisma = {
         syncJobLog: {
           update: jest.fn(async ({ where, data }: Row) => Object.assign(logs.find((l) => l.id === where.id)!, data)),
         },
         channelConnection: {
           findUniqueOrThrow: jest.fn(async () => connectionRow({ isSandbox: false, lastSyncedAt: null })),
+          findFirst: jest.fn(async ({ where }: Row) =>
+            where.id === 'conn-a' && where.organizationId === ORG ? connectionRow({ isSandbox: false }) : null,
+          ),
         },
         channelListing: { findMany: jest.fn(async () => Promise.reject(buyerPrismaError())) },
         webhookEvent: {
@@ -581,9 +585,9 @@ describe('job error text', () => {
         shopee as any,
         {} as any,
         {} as any,
-        { add: jest.fn() } as any,
+        queue as any,
       );
-      return { service, logs, events };
+      return { service, logs, events, prisma, queue };
     }
 
     function expectNoBuyerData(texts: unknown[]) {
@@ -591,40 +595,78 @@ describe('job error text', () => {
       for (const secret of [BUYER.name, BUYER.phone, BUYER.address]) expect(joined).not.toContain(secret);
     }
 
+    async function thrownBy(run: Promise<unknown>): Promise<Error> {
+      const error = await run.then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      expect(error).toBeInstanceOf(Error);
+      return error as Error;
+    }
+
+    function expectSafeJobError(error: Error, stored: string) {
+      expect(error).not.toBeInstanceOf(Prisma.PrismaClientValidationError);
+      expect(error.name).toBe('Error');
+      expect(error.message).toBe(stored);
+      expectNoBuyerData([error.message, error.stack]);
+    }
+
     it('stores and logs only the error name of a failed order sync', async () => {
       const { service, logs } = createSync();
-      await expect(service.executeOrderSync('log-1', 'conn-a')).rejects.toBeInstanceOf(
-        Prisma.PrismaClientValidationError,
-      );
+      const error = await thrownBy(service.executeOrderSync('log-1', 'conn-a'));
       expect(logs[0]).toMatchObject({
         status: SyncJobStatus.FAILED,
         errorMessage: 'Database error PrismaClientValidationError',
       });
       expect(logged.join('\n')).toContain('Database error PrismaClientValidationError');
       expectNoBuyerData([logs[0].errorMessage]);
+      expectSafeJobError(error, 'Database error PrismaClientValidationError');
     });
 
     it('stores and logs only the error name of a failed stock push', async () => {
       const { service, logs } = createSync();
-      await expect(service.executeInventoryPush('log-1', ORG, 'conn-a')).rejects.toBeInstanceOf(
-        Prisma.PrismaClientValidationError,
-      );
+      const error = await thrownBy(service.executeInventoryPush('log-1', ORG, 'conn-a'));
       expect(logs[0]).toMatchObject({
         status: SyncJobStatus.FAILED,
         errorMessage: 'Database error PrismaClientValidationError',
       });
       expectNoBuyerData([logs[0].errorMessage]);
+      expectSafeJobError(error, 'Database error PrismaClientValidationError');
+    });
+
+    it('rethrows an UnrecoverableError of a failed stock push unchanged', async () => {
+      const { service, logs, prisma } = createSync();
+      const failure = new UnrecoverableError('Organization has no warehouse');
+      prisma.channelListing.findMany.mockImplementationOnce(async () => Promise.reject(failure));
+      await expect(service.executeInventoryPush('log-1', ORG, 'conn-a')).rejects.toBe(failure);
+      expect(logs[0]).toMatchObject({ status: SyncJobStatus.FAILED, errorMessage: 'Organization has no warehouse' });
     });
 
     it('stores only the error name of a failed webhook event', async () => {
       const { service, events } = createSync();
       events.push({ id: 'evt-1', provider: SalesChannel.SHOPEE, shopId: 'shop-a', status: WebhookStatus.PENDING, payload: {} });
-      await expect(service.executeWebhookEvent('evt-1')).rejects.toBeInstanceOf(Prisma.PrismaClientValidationError);
+      const error = await thrownBy(service.executeWebhookEvent('evt-1'));
       expect(events[0]).toMatchObject({
         status: WebhookStatus.FAILED,
         errorMessage: 'Database error PrismaClientValidationError',
       });
       expectNoBuyerData([events[0].errorMessage]);
+      expectSafeJobError(error, 'Database error PrismaClientValidationError');
+    });
+
+    it('trims finished and failed webhook jobs', async () => {
+      const { service, queue } = createSync();
+      await service.enqueueWebhookProcessing('evt-1');
+      expect(queue.add).toHaveBeenCalledWith(
+        'process-webhook',
+        { webhookEventId: 'evt-1' },
+        {
+          attempts: 3,
+          backoff: { type: 'exponential', delay: 2000 },
+          removeOnComplete: true,
+          removeOnFail: 20,
+        },
+      );
     });
   });
 });
