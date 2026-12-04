@@ -24,6 +24,10 @@ export const ORDER_SYNC_OVERLAP_MS = 10 * 60_000;
 
 const LIST_CAP = 20;
 
+export function orderSyncDeduplicationId(channelConnectionId: string): string {
+  return `sync-orders-${channelConnectionId}`;
+}
+
 export type IngestResult =
   | { kind: 'created' }
   | { kind: 'updated' }
@@ -93,13 +97,42 @@ export class ChannelSyncService {
       },
     });
 
-    await this.syncQueue.add(
+    const job = await this.syncQueue.add(
       'sync-orders',
       { logId: log.id, organizationId, channelConnectionId },
-      { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
+      {
+        jobId: log.id,
+        deduplication: { id: orderSyncDeduplicationId(channelConnectionId) },
+        attempts: 3,
+        backoff: { type: 'exponential', delay: 2000 },
+        removeOnComplete: true,
+        removeOnFail: 20,
+      },
     );
 
-    return log;
+    if (job.id === log.id) return log;
+
+    // The queue kept the pending sync of this shop and answered with its id instead of adding a job.
+    await this.prisma.syncJobLog.delete({ where: { id: log.id } });
+    return this.prisma.syncJobLog.findFirst({ where: { id: job.id, organizationId } });
+  }
+
+  async enqueueScheduledOrderSyncs(): Promise<void> {
+    if (!this.shopeeAdapter.client.isConfigured) return;
+
+    const connections = await this.prisma.channelConnection.findMany({
+      where: { channel: SalesChannel.SHOPEE, isSandbox: false, status: ConnectionStatus.CONNECTED },
+      select: { id: true, organizationId: true },
+    });
+
+    for (const conn of connections) {
+      try {
+        await this.enqueueOrderSync(conn.organizationId, conn.id);
+      } catch (err) {
+        const name = err instanceof Error ? err.name : 'UnknownError';
+        this.logger.error(`Scheduled order sync of connection ${conn.id} could not be queued: ${name}`);
+      }
+    }
   }
 
   async enqueueListingImport(

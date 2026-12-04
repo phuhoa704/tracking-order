@@ -3,6 +3,7 @@ import { Logger } from '@nestjs/common';
 import { Job } from 'bullmq';
 import { CHANNEL_SYNC_QUEUE, ChannelSyncService } from './channel-sync.service';
 import { ListingImportService } from './listing-import.service';
+import { SHOPEE_ORDER_SYNC_JOB } from './shopee-order-sync-scheduler.service';
 import { SHOPEE_TOKEN_REFRESH_JOB, ShopeeTokenRefreshService } from './shopee-token-refresh.service';
 
 @Processor(CHANNEL_SYNC_QUEUE)
@@ -44,6 +45,10 @@ export class ChannelSyncProcessor extends WorkerHost {
 
       case 'process-webhook':
         await this.syncService.executeWebhookEvent(job.data.webhookEventId);
+        return;
+
+      case SHOPEE_ORDER_SYNC_JOB:
+        await this.syncService.enqueueScheduledOrderSyncs();
         return;
 
       case SHOPEE_TOKEN_REFRESH_JOB:

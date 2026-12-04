@@ -9,6 +9,7 @@ import { ChannelSyncProcessor } from './channel-sync.processor';
 import { ChannelsController, WebhooksController } from './channels.controller';
 import { ShopeeOAuthController, ShopeeOAuthService } from './shopee-oauth.controller';
 import { ShopeeTokenRefreshService } from './shopee-token-refresh.service';
+import { ShopeeOrderSyncSchedulerService } from './shopee-order-sync-scheduler.service';
 import { ListingImportService } from './listing-import.service';
 
 @Global()
@@ -28,6 +29,7 @@ import { ListingImportService } from './listing-import.service';
     ChannelSyncProcessor,
     ShopeeOAuthService,
     ShopeeTokenRefreshService,
+    ShopeeOrderSyncSchedulerService,
     ListingImportService,
   ],
   exports: [ChannelSyncService, CryptoService],
