@@ -21,7 +21,7 @@ One row per feature; Summary ≤ 300 characters: what it does, main screens, mai
 | Localization | UI in English and Vietnamese via next-intl with a language switcher. (apps/web/messages, LanguageSwitcher) | none | done |
 | Live Shopee connection | Connect a real Shopee shop (test or live env) by OAuth, refresh tokens, pull real orders every 10 min (15-day first window), import listings as products and mappings, push stock by hand. Screen: /channels, /channels/callback/shopee. API: /channels/shopee/*. | docs/specs/marketplace-sync.md | in progress |
 | Channel permissions | Only Owner and Manager connect or disconnect shops, map SKUs, import listings and push stock; other roles view /channels and run Sync orders. API: /channels (403 for other roles). | docs/specs/marketplace-sync.md | in progress |
-| Clean production data setup | Seed without demo data (SEED_DEMO=false pnpm db:seed): only locations, organization, owner and a default warehouse; Simulate webhook hidden on live shops. | none | in progress |
+| Clean production data setup | Seed without demo data (SEED_DEMO=false pnpm db:seed): only locations, organization, owner and a default warehouse; Simulate webhook hidden on live shops. | docs/specs/data-setup.md | in progress |
 | Live TikTok Shop connection | Connect a real TikTok Shop by OAuth, pull orders, push stock, verify webhooks (API details unverified). Screen: /channels. | none | planned |
 | Shopee push webhooks | Receive Shopee order push on a stable public URL as a fast path next to polling. API: /webhooks/shopee. | none | planned |
 | Live Lazada connection | Connect a real Lazada shop, orders and stock. Screen: /channels. | none | planned |

@@ -20,6 +20,7 @@ Monorepo built with **Next.js 15** (App Router), **NestJS 11**, **Prisma + Postg
    pnpm db:push
    pnpm db:seed
    ```
+   For a real organization without demo data, seed an empty database with `SEED_DEMO=false pnpm db:seed` (PowerShell: `$env:SEED_DEMO='false'; pnpm db:seed`): only locations, the organization, the owner and a default warehouse.
 
 4. **Run Frontend & Backend in dev mode**
    ```bash
