@@ -52,7 +52,45 @@ export function parseSeedDemo(value: string | undefined): boolean {
   throw new Error('SEED_DEMO must be true or false');
 }
 
-export async function seed(prisma: PrismaClient, opts: { demo: boolean }): Promise<void> {
+export type SeedOwner = { email: string; password: string };
+export type SeedOptions = { demo: true } | { demo: false; owner: SeedOwner };
+
+const DEMO_EMAIL = 'admin@oms.vn';
+const DEMO_PASSWORD = 'Admin123!';
+const ORG_SLUG = 'saigon-commerce';
+
+export function parseSeedOwner(env: { SEED_OWNER_EMAIL?: string; SEED_OWNER_PASSWORD?: string }): SeedOwner {
+  const rawEmail = env.SEED_OWNER_EMAIL ?? '';
+  const password = env.SEED_OWNER_PASSWORD ?? '';
+  if (rawEmail.trim() === '' || password.trim() === '') {
+    throw new Error('SEED_OWNER_EMAIL and SEED_OWNER_PASSWORD are required when SEED_DEMO=false');
+  }
+
+  const email = rawEmail.trim().toLowerCase();
+  const parts = email.split('@');
+  const domain = parts[1] ?? '';
+  const validEmail =
+    !/\s/.test(email) &&
+    parts.length === 2 &&
+    parts[0] !== '' &&
+    domain.includes('.') &&
+    !domain.startsWith('.') &&
+    !domain.endsWith('.');
+  if (!validEmail || email === DEMO_EMAIL) {
+    throw new Error('SEED_OWNER_EMAIL must be an email address other than admin@oms.vn');
+  }
+
+  const lowered = password.toLowerCase();
+  if (password.length < 12 || lowered === DEMO_PASSWORD.toLowerCase() || lowered === email) {
+    throw new Error(
+      'SEED_OWNER_PASSWORD must be at least 12 characters and differ from the demo password and the owner email',
+    );
+  }
+
+  return { email, password };
+}
+
+async function seedLocations(prisma: PrismaClient): Promise<void> {
   console.log('Seeding Vietnam locations...');
   for (const loc of VN_LOCATIONS) {
     await prisma.vnLocation.upsert({
@@ -61,18 +99,89 @@ export async function seed(prisma: PrismaClient, opts: { demo: boolean }): Promi
       create: loc,
     });
   }
+}
 
-  console.log('Seeding demo organization & admin user...');
-  const org = await prisma.organization.upsert({
-    where: { slug: 'saigon-commerce' },
+function upsertOrganization(prisma: PrismaClient) {
+  return prisma.organization.upsert({
+    where: { slug: ORG_SLUG },
     update: {},
     create: {
       name: 'Saigon Commerce Co.',
-      slug: 'saigon-commerce',
+      slug: ORG_SLUG,
       phone: '0909123456',
       address: '123 Lê Lợi, Phường Bến Nghé, Quận 1, TP. Hồ Chí Minh',
     },
   });
+}
+
+function upsertOwnerMembership(prisma: PrismaClient, userId: string, organizationId: string) {
+  return prisma.membership.upsert({
+    where: { userId_organizationId: { userId, organizationId } },
+    update: { role: Role.OWNER },
+    create: {
+      userId,
+      organizationId,
+      role: Role.OWNER,
+    },
+  });
+}
+
+function upsertDefaultWarehouse(prisma: PrismaClient, organizationId: string) {
+  return prisma.warehouse.upsert({
+    where: { organizationId_code: { organizationId, code: 'WH-HCM-01' } },
+    update: {},
+    create: {
+      organizationId,
+      name: 'Kho HCM - Quận 1',
+      code: 'WH-HCM-01',
+      address: '123 Lê Lợi, Phường Bến Nghé, Quận 1',
+      provinceCode: '79',
+      districtCode: '760',
+      wardCode: '26734',
+      isDefault: true,
+    },
+  });
+}
+
+async function seedClean(prisma: PrismaClient, owner: SeedOwner): Promise<void> {
+  const existingUser = await prisma.user.findUnique({ where: { email: owner.email } });
+  if (existingUser) {
+    throw new Error('SEED_OWNER_EMAIL already belongs to an account; the clean seed never changes an existing account');
+  }
+  const existingOrg = await prisma.organization.findUnique({ where: { slug: ORG_SLUG } });
+  if (existingOrg) {
+    throw new Error('Organization saigon-commerce already exists; the clean seed needs an empty database');
+  }
+
+  await seedLocations(prisma);
+
+  console.log('Seeding organization & owner...');
+  const org = await upsertOrganization(prisma);
+  const ownerUser = await prisma.user.create({
+    data: {
+      email: owner.email,
+      passwordHash: await bcrypt.hash(owner.password, 10),
+      fullName: 'Owner',
+    },
+  });
+  await upsertOwnerMembership(prisma, ownerUser.id, org.id);
+  await upsertDefaultWarehouse(prisma, org.id);
+
+  console.log(
+    `Clean seed completed (no demo data). Sign in as ${owner.email} and rename the organization in Profile.`,
+  );
+}
+
+export async function seed(prisma: PrismaClient, opts: SeedOptions): Promise<void> {
+  if (!opts.demo) {
+    await seedClean(prisma, opts.owner);
+    return;
+  }
+
+  await seedLocations(prisma);
+
+  console.log('Seeding demo organization & admin user...');
+  const org = await upsertOrganization(prisma);
 
   const passwordHash = await bcrypt.hash('Admin123!', 10);
   const admin = await prisma.user.upsert({
@@ -86,37 +195,9 @@ export async function seed(prisma: PrismaClient, opts: { demo: boolean }): Promi
     },
   });
 
-  await prisma.membership.upsert({
-    where: { userId_organizationId: { userId: admin.id, organizationId: org.id } },
-    update: { role: Role.OWNER },
-    create: {
-      userId: admin.id,
-      organizationId: org.id,
-      role: Role.OWNER,
-    },
-  });
+  await upsertOwnerMembership(prisma, admin.id, org.id);
 
-  const warehouse = await prisma.warehouse.upsert({
-    where: { organizationId_code: { organizationId: org.id, code: 'WH-HCM-01' } },
-    update: {},
-    create: {
-      organizationId: org.id,
-      name: 'Kho HCM - Quận 1',
-      code: 'WH-HCM-01',
-      address: '123 Lê Lợi, Phường Bến Nghé, Quận 1',
-      provinceCode: '79',
-      districtCode: '760',
-      wardCode: '26734',
-      isDefault: true,
-    },
-  });
-
-  if (!opts.demo) {
-    console.log(
-      'Clean seed completed (no demo data). Sign in: admin@oms.vn / Admin123! and change this password in Profile.',
-    );
-    return;
-  }
+  const warehouse = await upsertDefaultWarehouse(prisma, org.id);
 
   const warehouseHn = await prisma.warehouse.upsert({
     where: { organizationId_code: { organizationId: org.id, code: 'WH-HN-01' } },
@@ -473,9 +554,10 @@ export async function seed(prisma: PrismaClient, opts: { demo: boolean }): Promi
 }
 
 async function main(): Promise<void> {
-  let demo: boolean;
+  let opts: SeedOptions;
   try {
-    demo = parseSeedDemo(process.env.SEED_DEMO);
+    const demo = parseSeedDemo(process.env.SEED_DEMO);
+    opts = demo ? { demo: true } : { demo: false, owner: parseSeedOwner(process.env) };
   } catch (e) {
     console.error((e as Error).message);
     process.exit(1);
@@ -483,9 +565,9 @@ async function main(): Promise<void> {
 
   const prisma = new PrismaClient();
   try {
-    await seed(prisma, { demo });
+    await seed(prisma, opts);
   } catch (e) {
-    console.error(e);
+    console.error(e instanceof Error ? e.message : 'Seed failed');
     process.exitCode = 1;
   } finally {
     await prisma.$disconnect();
