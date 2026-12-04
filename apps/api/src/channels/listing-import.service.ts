@@ -1,10 +1,11 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { UnrecoverableError } from 'bullmq';
 import { StockMovementType, SyncJobStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { CryptoService } from './crypto.service';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
 import { ShopeeListing } from './adapters/shopee-listings';
-import { capList, listingImportRefusal } from './channel-sync.service';
+import { capList, listingImportRefusal, safeErrorText } from './channel-sync.service';
 
 export const IMPORTED_STOCK_NOTE = 'Imported from Shopee';
 
@@ -63,7 +64,7 @@ export class ListingImportService {
         where: { organizationId },
         orderBy: { isDefault: 'desc' },
       });
-      if (!warehouse) throw new Error('Organization has no warehouse');
+      if (!warehouse) throw new UnrecoverableError('Organization has no warehouse');
 
       const accessToken = conn.accessTokenEnc ? this.crypto.decrypt(conn.accessTokenEnc) : '';
       const listings = await this.shopeeAdapter.fetchListings(accessToken, conn.shopId);
@@ -220,13 +221,14 @@ export class ListingImportService {
           finishedAt: new Date(),
         },
       });
-    } catch (err: any) {
-      this.logger.error(`Listing import failed (${logId}): ${err.message}`);
+    } catch (err) {
+      const errorMessage = safeErrorText(err);
+      this.logger.error(`Listing import failed (${logId}): ${errorMessage}`);
       await this.prisma.syncJobLog.update({
         where: { id: logId },
         data: {
           status: SyncJobStatus.FAILED,
-          errorMessage: err.message || 'Unknown error',
+          errorMessage,
           finishedAt: new Date(),
         },
       });

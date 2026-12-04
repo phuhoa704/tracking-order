@@ -28,6 +28,14 @@ export class ShopeeApiError extends Error {
 
 type ShopeeParams = Record<string, unknown>;
 
+function isHttpsUrl(value: string): boolean {
+  try {
+    return new URL(value).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 interface ShopeeTokenResponse {
   access_token?: string;
   refresh_token?: string;
@@ -51,6 +59,7 @@ export class ShopeeClient {
     else throw new Error(`Invalid SHOPEE_ENV "${rawEnv}": use test or live`);
 
     const override = (config.get<string>('SHOPEE_API_HOST', '') ?? '').trim();
+    if (override && !isHttpsUrl(override)) throw new Error('SHOPEE_API_HOST must be an https:// URL');
     this.host = override ? override.replace(/\/+$/, '') : host;
   }
 

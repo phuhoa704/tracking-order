@@ -18,14 +18,28 @@ import {
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import type { Request } from 'express';
 import { IsBoolean, IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
-import { ConnectionStatus, Role, SalesChannel, WebhookStatus } from '@oms/database';
+import { ConnectionStatus, Prisma, Role, SalesChannel, WebhookStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { AuthUser, CurrentUser, JwtAuthGuard } from '../auth/auth.decorators';
 import { FORBIDDEN_ROLE_MESSAGE, membershipRole, Roles, RolesGuard } from '../auth/roles.guard';
 import { CryptoService } from './crypto.service';
-import { ChannelSyncService, SIMULATED_CONNECTION_KEY } from './channel-sync.service';
+import { ChannelSyncService, isUniqueConstraintError, SIMULATED_CONNECTION_KEY } from './channel-sync.service';
 
 export const CHANNEL_MANAGER_ROLES: Role[] = [Role.OWNER, Role.MANAGER];
+export const SHOP_HELD_ELSEWHERE_MESSAGE = 'This shop is already connected by another organization';
+
+export const CONNECTION_PUBLIC_SELECT = {
+  id: true,
+  channel: true,
+  shopId: true,
+  shopName: true,
+  status: true,
+  isSandbox: true,
+  tokenExpiresAt: true,
+  lastSyncedAt: true,
+  createdAt: true,
+  updatedAt: true,
+} satisfies Prisma.ChannelConnectionSelect;
 
 class ConnectChannelDto {
   @IsEnum(SalesChannel)
@@ -85,7 +99,8 @@ export class ChannelsController {
   list(@CurrentUser() user: AuthUser) {
     return this.prisma.channelConnection.findMany({
       where: { organizationId: user.organizationId },
-      include: {
+      select: {
+        ...CONNECTION_PUBLIC_SELECT,
         _count: { select: { listings: true } },
         listings: {
           include: {
@@ -110,40 +125,46 @@ export class ChannelsController {
       select: { id: true },
     });
     if (heldElsewhere) {
-      throw new ConflictException('This shop is already connected by another organization');
+      throw new ConflictException(SHOP_HELD_ELSEWHERE_MESSAGE);
     }
 
     const adapter = this.syncService.getAdapter(dto.channel);
     const tokenResult = await adapter.exchangeAuthCode(dto.authCode || 'sandbox_code', dto.shopId);
 
-    return this.prisma.channelConnection.upsert({
-      where: {
-        organizationId_channel_shopId: {
+    try {
+      return await this.prisma.channelConnection.upsert({
+        where: {
+          organizationId_channel_shopId: {
+            organizationId: user.organizationId,
+            channel: dto.channel,
+            shopId: dto.shopId,
+          },
+        },
+        update: {
+          shopName: dto.shopName,
+          isSandbox: dto.isSandbox ?? true,
+          status: ConnectionStatus.CONNECTED,
+          accessTokenEnc: this.crypto.encrypt(tokenResult.accessToken),
+          refreshTokenEnc: this.crypto.encrypt(tokenResult.refreshToken),
+          tokenExpiresAt: tokenResult.expiresAt,
+        },
+        create: {
           organizationId: user.organizationId,
           channel: dto.channel,
           shopId: dto.shopId,
+          shopName: dto.shopName,
+          isSandbox: dto.isSandbox ?? true,
+          status: ConnectionStatus.CONNECTED,
+          accessTokenEnc: this.crypto.encrypt(tokenResult.accessToken),
+          refreshTokenEnc: this.crypto.encrypt(tokenResult.refreshToken),
+          tokenExpiresAt: tokenResult.expiresAt,
         },
-      },
-      update: {
-        shopName: dto.shopName,
-        isSandbox: dto.isSandbox ?? true,
-        status: ConnectionStatus.CONNECTED,
-        accessTokenEnc: this.crypto.encrypt(tokenResult.accessToken),
-        refreshTokenEnc: this.crypto.encrypt(tokenResult.refreshToken),
-        tokenExpiresAt: tokenResult.expiresAt,
-      },
-      create: {
-        organizationId: user.organizationId,
-        channel: dto.channel,
-        shopId: dto.shopId,
-        shopName: dto.shopName,
-        isSandbox: dto.isSandbox ?? true,
-        status: ConnectionStatus.CONNECTED,
-        accessTokenEnc: this.crypto.encrypt(tokenResult.accessToken),
-        refreshTokenEnc: this.crypto.encrypt(tokenResult.refreshToken),
-        tokenExpiresAt: tokenResult.expiresAt,
-      },
-    });
+        select: CONNECTION_PUBLIC_SELECT,
+      });
+    } catch (err) {
+      if (isUniqueConstraintError(err)) throw new ConflictException(SHOP_HELD_ELSEWHERE_MESSAGE);
+      throw err;
+    }
   }
 
   @Post(':id/listings')
@@ -158,25 +179,35 @@ export class ChannelsController {
     });
     if (!conn) throw new BadRequestException('Channel connection not found');
 
+    const variant = await this.prisma.productVariant.findFirst({
+      where: { id: dto.variantId, product: { organizationId: user.organizationId } },
+      select: { id: true },
+    });
+    if (!variant) throw new BadRequestException('Product variant not found');
+
+    const sku = dto.externalSku.trim();
+    const existing = await this.prisma.channelListing.findFirst({
+      where: { channelConnectionId: id, externalSku: { equals: sku, mode: 'insensitive' } },
+      select: { id: true },
+      orderBy: { updatedAt: 'desc' },
+    });
+
     return this.prisma.channelListing.upsert({
-      where: {
-        channelConnectionId_externalSku: {
-          channelConnectionId: id,
-          externalSku: dto.externalSku.trim().toUpperCase(),
-        },
-      },
+      where: existing
+        ? { id: existing.id }
+        : { channelConnectionId_externalSku: { channelConnectionId: id, externalSku: sku.toUpperCase() } },
       update: {
-        variantId: dto.variantId,
+        variantId: variant.id,
         externalItemId: dto.externalItemId,
         externalModelId: dto.externalModelId,
         externalName: dto.externalName,
       },
       create: {
         channelConnectionId: id,
-        variantId: dto.variantId,
+        variantId: variant.id,
         externalItemId: dto.externalItemId,
         externalModelId: dto.externalModelId,
-        externalSku: dto.externalSku.trim().toUpperCase(),
+        externalSku: sku.toUpperCase(),
         externalName: dto.externalName,
       },
     });

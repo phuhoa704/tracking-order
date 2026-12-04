@@ -5,6 +5,7 @@ import {
   StockMovementType,
   OrderStatus,
   PaymentMethod,
+  Prisma,
   SalesChannel,
   SyncJobStatus,
   WebhookStatus,
@@ -139,8 +140,17 @@ function createPrisma(db: Store) {
       }),
     },
     channelListing: {
-      findUnique: jest.fn(async ({ where }: Row) => {
-        const listing = pick(db.listings, where.channelConnectionId_externalSku);
+      findFirst: jest.fn(async ({ where }: Row) => {
+        const sku = where.externalSku;
+        const organizationId = where.variant?.product?.organizationId;
+        const listing = db.listings.find((l) => {
+          const variant = db.variants.find((v) => v.id === l.variantId);
+          return (
+            l.channelConnectionId === where.channelConnectionId &&
+            (sku.mode === 'insensitive' ? l.externalSku.toLowerCase() === sku.equals.toLowerCase() : l.externalSku === sku.equals) &&
+            (organizationId === undefined || variant?.product.organizationId === organizationId)
+          );
+        });
         if (!listing) return null;
         return { ...listing, variant: db.variants.find((v) => v.id === listing.variantId) };
       }),
@@ -362,6 +372,43 @@ describe('order ingest: SKU resolution and held-back orders', () => {
     expect(second.summary).toBe('Imported 1 order(s), updated 0, unchanged 0');
     expect(h.db.orders[0].items[0].variantId).toBe('v-other');
     expect(h.db.connections[0].lastSyncedAt).toEqual(secondStart);
+  });
+});
+
+describe('order ingest: listing match', () => {
+  it('resolves a lowercase seller SKU through a listing mapped by hand in uppercase', async () => {
+    const h = setup();
+    h.db.listings.push({ channelConnectionId: 'conn-1', externalSku: 'TEE-LOW', variantId: 'v-other' });
+
+    const log = await h.sync([extOrder('SN-LOW', [' tee-low '])]);
+
+    expect(log.status).toBe(SyncJobStatus.COMPLETED);
+    expect(h.db.orders[0].items.map((i: Row) => i.variantId)).toEqual(['v-other']);
+    expect(h.prisma.channelListing.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          channelConnectionId: 'conn-1',
+          externalSku: { equals: 'tee-low', mode: 'insensitive' },
+          variant: { product: { organizationId: ORG } },
+        },
+      }),
+    );
+  });
+
+  it("never uses a listing whose variant belongs to another organization", async () => {
+    const h = setup();
+    h.db.listings.push(
+      { channelConnectionId: 'conn-1', externalSku: 'MASTER-1', variantId: 'v-foreign' },
+      { channelConnectionId: 'conn-1', externalSku: 'FOREIGN-ONLY', variantId: 'v-foreign' },
+    );
+
+    const log = await h.sync([extOrder('SN-MASTER', ['MASTER-1']), extOrder('SN-FOREIGN', ['FOREIGN-ONLY'])]);
+
+    expect(log.status).toBe(SyncJobStatus.FAILED);
+    expect(log.errorMessage).toContain('Unmapped SKUs: FOREIGN-ONLY. Orders: SN-FOREIGN.');
+    expect(h.db.orders.map((o) => o.externalOrderId)).toEqual(['SN-MASTER']);
+    expect(h.db.orders[0].items.map((i: Row) => i.variantId)).toEqual(['v-master']);
+    expect(h.db.orders.flatMap((o) => o.items).some((i: Row) => i.variantId === 'v-foreign')).toBe(false);
   });
 });
 
@@ -865,6 +912,80 @@ describe('order ingest: stock moves', () => {
       expect(level(h)).toMatchObject({ onHand: 10, reserved: 4 });
       expect(h.db.history).toHaveLength(historyBefore);
       expect(orderOf(h, 'SN-S').status).toBe(OrderStatus.READY_TO_SHIP);
+    });
+  });
+
+  describe('concurrent create of the same marketplace order', () => {
+    const uniqueError = () =>
+      new Prisma.PrismaClientKnownRequestError(
+        `Unique constraint failed for ${BUYER.name} ${BUYER.phone} ${BUYER.address}`,
+        { code: 'P2002', clientVersion: 'test' },
+      );
+
+    it('runs the ingest once as an existing order when another ingest created it meanwhile', async () => {
+      const h = tracked();
+      withLevel(h, 10, 4);
+      const { order, seeded } = seedTracked(h, OrderStatus.READY_TO_SHIP, OrderStatus.READY_TO_SHIP, [R]);
+      const customers = structuredClone(h.db.customers);
+      h.prisma.order.findFirst.mockResolvedValueOnce(null);
+      h.prisma.order.create.mockRejectedValueOnce(uniqueError());
+
+      const { id } = await h.sync([
+        extOrder('SN-S', ['MASTER-1'], { status: OrderStatus.SHIPPING, items: itemsOf('MASTER-1') }),
+      ]);
+
+      // The rolled-back transaction restores the store from a copy, so rows are read back from it.
+      const log = h.db.logs.find((l) => l.id === id)!;
+      expect(log.status).toBe(SyncJobStatus.COMPLETED);
+      expect(log.summary).toBe('Imported 0 order(s), updated 1, unchanged 0');
+      expect(h.db.orders.map((o) => o.id)).toEqual([order.id]);
+      expect(orderOf(h, 'SN-S').status).toBe(OrderStatus.SHIPPING);
+      expect(h.db.customers).toEqual(customers);
+      expect(h.db.movements.slice(seeded)).toEqual([
+        expect.objectContaining({ type: D, quantity: -Q, referenceId: order.id }),
+      ]);
+      expect(level(h)).toMatchObject({ onHand: 10 - Q, reserved: 4 - Q });
+      expect(h.db.locks).toEqual([{ sql: 'SELECT "id" FROM "Order" WHERE "id" = ? FOR UPDATE', values: [order.id] }]);
+      expect(h.prisma.order.create).toHaveBeenCalledTimes(1);
+      expect(h.prisma.$transaction).toHaveBeenCalledTimes(2);
+    });
+
+    it('answers unchanged and writes nothing when the order created meanwhile already has that status', async () => {
+      const h = tracked();
+      withLevel(h, 10, 4);
+      const { seeded } = seedTracked(h, OrderStatus.READY_TO_SHIP, OrderStatus.READY_TO_SHIP, [R]);
+      h.prisma.order.findFirst.mockResolvedValueOnce(null);
+      h.prisma.order.create.mockRejectedValueOnce(uniqueError());
+
+      const { id } = await h.sync([extOrder('SN-S', ['MASTER-1'], { status: OrderStatus.READY_TO_SHIP })]);
+
+      expect(h.db.logs.find((l) => l.id === id)!.summary).toBe('Imported 0 order(s), updated 0, unchanged 1');
+      expect(h.db.orders).toHaveLength(1);
+      expect(h.db.movements).toHaveLength(seeded);
+      expect(level(h)).toMatchObject({ onHand: 10, reserved: 4 });
+    });
+
+    it('rethrows a unique-constraint error that comes with no such order', async () => {
+      const h = tracked();
+      withLevel(h, 10, 4);
+      h.prisma.order.create.mockRejectedValueOnce(uniqueError());
+
+      await expect(h.sync([newOrder(OrderStatus.CONFIRMED)])).rejects.toBeInstanceOf(
+        Prisma.PrismaClientKnownRequestError,
+      );
+
+      expect(h.db.orders).toHaveLength(0);
+      expect(h.db.movements).toHaveLength(0);
+      expect(h.db.customers).toHaveLength(0);
+      expect(h.prisma.order.create).toHaveBeenCalledTimes(1);
+      const log = h.db.logs[0];
+      expect(log).toMatchObject({
+        status: SyncJobStatus.FAILED,
+        errorMessage: 'Database error PrismaClientKnownRequestError P2002',
+      });
+      for (const secret of [BUYER.name, BUYER.phone, BUYER.address]) {
+        expect(loggerOutput.join(' ')).not.toContain(secret);
+      }
     });
   });
 

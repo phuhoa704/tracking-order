@@ -65,7 +65,7 @@ function createPrisma(connections: Row[], events: Row[]) {
     },
     order: { findFirst: jest.fn(async () => null) },
     warehouse: { findFirst: jest.fn(async () => ({ id: 'wh-1' })) },
-    channelListing: { findUnique: jest.fn(async () => null) },
+    channelListing: { findFirst: jest.fn(async () => null) },
     productVariant: {
       findFirst: jest.fn(async () => ({ id: 'v-1', sku: 'SKU', name: 'V', product: { name: 'P' } })),
     },

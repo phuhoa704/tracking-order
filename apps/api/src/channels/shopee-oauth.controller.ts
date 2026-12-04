@@ -19,8 +19,8 @@ import { PrismaService } from '../prisma/prisma.module';
 import { AuthUser, CurrentUser, JwtAuthGuard } from '../auth/auth.decorators';
 import { Roles, RolesGuard } from '../auth/roles.guard';
 import { CryptoService } from './crypto.service';
-import { CHANNEL_SYNC_QUEUE } from './channel-sync.service';
-import { CHANNEL_MANAGER_ROLES } from './channels.controller';
+import { CHANNEL_SYNC_QUEUE, isUniqueConstraintError } from './channel-sync.service';
+import { CHANNEL_MANAGER_ROLES, SHOP_HELD_ELSEWHERE_MESSAGE } from './channels.controller';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
 import { ShopeeApiError } from './adapters/shopee-client';
 
@@ -93,7 +93,7 @@ export class ShopeeOAuthService {
       select: { id: true },
     });
     if (heldElsewhere) {
-      throw new ConflictException('This shop is already connected by another organization');
+      throw new ConflictException(SHOP_HELD_ELSEWHERE_MESSAGE);
     }
 
     let tokens: Awaited<ReturnType<ShopeeAdapter['exchangeAuthCode']>>;
@@ -114,31 +114,36 @@ export class ShopeeOAuthService {
       tokenExpiresAt: tokens.expiresAt,
     };
 
-    return this.prisma.channelConnection.upsert({
-      where: {
-        organizationId_channel_shopId: {
+    try {
+      return await this.prisma.channelConnection.upsert({
+        where: {
+          organizationId_channel_shopId: {
+            organizationId: user.organizationId,
+            channel: SalesChannel.SHOPEE,
+            shopId: dto.shopId,
+          },
+        },
+        update: data,
+        create: {
+          ...data,
           organizationId: user.organizationId,
           channel: SalesChannel.SHOPEE,
           shopId: dto.shopId,
         },
-      },
-      update: data,
-      create: {
-        ...data,
-        organizationId: user.organizationId,
-        channel: SalesChannel.SHOPEE,
-        shopId: dto.shopId,
-      },
-      select: {
-        id: true,
-        channel: true,
-        shopId: true,
-        shopName: true,
-        status: true,
-        isSandbox: true,
-        tokenExpiresAt: true,
-      },
-    });
+        select: {
+          id: true,
+          channel: true,
+          shopId: true,
+          shopName: true,
+          status: true,
+          isSandbox: true,
+          tokenExpiresAt: true,
+        },
+      });
+    } catch (err) {
+      if (isUniqueConstraintError(err)) throw new ConflictException(SHOP_HELD_ELSEWHERE_MESSAGE);
+      throw err;
+    }
   }
 
   private async consumeState(user: AuthUser, state: string): Promise<void> {

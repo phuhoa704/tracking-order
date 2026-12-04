@@ -19,7 +19,7 @@ import * as bcrypt from 'bcryptjs';
 import { Role } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { AuthUser, CurrentUser, JwtAuthGuard } from './auth.decorators';
-import { JwtStrategy } from './jwt.strategy';
+import { JwtStrategy, resolveJwtSecret } from './jwt.strategy';
 
 class LoginDto {
   @IsEmail()
@@ -278,7 +278,7 @@ export class AuthController {
     JwtModule.registerAsync({
       inject: [ConfigService],
       useFactory: (config: ConfigService) => ({
-        secret: config.get<string>('JWT_SECRET', 'dev-oms-vietnam-super-secret-jwt-key-32chars'),
+        secret: resolveJwtSecret(config),
         signOptions: { expiresIn: config.get<string>('JWT_EXPIRES_IN', '7d') as any },
       }),
     }),
