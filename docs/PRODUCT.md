@@ -26,3 +26,8 @@ One row per feature; Summary ≤ 300 characters: what it does, main screens, mai
 | Shopee push webhooks | Receive Shopee order push on a stable public URL as a fast path next to polling. API: /webhooks/shopee. | none | planned |
 | Live Lazada connection | Connect a real Lazada shop, orders and stock. Screen: /channels. | none | planned |
 | Automatic stock push | Push stock to every mapped marketplace listing when stock changes. | none | planned |
+| Sign-in hardening | Rate limiting and lockout on sign-in against password guessing (gap found by the S-01 security review). API: POST /auth/login. | none | planned |
+| Dependency security upgrades | Upgrade the packages flagged by pnpm audit in S-01 (5 high: postcss via next, deepmerge-ts, zod, effect) and confirm typecheck and tests still pass. | none | planned |
+| Order stock concurrency | Serialize every order stock move: shipping.service.ts takes lockOrder and moveOrderStock; the New to Confirmed shortage check locks the stock level; lockOrder filters by organization; a clashing random orderCode is retried. | none | planned |
+| Channel sync operations | Logs list per job type (10-minute SYNC_ORDERS logs push others out of the latest 30); jitter or a worker limit for scheduled syncs; non-Shopee token refresh failures (e.g. decrypt) no longer leave a shop CONNECTED silently. Screen: /channels. | docs/specs/marketplace-sync.md | planned |
+| Channel log and input hygiene | No line breaks from Shopee values in log lines; scheduler start-up logs name only the error; Shopee webhook fields coerced; import never refreshes a listing of another organization's variant; Import listings hidden on DISCONNECTED cards; seed prints no Prisma error text. | docs/specs/marketplace-sync.md | planned |
