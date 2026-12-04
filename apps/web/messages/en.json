@@ -133,6 +133,7 @@
     "syncOrders": "Sync Orders",
     "pushStock": "Push Stock",
     "simulateWebhook": "Simulate Webhook",
+    "importListings": "Import Listings",
     "connectTitle": "Connect Marketplace Store (OAuth / Sandbox)",
     "shopIdPlaceholder": "Shop ID (e.g. 992100)",
     "storeNamePlaceholder": "Store Name",

@@ -133,6 +133,7 @@
     "syncOrders": "Đồng bộ đơn",
     "pushStock": "Đẩy tồn kho",
     "simulateWebhook": "Giả lập Webhook",
+    "importListings": "Nhập sản phẩm từ Shopee",
     "connectTitle": "Kết nối gian hàng TMĐT (OAuth / Sandbox)",
     "shopIdPlaceholder": "Mã gian hàng (vd: 992100)",
     "storeNamePlaceholder": "Tên gian hàng",

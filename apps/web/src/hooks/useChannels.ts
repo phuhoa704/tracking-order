@@ -84,7 +84,10 @@ export function useChannels(onDataChanged: () => void, onToast: (msg: string) =>
   }, []);
 
   const triggerChannelAction = useCallback(
-    async (connId: string, action: 'sync-orders' | 'push-inventory' | 'simulate-webhook') => {
+    async (
+      connId: string,
+      action: 'sync-orders' | 'push-inventory' | 'simulate-webhook' | 'import-listings',
+    ) => {
       setBusy(`${connId}:${action}`);
       try {
         await apiClient.post(`/channels/${connId}/${action}`);
@@ -92,6 +95,7 @@ export function useChannels(onDataChanged: () => void, onToast: (msg: string) =>
           'sync-orders': 'Order sync job queued in BullMQ',
           'push-inventory': 'Inventory push job queued in BullMQ',
           'simulate-webhook': 'Simulated webhook queued & processing',
+          'import-listings': 'Listing import job queued',
         };
         onToast(labels[action]);
         setTimeout(() => {

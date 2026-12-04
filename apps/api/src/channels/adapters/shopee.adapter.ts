@@ -9,6 +9,7 @@ import {
   StockPushItem,
 } from './channel-adapter.interface';
 import { ShopeeClient } from './shopee-client';
+import { ShopeeListing, fetchShopeeListings } from './shopee-listings';
 import { SHOPEE_ORDER_STATUS, fetchShopeeOrders } from './shopee-orders';
 
 @Injectable()
@@ -114,6 +115,14 @@ export class ShopeeAdapter implements IChannelAdapter {
     const orders = await fetchShopeeOrders(this.client, accessToken, shopId, since, this.logger);
     this.logger.log(`Fetched ${orders.length} Shopee orders for shop ${shopId}`);
     return orders;
+  }
+
+  async fetchListings(accessToken: string, shopId: string): Promise<ShopeeListing[]> {
+    if (!this.client.isConfigured) throw new Error('Shopee credentials are not configured');
+    if (!accessToken) throw new Error('Shopee shop has no access token');
+    const listings = await fetchShopeeListings(this.client, accessToken, shopId);
+    this.logger.log(`Fetched ${listings.length} Shopee listings for shop ${shopId}`);
+    return listings;
   }
 
   async pushInventory(
