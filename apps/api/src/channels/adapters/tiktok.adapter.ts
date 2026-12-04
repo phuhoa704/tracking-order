@@ -119,7 +119,10 @@ export class TikTokShopAdapter implements IChannelAdapter {
       .createHmac('sha256', this.appSecret)
       .update(`${this.appKey}${rawBody}`)
       .digest('hex');
-    return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signatureHeader));
+    const expectedBuf = Buffer.from(expected);
+    const actualBuf = Buffer.from(signatureHeader);
+    if (expectedBuf.length !== actualBuf.length) return false;
+    return crypto.timingSafeEqual(expectedBuf, actualBuf);
   }
 
   normalizeWebhookPayload(payload: any): NormalizedExternalOrder | null {

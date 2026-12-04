@@ -1,23 +1,45 @@
 import {
   BadRequestException,
   Body,
+  ConflictException,
   Controller,
   Delete,
+  ForbiddenException,
   Get,
   Headers,
   HttpCode,
   Param,
   Post,
+  RawBodyRequest,
+  Req,
   UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import type { Request } from 'express';
 import { IsBoolean, IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
-import { ConnectionStatus, SalesChannel, WebhookStatus } from '@oms/database';
+import { ConnectionStatus, Prisma, Role, SalesChannel, WebhookStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { AuthUser, CurrentUser, JwtAuthGuard } from '../auth/auth.decorators';
+import { FORBIDDEN_ROLE_MESSAGE, membershipRole, Roles, RolesGuard } from '../auth/roles.guard';
 import { CryptoService } from './crypto.service';
-import { ChannelSyncService } from './channel-sync.service';
+import { ChannelSyncService, isUniqueConstraintError, SIMULATED_CONNECTION_KEY } from './channel-sync.service';
+
+export const CHANNEL_MANAGER_ROLES: Role[] = [Role.OWNER, Role.MANAGER];
+export const SHOP_HELD_ELSEWHERE_MESSAGE = 'This shop is already connected by another organization';
+
+export const CONNECTION_PUBLIC_SELECT = {
+  id: true,
+  channel: true,
+  shopId: true,
+  shopName: true,
+  status: true,
+  isSandbox: true,
+  tokenExpiresAt: true,
+  lastSyncedAt: true,
+  createdAt: true,
+  updatedAt: true,
+} satisfies Prisma.ChannelConnectionSelect;
 
 class ConnectChannelDto {
   @IsEnum(SalesChannel)
@@ -64,7 +86,7 @@ class CreateListingMappingDto {
 
 @ApiTags('Channels & Sync')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('channels')
 export class ChannelsController {
   constructor(
@@ -77,7 +99,8 @@ export class ChannelsController {
   list(@CurrentUser() user: AuthUser) {
     return this.prisma.channelConnection.findMany({
       where: { organizationId: user.organizationId },
-      include: {
+      select: {
+        ...CONNECTION_PUBLIC_SELECT,
         _count: { select: { listings: true } },
         listings: {
           include: {
@@ -91,41 +114,61 @@ export class ChannelsController {
   }
 
   @Post('connect')
+  @Roles(CHANNEL_MANAGER_ROLES)
   async connect(@CurrentUser() user: AuthUser, @Body() dto: ConnectChannelDto) {
+    const heldElsewhere = await this.prisma.channelConnection.findFirst({
+      where: {
+        channel: dto.channel,
+        shopId: dto.shopId,
+        organizationId: { not: user.organizationId },
+      },
+      select: { id: true },
+    });
+    if (heldElsewhere) {
+      throw new ConflictException(SHOP_HELD_ELSEWHERE_MESSAGE);
+    }
+
     const adapter = this.syncService.getAdapter(dto.channel);
     const tokenResult = await adapter.exchangeAuthCode(dto.authCode || 'sandbox_code', dto.shopId);
 
-    return this.prisma.channelConnection.upsert({
-      where: {
-        organizationId_channel_shopId: {
+    try {
+      return await this.prisma.channelConnection.upsert({
+        where: {
+          organizationId_channel_shopId: {
+            organizationId: user.organizationId,
+            channel: dto.channel,
+            shopId: dto.shopId,
+          },
+        },
+        update: {
+          shopName: dto.shopName,
+          isSandbox: dto.isSandbox ?? true,
+          status: ConnectionStatus.CONNECTED,
+          accessTokenEnc: this.crypto.encrypt(tokenResult.accessToken),
+          refreshTokenEnc: this.crypto.encrypt(tokenResult.refreshToken),
+          tokenExpiresAt: tokenResult.expiresAt,
+        },
+        create: {
           organizationId: user.organizationId,
           channel: dto.channel,
           shopId: dto.shopId,
+          shopName: dto.shopName,
+          isSandbox: dto.isSandbox ?? true,
+          status: ConnectionStatus.CONNECTED,
+          accessTokenEnc: this.crypto.encrypt(tokenResult.accessToken),
+          refreshTokenEnc: this.crypto.encrypt(tokenResult.refreshToken),
+          tokenExpiresAt: tokenResult.expiresAt,
         },
-      },
-      update: {
-        shopName: dto.shopName,
-        isSandbox: dto.isSandbox ?? true,
-        status: ConnectionStatus.CONNECTED,
-        accessTokenEnc: this.crypto.encrypt(tokenResult.accessToken),
-        refreshTokenEnc: this.crypto.encrypt(tokenResult.refreshToken),
-        tokenExpiresAt: tokenResult.expiresAt,
-      },
-      create: {
-        organizationId: user.organizationId,
-        channel: dto.channel,
-        shopId: dto.shopId,
-        shopName: dto.shopName,
-        isSandbox: dto.isSandbox ?? true,
-        status: ConnectionStatus.CONNECTED,
-        accessTokenEnc: this.crypto.encrypt(tokenResult.accessToken),
-        refreshTokenEnc: this.crypto.encrypt(tokenResult.refreshToken),
-        tokenExpiresAt: tokenResult.expiresAt,
-      },
-    });
+        select: CONNECTION_PUBLIC_SELECT,
+      });
+    } catch (err) {
+      if (isUniqueConstraintError(err)) throw new ConflictException(SHOP_HELD_ELSEWHERE_MESSAGE);
+      throw err;
+    }
   }
 
   @Post(':id/listings')
+  @Roles(CHANNEL_MANAGER_ROLES)
   async mapListing(
     @CurrentUser() user: AuthUser,
     @Param('id') id: string,
@@ -136,31 +179,42 @@ export class ChannelsController {
     });
     if (!conn) throw new BadRequestException('Channel connection not found');
 
+    const variant = await this.prisma.productVariant.findFirst({
+      where: { id: dto.variantId, product: { organizationId: user.organizationId } },
+      select: { id: true },
+    });
+    if (!variant) throw new BadRequestException('Product variant not found');
+
+    const sku = dto.externalSku.trim();
+    const existing = await this.prisma.channelListing.findFirst({
+      where: { channelConnectionId: id, externalSku: { equals: sku, mode: 'insensitive' } },
+      select: { id: true },
+      orderBy: { updatedAt: 'desc' },
+    });
+
     return this.prisma.channelListing.upsert({
-      where: {
-        channelConnectionId_externalSku: {
-          channelConnectionId: id,
-          externalSku: dto.externalSku.trim().toUpperCase(),
-        },
-      },
+      where: existing
+        ? { id: existing.id }
+        : { channelConnectionId_externalSku: { channelConnectionId: id, externalSku: sku.toUpperCase() } },
       update: {
-        variantId: dto.variantId,
+        variantId: variant.id,
         externalItemId: dto.externalItemId,
         externalModelId: dto.externalModelId,
         externalName: dto.externalName,
       },
       create: {
         channelConnectionId: id,
-        variantId: dto.variantId,
+        variantId: variant.id,
         externalItemId: dto.externalItemId,
         externalModelId: dto.externalModelId,
-        externalSku: dto.externalSku.trim().toUpperCase(),
+        externalSku: sku.toUpperCase(),
         externalName: dto.externalName,
       },
     });
   }
 
   @Delete('listings/:listingId')
+  @Roles(CHANNEL_MANAGER_ROLES)
   async removeListing(@CurrentUser() user: AuthUser, @Param('listingId') listingId: string) {
     const listing = await this.prisma.channelListing.findFirst({
       where: { id: listingId, channelConnection: { organizationId: user.organizationId } },
@@ -180,6 +234,7 @@ export class ChannelsController {
   }
 
   @Post(':id/push-inventory')
+  @Roles(CHANNEL_MANAGER_ROLES)
   async pushInventory(@CurrentUser() user: AuthUser, @Param('id') id: string) {
     const conn = await this.prisma.channelConnection.findFirst({
       where: { id, organizationId: user.organizationId },
@@ -188,13 +243,27 @@ export class ChannelsController {
     return this.syncService.enqueueInventoryPush(user.organizationId, id);
   }
 
+  @Post(':id/import-listings')
+  @Roles(CHANNEL_MANAGER_ROLES)
+  async importListings(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    const conn = await this.prisma.channelConnection.findFirst({
+      where: { id, organizationId: user.organizationId },
+    });
+    if (!conn) throw new BadRequestException('Channel connection not found');
+    return this.syncService.enqueueListingImport(user.organizationId, conn);
+  }
+
   @Post(':id/simulate-webhook')
+  @Roles(CHANNEL_MANAGER_ROLES)
   async simulateWebhook(@CurrentUser() user: AuthUser, @Param('id') id: string) {
     const conn = await this.prisma.channelConnection.findFirst({
       where: { id, organizationId: user.organizationId },
       include: { listings: { take: 1 } },
     });
     if (!conn) throw new BadRequestException('Channel connection not found');
+    if (!conn.isSandbox) {
+      throw new BadRequestException('Simulated webhooks are only available for sandbox connections');
+    }
 
     const rand = Math.floor(10000 + Math.random() * 89999);
     const sku = conn.listings[0]?.externalSku || 'TEE-BLK-M';
@@ -205,6 +274,7 @@ export class ChannelsController {
         ? {
             event_id: externalEventId,
             shop_id: conn.shopId,
+            [SIMULATED_CONNECTION_KEY]: conn.id,
             data: {
               ordersn: `SPW${rand}`,
               status: 'READY_TO_SHIP',
@@ -224,6 +294,7 @@ export class ChannelsController {
         : {
             event_id: externalEventId,
             shop_id: conn.shopId,
+            [SIMULATED_CONNECTION_KEY]: conn.id,
             data: {
               order_id: `TTW${rand}`,
               order_status: 'AWAITING_SHIPMENT',
@@ -258,6 +329,11 @@ export class ChannelsController {
 
   @Get('logs')
   async logs(@CurrentUser() user: AuthUser) {
+    const connections = await this.prisma.channelConnection.findMany({
+      where: { organizationId: user.organizationId },
+      select: { channel: true, shopId: true },
+    });
+
     const [syncLogs, webhookEvents] = await Promise.all([
       this.prisma.syncJobLog.findMany({
         where: { organizationId: user.organizationId },
@@ -265,10 +341,13 @@ export class ChannelsController {
         orderBy: { createdAt: 'desc' },
         take: 30,
       }),
-      this.prisma.webhookEvent.findMany({
-        orderBy: { createdAt: 'desc' },
-        take: 20,
-      }),
+      connections.length === 0
+        ? Promise.resolve([])
+        : this.prisma.webhookEvent.findMany({
+            where: { OR: connections.map((c) => ({ provider: c.channel, shopId: c.shopId })) },
+            orderBy: { createdAt: 'desc' },
+            take: 20,
+          }),
     ]);
 
     return { syncLogs, webhookEvents };
@@ -285,6 +364,10 @@ export class ChannelsController {
       return this.syncService.enqueueOrderSync(user.organizationId, log.channelConnectionId);
     }
     if (log.jobType === 'PUSH_INVENTORY') {
+      const role = await membershipRole(this.prisma, user);
+      if (!role || !CHANNEL_MANAGER_ROLES.includes(role)) {
+        throw new ForbiddenException(FORBIDDEN_ROLE_MESSAGE);
+      }
       return this.syncService.enqueueInventoryPush(user.organizationId, log.channelConnectionId ?? undefined);
     }
     throw new BadRequestException('Job type is not retryable from this endpoint');
@@ -301,25 +384,43 @@ export class WebhooksController {
 
   @Post('shopee')
   @HttpCode(200)
-  async receiveShopee(@Body() body: any, @Headers('authorization') signature?: string) {
-    return this.handleWebhook(SalesChannel.SHOPEE, body, signature);
+  async receiveShopee(
+    @Req() req: RawBodyRequest<Request>,
+    @Body() body: any,
+    @Headers('authorization') signature?: string,
+  ) {
+    return this.handleWebhook(SalesChannel.SHOPEE, req, body, signature);
   }
 
   @Post('tiktok')
   @HttpCode(200)
-  async receiveTikTok(@Body() body: any, @Headers('x-tts-signature') signature?: string) {
-    return this.handleWebhook(SalesChannel.TIKTOK_SHOP, body, signature);
+  async receiveTikTok(
+    @Req() req: RawBodyRequest<Request>,
+    @Body() body: any,
+    @Headers('x-tts-signature') signature?: string,
+  ) {
+    return this.handleWebhook(SalesChannel.TIKTOK_SHOP, req, body, signature);
   }
 
   @Post('lazada')
   @HttpCode(200)
-  async receiveLazada(@Body() body: any, @Headers('authorization') signature?: string) {
-    return this.handleWebhook(SalesChannel.LAZADA, body, signature);
+  async receiveLazada(
+    @Req() req: RawBodyRequest<Request>,
+    @Body() body: any,
+    @Headers('authorization') signature?: string,
+  ) {
+    return this.handleWebhook(SalesChannel.LAZADA, req, body, signature);
   }
 
-  private async handleWebhook(provider: SalesChannel, body: any, signature?: string) {
+  private async handleWebhook(
+    provider: SalesChannel,
+    req: RawBodyRequest<Request>,
+    body: any,
+    signature?: string,
+  ) {
     const adapter = this.syncService.getAdapter(provider);
-    if (!adapter.verifyWebhookSignature(JSON.stringify(body), signature)) {
+    const rawBody = req.rawBody?.toString('utf8') ?? '';
+    if (!adapter.verifyWebhookSignature(rawBody, signature)) {
       throw new UnauthorizedException('Invalid webhook signature');
     }
 

@@ -4,6 +4,16 @@ import { useCallback, useEffect, useState } from 'react';
 import { SalesChannel } from '@oms/shared';
 import { apiClient } from '@/lib/api';
 
+export interface ShopeeConnection {
+  id: string;
+  channel: string;
+  shopId: string;
+  shopName: string;
+  status: string;
+  isSandbox: boolean;
+  tokenExpiresAt: string | null;
+}
+
 export function useChannels(onDataChanged: () => void, onToast: (msg: string) => void) {
   const [channels, setChannels] = useState<any[]>([]);
   const [syncLogs, setSyncLogs] = useState<any[]>([]);
@@ -53,8 +63,31 @@ export function useChannels(onDataChanged: () => void, onToast: (msg: string) =>
     [loadChannels, onToast],
   );
 
+  const startShopeeConnect = useCallback(async () => {
+    setBusy('shopee-connect');
+    try {
+      const res = await apiClient.post<{ url: string }>('/channels/shopee/authorize');
+      window.location.assign(res.data.url);
+    } catch (err: any) {
+      onToast(err.message || 'Connect failed');
+      setBusy(null);
+    }
+  }, [onToast]);
+
+  const completeShopeeConnect = useCallback(async (code: string, shopId: string, state: string) => {
+    const res = await apiClient.post<ShopeeConnection>('/channels/shopee/callback', {
+      code,
+      shopId,
+      state,
+    });
+    return res.data;
+  }, []);
+
   const triggerChannelAction = useCallback(
-    async (connId: string, action: 'sync-orders' | 'push-inventory' | 'simulate-webhook') => {
+    async (
+      connId: string,
+      action: 'sync-orders' | 'push-inventory' | 'simulate-webhook' | 'import-listings',
+    ) => {
       setBusy(`${connId}:${action}`);
       try {
         await apiClient.post(`/channels/${connId}/${action}`);
@@ -62,6 +95,7 @@ export function useChannels(onDataChanged: () => void, onToast: (msg: string) =>
           'sync-orders': 'Order sync job queued in BullMQ',
           'push-inventory': 'Inventory push job queued in BullMQ',
           'simulate-webhook': 'Simulated webhook queued & processing',
+          'import-listings': 'Listing import job queued',
         };
         onToast(labels[action]);
         setTimeout(() => {
@@ -138,6 +172,8 @@ export function useChannels(onDataChanged: () => void, onToast: (msg: string) =>
     busy,
     loadChannels,
     connectStore,
+    startShopeeConnect,
+    completeShopeeConnect,
     triggerChannelAction,
     mapSku,
     deleteMapping,

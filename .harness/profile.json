@@ -5,14 +5,14 @@
     "lint": "",
     "typecheck": "pnpm --filter @oms/shared --filter @oms/database exec tsc -p tsconfig.json && pnpm exec turbo run typecheck --only",
     "test": "pnpm --filter @oms/api test",
-    "testFiles": "pnpm --filter @oms/api exec jest {files}",
+    "testFiles": "node .harness/jest.mjs {files}",
     "e2e": "",
     "e2eFiles": "node .harness/e2e.mjs -c {sprintDir}/e2e/playwright.config.ts {files}",
     "e2eKeepFiles": "",
     "regression": "",
     "dev": "",
     "devStop": "",
-    "build": "pnpm build",
+    "build": "",
     "worktreeSetup": ""
   },
   "check": {

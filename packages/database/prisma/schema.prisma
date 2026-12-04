@@ -279,6 +279,7 @@ model Order {
   reconciliationItems CodReconciliationItem[]
 
   @@unique([organizationId, orderCode])
+  @@unique([organizationId, channel, externalOrderId])
   @@index([organizationId, status])
   @@index([organizationId, channel])
   @@index([recipientPhone])
@@ -355,6 +356,7 @@ model ChannelConnection {
   syncJobLogs  SyncJobLog[]
 
   @@unique([organizationId, channel, shopId])
+  @@unique([channel, shopId])
   @@index([organizationId])
 }
 

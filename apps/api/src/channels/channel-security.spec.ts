@@ -1,0 +1,672 @@
+import 'reflect-metadata';
+import * as fs from 'fs';
+import * as path from 'path';
+import { ConflictException, ExecutionContext, Global, INestApplication, Logger, Module } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { JwtService } from '@nestjs/jwt';
+import { Test } from '@nestjs/testing';
+import { UnrecoverableError } from 'bullmq';
+import { ConnectionStatus, Prisma, Role, SalesChannel, SyncJobStatus, WebhookStatus } from '@oms/database';
+import { PrismaService } from '../prisma/prisma.module';
+import { JwtAuthGuard } from '../auth/auth.decorators';
+import { AuthModule } from '../auth/auth.module';
+import { JwtStrategy, resolveJwtSecret } from '../auth/jwt.strategy';
+import { RolesGuard } from '../auth/roles.guard';
+import { SHOPEE_LIVE_HOST, SHOPEE_TEST_HOST, ShopeeApiError, ShopeeClient } from './adapters/shopee-client';
+import { CryptoService } from './crypto.service';
+import { ChannelSyncService, safeErrorText } from './channel-sync.service';
+import { ChannelsController, CONNECTION_PUBLIC_SELECT } from './channels.controller';
+import { ShopeeOAuthService } from './shopee-oauth.controller';
+
+type Row = Record<string, any>;
+
+const ORG = 'org-a';
+const OTHER_ORG = 'org-b';
+const HELD_MESSAGE = 'This shop is already connected by another organization';
+const TOKEN_KEYS = ['accessTokenEnc', 'refreshTokenEnc'];
+const FORMER_DEFAULT = 'dev-oms-vietnam-super-secret-jwt-key-32chars';
+const EXAMPLE_SECRET = 'change-me-in-production-super-secret-jwt-key-32chars';
+const BUYER = { name: 'Nguyen Buyer', phone: '0912345678', address: '12 Secret Street' };
+
+function configOf(values: Record<string, string | undefined>): ConfigService {
+  return {
+    get: (key: string, fallback?: unknown) => (key in values ? values[key] : fallback),
+  } as unknown as ConfigService;
+}
+
+function uniqueError() {
+  return new Prisma.PrismaClientKnownRequestError('Unique constraint failed on the fields: (`channel`,`shopId`)', {
+    code: 'P2002',
+    clientVersion: 'test',
+  });
+}
+
+function buyerPrismaError() {
+  return new Prisma.PrismaClientValidationError(
+    `Invalid \`prisma.order.create()\` invocation:\n{ recipientName: "${BUYER.name}", recipientPhone: "${BUYER.phone}", shippingAddress: "${BUYER.address}" }`,
+    { clientVersion: 'test' },
+  );
+}
+
+function applySelect(row: Row, select: Row | undefined): Row {
+  if (!select) return { ...row };
+  return Object.fromEntries(Object.keys(select).filter((key) => select[key]).map((key) => [key, row[key]]));
+}
+
+function connectionRow(overrides: Row = {}): Row {
+  return {
+    id: 'conn-a',
+    organizationId: ORG,
+    channel: SalesChannel.SHOPEE,
+    shopId: 'shop-a',
+    shopName: 'Shop A',
+    status: ConnectionStatus.CONNECTED,
+    isSandbox: true,
+    accessTokenEnc: 'enc-access',
+    refreshTokenEnc: 'enc-refresh',
+    tokenExpiresAt: new Date('2027-01-01T00:00:00.000Z'),
+    lastSyncedAt: new Date('2026-06-01T00:00:00.000Z'),
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    updatedAt: new Date('2026-06-01T00:00:00.000Z'),
+    _count: { listings: 1 },
+    listings: [
+      {
+        id: 'listing-a',
+        externalSku: 'TEE-1',
+        variant: { id: 'v-own', sku: 'TEE-1', name: 'Tee', product: { name: 'Shirt' } },
+      },
+    ],
+    ...overrides,
+  };
+}
+
+describe('channel endpoints', () => {
+  let app: INestApplication;
+  let baseUrl: string;
+  let store: { listings: Row[]; variants: Row[] };
+  let prisma: Row;
+  let seq = 0;
+
+  function createPrisma() {
+    return {
+      membership: { findUnique: jest.fn(async () => ({ role: Role.OWNER })) },
+      channelConnection: {
+        findMany: jest.fn(async (args: Row) => [applySelect(connectionRow(), args.select)]),
+        findFirst: jest.fn(async (args: Row) => {
+          const where = args.where ?? {};
+          if (where.organizationId?.not !== undefined) return null;
+          return where.id === 'conn-a' && where.organizationId === ORG ? connectionRow() : null;
+        }),
+        upsert: jest.fn(async (args: Row) => applySelect(connectionRow({ ...args.create, id: 'conn-new' }), args.select)),
+      },
+      productVariant: {
+        findFirst: jest.fn(
+          async (args: Row) =>
+            store.variants.find(
+              (v) => v.id === args.where.id && v.organizationId === args.where.product?.organizationId,
+            ) ?? null,
+        ),
+      },
+      channelListing: {
+        findFirst: jest.fn(async (args: Row) => {
+          const { channelConnectionId, externalSku } = args.where;
+          return (
+            store.listings.find(
+              (l) =>
+                l.channelConnectionId === channelConnectionId &&
+                (externalSku.mode === 'insensitive'
+                  ? l.externalSku.toLowerCase() === externalSku.equals.toLowerCase()
+                  : l.externalSku === externalSku.equals),
+            ) ?? null
+          );
+        }),
+        upsert: jest.fn(async (args: Row) => {
+          const key = args.where.channelConnectionId_externalSku;
+          const found = args.where.id
+            ? store.listings.find((l) => l.id === args.where.id)
+            : store.listings.find(
+                (l) => l.channelConnectionId === key.channelConnectionId && l.externalSku === key.externalSku,
+              );
+          if (found) return Object.assign(found, args.update);
+          const row = { id: `listing-${++seq}`, ...args.create };
+          store.listings.push(row);
+          return row;
+        }),
+      },
+    };
+  }
+
+  beforeAll(async () => {
+    prisma = createPrisma();
+    const sync = {
+      getAdapter: jest.fn(() => ({
+        exchangeAuthCode: jest.fn(async () => ({
+          accessToken: 'plain-access',
+          refreshToken: 'plain-refresh',
+          expiresAt: new Date('2027-01-01T00:00:00.000Z'),
+        })),
+      })),
+    };
+    const moduleRef = await Test.createTestingModule({
+      controllers: [ChannelsController],
+      providers: [
+        RolesGuard,
+        { provide: PrismaService, useValue: prisma },
+        { provide: CryptoService, useValue: { encrypt: (v: string) => `enc:${v}`, decrypt: (v: string) => v } },
+        { provide: ChannelSyncService, useValue: sync },
+      ],
+    })
+      .overrideGuard(JwtAuthGuard)
+      .useValue({
+        canActivate: (ctx: ExecutionContext) => {
+          ctx.switchToHttp().getRequest().user = {
+            userId: 'owner',
+            email: 'owner@example.com',
+            organizationId: ORG,
+            role: Role.OWNER,
+          };
+          return true;
+        },
+      })
+      .compile();
+    app = moduleRef.createNestApplication({ logger: false });
+    app.setGlobalPrefix('api');
+    await app.listen(0, '127.0.0.1');
+    baseUrl = `http://127.0.0.1:${app.getHttpServer().address().port}/api`;
+  });
+
+  afterAll(async () => {
+    await app.close();
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    seq = 0;
+    store = {
+      listings: [],
+      variants: [
+        { id: 'v-own', organizationId: ORG },
+        { id: 'v-foreign', organizationId: OTHER_ORG },
+      ],
+    };
+  });
+
+  function call(method: string, urlPath: string, body?: Row) {
+    return fetch(`${baseUrl}${urlPath}`, {
+      method,
+      headers: { 'content-type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  }
+
+  describe('answers without token fields', () => {
+    it('lists connections through the public select with listing counts and mapped products', async () => {
+      const res = await call('GET', '/channels');
+      expect(res.status).toBe(200);
+      const [conn] = await res.json();
+
+      const args = prisma.channelConnection.findMany.mock.calls[0][0];
+      expect(args.include).toBeUndefined();
+      expect(args.select).toEqual({
+        ...CONNECTION_PUBLIC_SELECT,
+        _count: { select: { listings: true } },
+        listings: {
+          include: { variant: { include: { product: { select: { name: true } } } } },
+          orderBy: { createdAt: 'desc' },
+        },
+      });
+      for (const key of TOKEN_KEYS) expect(conn).not.toHaveProperty(key);
+      expect(conn).toMatchObject({
+        id: 'conn-a',
+        channel: SalesChannel.SHOPEE,
+        shopId: 'shop-a',
+        shopName: 'Shop A',
+        status: ConnectionStatus.CONNECTED,
+        isSandbox: true,
+        tokenExpiresAt: '2027-01-01T00:00:00.000Z',
+        lastSyncedAt: '2026-06-01T00:00:00.000Z',
+        _count: { listings: 1 },
+        listings: [expect.objectContaining({ variant: expect.objectContaining({ product: { name: 'Shirt' } }) })],
+      });
+    });
+
+    it('connects a shop and answers the public fields only', async () => {
+      const res = await call('POST', '/channels/connect', {
+        channel: SalesChannel.SHOPEE,
+        shopId: 'shop-new',
+        shopName: 'New',
+        isSandbox: true,
+      });
+      expect(res.status).toBe(201);
+      const conn = await res.json();
+
+      expect(prisma.channelConnection.upsert.mock.calls[0][0].select).toEqual(CONNECTION_PUBLIC_SELECT);
+      for (const key of [...TOKEN_KEYS, 'organizationId']) expect(conn).not.toHaveProperty(key);
+      expect(conn).toMatchObject({
+        id: 'conn-new',
+        channel: SalesChannel.SHOPEE,
+        shopId: 'shop-new',
+        shopName: 'New',
+        status: ConnectionStatus.CONNECTED,
+        isSandbox: true,
+        tokenExpiresAt: '2027-01-01T00:00:00.000Z',
+        lastSyncedAt: '2026-06-01T00:00:00.000Z',
+      });
+      expect(JSON.stringify(conn)).not.toContain('plain-access');
+    });
+
+    it('answers 409 when the connection write hits the unique shop key', async () => {
+      prisma.channelConnection.upsert.mockRejectedValueOnce(uniqueError());
+      const res = await call('POST', '/channels/connect', {
+        channel: SalesChannel.SHOPEE,
+        shopId: 'shop-race',
+        shopName: 'Race',
+      });
+      expect(res.status).toBe(409);
+      const body = await res.json();
+      expect(body.message).toBe(HELD_MESSAGE);
+      expect(JSON.stringify(body)).not.toMatch(/accessToken|refreshToken|enc:/);
+    });
+
+    it('does not turn another write error into 409', async () => {
+      prisma.channelConnection.upsert.mockRejectedValueOnce(
+        new Prisma.PrismaClientKnownRequestError('Foreign key failed', { code: 'P2003', clientVersion: 'test' }),
+      );
+      const res = await call('POST', '/channels/connect', {
+        channel: SalesChannel.SHOPEE,
+        shopId: 'shop-fk',
+        shopName: 'Fk',
+      });
+      expect(res.status).toBe(500);
+    });
+  });
+
+  describe('mapping a listing', () => {
+    it.each([
+      ['unknown', 'v-missing'],
+      ['of another organization', 'v-foreign'],
+    ])('answers 400 for a variant %s and writes nothing', async (_label, variantId) => {
+      const res = await call('POST', '/channels/conn-a/listings', {
+        variantId,
+        externalItemId: 'item-1',
+        externalSku: 'TEE-1',
+      });
+      expect(res.status).toBe(400);
+      expect((await res.json()).message).toBe('Product variant not found');
+      expect(prisma.productVariant.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { id: variantId, product: { organizationId: ORG } } }),
+      );
+      expect(prisma.channelListing.upsert).not.toHaveBeenCalled();
+      expect(store.listings).toEqual([]);
+    });
+
+    it('updates the listing whose SKU matches ignoring case and spaces and keeps its SKU', async () => {
+      store.listings.push({
+        id: 'l-imported',
+        channelConnectionId: 'conn-a',
+        externalSku: 'abc-1',
+        variantId: 'v-old',
+        externalItemId: 'old-item',
+        externalModelId: null,
+        externalName: null,
+      });
+
+      const res = await call('POST', '/channels/conn-a/listings', {
+        variantId: 'v-own',
+        externalItemId: 'item-9',
+        externalModelId: 'model-9',
+        externalSku: ' ABC-1 ',
+        externalName: 'Tee ABC',
+      });
+
+      expect(res.status).toBe(201);
+      expect(store.listings).toEqual([
+        {
+          id: 'l-imported',
+          channelConnectionId: 'conn-a',
+          externalSku: 'abc-1',
+          variantId: 'v-own',
+          externalItemId: 'item-9',
+          externalModelId: 'model-9',
+          externalName: 'Tee ABC',
+        },
+      ]);
+      expect(prisma.channelListing.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { channelConnectionId: 'conn-a', externalSku: { equals: 'ABC-1', mode: 'insensitive' } },
+        }),
+      );
+      expect(prisma.channelListing.upsert.mock.calls[0][0].update).not.toHaveProperty('externalSku');
+    });
+
+    it('creates one listing with the trimmed uppercased SKU when none matches', async () => {
+      const res = await call('POST', '/channels/conn-a/listings', {
+        variantId: 'v-own',
+        externalItemId: 'item-2',
+        externalSku: ' tee-blk-m ',
+      });
+      expect(res.status).toBe(201);
+      expect(store.listings).toEqual([
+        expect.objectContaining({ channelConnectionId: 'conn-a', variantId: 'v-own', externalSku: 'TEE-BLK-M' }),
+      ]);
+    });
+  });
+});
+
+describe('Shopee callback', () => {
+  function createService(upsertError: unknown) {
+    const prisma = {
+      channelConnection: {
+        findFirst: jest.fn(async () => null),
+        upsert: jest.fn(async () => {
+          throw upsertError;
+        }),
+      },
+    };
+    const store = {
+      getdel: jest.fn(async () => JSON.stringify({ organizationId: ORG, userId: 'owner' })),
+    };
+    const shopee = {
+      client: { isConfigured: true },
+      exchangeAuthCode: jest.fn(async () => ({
+        accessToken: 'plain-access',
+        refreshToken: 'plain-refresh',
+        expiresAt: new Date('2027-01-01T00:00:00.000Z'),
+      })),
+      getShopName: jest.fn(async () => 'Live shop'),
+    };
+    const service = new ShopeeOAuthService(
+      prisma as any,
+      { encrypt: (v: string) => `enc:${v}` } as any,
+      shopee as any,
+      { client: Promise.resolve(store) } as any,
+    );
+    const user = { userId: 'owner', email: 'owner@example.com', organizationId: ORG, role: Role.OWNER };
+    return service.completeCallback(user, { code: 'code', shopId: '777', state: 'state' });
+  }
+
+  it('answers 409 when the connection write hits the unique shop key', async () => {
+    const error = await createService(uniqueError()).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ConflictException);
+    const response = (error as ConflictException).getResponse();
+    expect(response).toMatchObject({ statusCode: 409, message: HELD_MESSAGE });
+    expect(JSON.stringify(response)).not.toMatch(/accessToken|refreshToken|enc:/);
+  });
+
+  it('rethrows another write error unchanged', async () => {
+    const failure = new Error('connection lost');
+    await expect(createService(failure)).rejects.toBe(failure);
+  });
+});
+
+describe('JWT secret', () => {
+  const REFUSED: [string, Record<string, string | undefined>][] = [
+    ['unset', {}],
+    ['empty', { JWT_SECRET: '' }],
+    ['blank', { JWT_SECRET: '   ' }],
+    ['the former built-in default', { JWT_SECRET: FORMER_DEFAULT }],
+    ['the example value with a Shopee partner id', { JWT_SECRET: EXAMPLE_SECRET, SHOPEE_PARTNER_ID: '123' }],
+    ['the example value with a Shopee partner key', { JWT_SECRET: EXAMPLE_SECRET, SHOPEE_PARTNER_KEY: 'k' }],
+  ];
+  const ACCEPTED: [string, Record<string, string | undefined>, string][] = [
+    ['a real secret', { JWT_SECRET: ' a-real-secret-value ', SHOPEE_PARTNER_ID: '123' }, ' a-real-secret-value '],
+    ['the example value without Shopee credentials', { JWT_SECRET: EXAMPLE_SECRET, SHOPEE_PARTNER_ID: ' ' }, EXAMPLE_SECRET],
+  ];
+
+  function expectRefused(build: () => unknown, values: Record<string, string | undefined>) {
+    let error: unknown;
+    try {
+      build();
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain('JWT_SECRET');
+    if (values.JWT_SECRET?.trim()) expect(message).not.toContain(values.JWT_SECRET);
+  }
+
+  async function compileAuthModule(values: Record<string, string | undefined>) {
+    @Global()
+    @Module({
+      providers: [
+        { provide: ConfigService, useValue: configOf(values) },
+        { provide: PrismaService, useValue: {} },
+      ],
+      exports: [ConfigService, PrismaService],
+    })
+    class TestGlobals {}
+
+    return Test.createTestingModule({ imports: [TestGlobals, AuthModule] })
+      .overrideProvider(JwtStrategy)
+      .useValue({})
+      .compile();
+  }
+
+  it.each(REFUSED)('refuses a secret that is %s', (_label, values) => {
+    expectRefused(() => resolveJwtSecret(configOf(values)), values);
+    expectRefused(() => new JwtStrategy(configOf(values)), values);
+  });
+
+  it.each(REFUSED)('stops the JwtModule factory with a secret that is %s', async (_label, values) => {
+    const error = await compileAuthModule(values).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain('JWT_SECRET');
+    if (values.JWT_SECRET?.trim()) expect((error as Error).message).not.toContain(values.JWT_SECRET);
+  });
+
+  it.each(ACCEPTED)('uses %s exactly as given', async (_label, values, secret) => {
+    expect(resolveJwtSecret(configOf(values))).toBe(secret);
+    expect(() => new JwtStrategy(configOf(values))).not.toThrow();
+
+    const moduleRef = await compileAuthModule(values);
+    const jwt = moduleRef.get(JwtService);
+    const token = jwt.sign({ userId: 'u' });
+    expect(jwt.verify(token, { secret })).toMatchObject({ userId: 'u' });
+    expect(() => jwt.verify(token, { secret: `${secret}x` })).toThrow();
+  });
+});
+
+describe('SHOPEE_API_HOST', () => {
+  it.each(['http://partner.example.com', 'partner.example.com', 'not a url'])('refuses %p', (host) => {
+    let error: unknown;
+    try {
+      new ShopeeClient(configOf({ SHOPEE_API_HOST: host }));
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain('SHOPEE_API_HOST');
+    expect((error as Error).message).not.toContain(host);
+  });
+
+  it('uses an https host without its trailing slash', () => {
+    expect(new ShopeeClient(configOf({ SHOPEE_API_HOST: ' https://partner.example.com/ ' })).host).toBe(
+      'https://partner.example.com',
+    );
+  });
+
+  it('uses the SHOPEE_ENV host when empty', () => {
+    expect(new ShopeeClient(configOf({ SHOPEE_API_HOST: '', SHOPEE_ENV: 'live' })).host).toBe(SHOPEE_LIVE_HOST);
+    expect(new ShopeeClient(configOf({ SHOPEE_API_HOST: '  ' })).host).toBe(SHOPEE_TEST_HOST);
+  });
+});
+
+describe('unique keys in the schema', () => {
+  const schema = fs.readFileSync(path.join(__dirname, '../../../../packages/database/prisma/schema.prisma'), 'utf8');
+  const model = (name: string) => {
+    const match = schema.match(new RegExp(`^model ${name} \\{([\\s\\S]*?)^\\}`, 'm'));
+    expect(match).not.toBeNull();
+    return match![1];
+  };
+
+  it('keeps a shop once per channel next to the organization key', () => {
+    const block = model('ChannelConnection');
+    expect(block).toMatch(/^\s*@@unique\(\[channel, shopId\]\)\s*$/m);
+    expect(block).toMatch(/^\s*@@unique\(\[organizationId, channel, shopId\]\)\s*$/m);
+  });
+
+  it('keeps a marketplace order once per organization and channel', () => {
+    expect(model('Order')).toMatch(/^\s*@@unique\(\[organizationId, channel, externalOrderId\]\)\s*$/m);
+  });
+});
+
+describe('job error text', () => {
+  it.each([
+    [buyerPrismaError(), 'Database error PrismaClientValidationError'],
+    [
+      new Prisma.PrismaClientKnownRequestError(`Unique failed for ${BUYER.phone}`, { code: 'P2002', clientVersion: 't' }),
+      'Database error PrismaClientKnownRequestError P2002',
+    ],
+    [new TypeError(`Cannot read ${BUYER.phone}`), 'TypeError'],
+    [new SyntaxError(`Unexpected token in ${BUYER.address}`), 'SyntaxError'],
+    ['a string', 'Unknown error'],
+    [{ message: BUYER.name }, 'Unknown error'],
+    [null, 'Unknown error'],
+  ])('keeps only the name of %p', (err, text) => {
+    expect(safeErrorText(err)).toBe(text);
+  });
+
+  it.each([
+    new Error('first line\nsecond line\r\nthird'),
+    new ShopeeApiError('/api/v2/order/get_order_list', 'error_auth', 'Invalid\naccess'),
+    new UnrecoverableError('Organization has\nno warehouse'),
+  ])('keeps the message of %p on one line', (err) => {
+    const text = safeErrorText(err);
+    expect(text).not.toMatch(/[\r\n]/);
+    expect(text).toBe(err.message.replace(/[\r\n]+/g, ' '));
+  });
+
+  it('cuts a kept message to 300 characters', () => {
+    expect(safeErrorText(new Error('x'.repeat(400)))).toBe('x'.repeat(300));
+  });
+
+  describe('channel job catch paths', () => {
+    const logged: string[] = [];
+    beforeEach(() => {
+      logged.length = 0;
+      for (const level of ['log', 'warn', 'error'] as const) {
+        jest.spyOn(Logger.prototype, level).mockImplementation((...args: unknown[]) => {
+          logged.push(args.map(String).join(' '));
+        });
+      }
+    });
+    afterEach(() => jest.restoreAllMocks());
+
+    function createSync() {
+      const logs: Row[] = [{ id: 'log-1', status: SyncJobStatus.QUEUED }];
+      const events: Row[] = [];
+      const queue = { add: jest.fn(async (_name: string, _data: Row, opts: Row) => ({ id: opts?.jobId })) };
+      const prisma = {
+        syncJobLog: {
+          update: jest.fn(async ({ where, data }: Row) => Object.assign(logs.find((l) => l.id === where.id)!, data)),
+        },
+        channelConnection: {
+          findUniqueOrThrow: jest.fn(async () => connectionRow({ isSandbox: false, lastSyncedAt: null })),
+          findFirst: jest.fn(async ({ where }: Row) =>
+            where.id === 'conn-a' && where.organizationId === ORG ? connectionRow({ isSandbox: false }) : null,
+          ),
+        },
+        channelListing: { findMany: jest.fn(async () => Promise.reject(buyerPrismaError())) },
+        webhookEvent: {
+          findUnique: jest.fn(async ({ where }: Row) => events.find((e) => e.id === where.id) ?? null),
+          update: jest.fn(async ({ where, data }: Row) => Object.assign(events.find((e) => e.id === where.id)!, data)),
+        },
+      };
+      const shopee = {
+        fetchRecentOrders: jest.fn(async () => Promise.reject(buyerPrismaError())),
+        normalizeWebhookPayload: jest.fn(() => {
+          throw buyerPrismaError();
+        }),
+      };
+      const service = new ChannelSyncService(
+        prisma as any,
+        { decrypt: () => 'plain' } as any,
+        shopee as any,
+        {} as any,
+        {} as any,
+        queue as any,
+      );
+      return { service, logs, events, prisma, queue };
+    }
+
+    function expectNoBuyerData(texts: unknown[]) {
+      const joined = [...texts, ...logged].map(String).join('\n');
+      for (const secret of [BUYER.name, BUYER.phone, BUYER.address]) expect(joined).not.toContain(secret);
+    }
+
+    async function thrownBy(run: Promise<unknown>): Promise<Error> {
+      const error = await run.then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      expect(error).toBeInstanceOf(Error);
+      return error as Error;
+    }
+
+    function expectSafeJobError(error: Error, stored: string) {
+      expect(error).not.toBeInstanceOf(Prisma.PrismaClientValidationError);
+      expect(error.name).toBe('Error');
+      expect(error.message).toBe(stored);
+      expectNoBuyerData([error.message, error.stack]);
+    }
+
+    it('stores and logs only the error name of a failed order sync', async () => {
+      const { service, logs } = createSync();
+      const error = await thrownBy(service.executeOrderSync('log-1', 'conn-a'));
+      expect(logs[0]).toMatchObject({
+        status: SyncJobStatus.FAILED,
+        errorMessage: 'Database error PrismaClientValidationError',
+      });
+      expect(logged.join('\n')).toContain('Database error PrismaClientValidationError');
+      expectNoBuyerData([logs[0].errorMessage]);
+      expectSafeJobError(error, 'Database error PrismaClientValidationError');
+    });
+
+    it('stores and logs only the error name of a failed stock push', async () => {
+      const { service, logs } = createSync();
+      const error = await thrownBy(service.executeInventoryPush('log-1', ORG, 'conn-a'));
+      expect(logs[0]).toMatchObject({
+        status: SyncJobStatus.FAILED,
+        errorMessage: 'Database error PrismaClientValidationError',
+      });
+      expectNoBuyerData([logs[0].errorMessage]);
+      expectSafeJobError(error, 'Database error PrismaClientValidationError');
+    });
+
+    it('rethrows an UnrecoverableError of a failed stock push unchanged', async () => {
+      const { service, logs, prisma } = createSync();
+      const failure = new UnrecoverableError('Organization has no warehouse');
+      prisma.channelListing.findMany.mockImplementationOnce(async () => Promise.reject(failure));
+      await expect(service.executeInventoryPush('log-1', ORG, 'conn-a')).rejects.toBe(failure);
+      expect(logs[0]).toMatchObject({ status: SyncJobStatus.FAILED, errorMessage: 'Organization has no warehouse' });
+    });
+
+    it('stores only the error name of a failed webhook event', async () => {
+      const { service, events } = createSync();
+      events.push({ id: 'evt-1', provider: SalesChannel.SHOPEE, shopId: 'shop-a', status: WebhookStatus.PENDING, payload: {} });
+      const error = await thrownBy(service.executeWebhookEvent('evt-1'));
+      expect(events[0]).toMatchObject({
+        status: WebhookStatus.FAILED,
+        errorMessage: 'Database error PrismaClientValidationError',
+      });
+      expectNoBuyerData([events[0].errorMessage]);
+      expectSafeJobError(error, 'Database error PrismaClientValidationError');
+    });
+
+    it('trims finished and failed webhook jobs', async () => {
+      const { service, queue } = createSync();
+      await service.enqueueWebhookProcessing('evt-1');
+      expect(queue.add).toHaveBeenCalledWith(
+        'process-webhook',
+        { webhookEventId: 'evt-1' },
+        {
+          attempts: 3,
+          backoff: { type: 'exponential', delay: 2000 },
+          removeOnComplete: true,
+          removeOnFail: 20,
+        },
+      );
+    });
+  });
+});

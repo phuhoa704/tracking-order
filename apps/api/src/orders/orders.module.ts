@@ -28,12 +28,12 @@ import {
   PaymentMethod as DbPaymentMethod,
   PaymentStatus as DbPaymentStatus,
   SalesChannel as DbSalesChannel,
-  StockMovementType,
 } from '@oms/database';
 import { canTransitionOrderStatus, OrderStatus } from '@oms/shared';
 import { PrismaService } from '../prisma/prisma.module';
 import { AuthUser, CurrentUser, JwtAuthGuard } from '../auth/auth.decorators';
 import { WarehousesService } from '../warehouses/warehouses.module';
+import { lockOrder, moveOrderStock } from './order-stock';
 
 class CreateOrderItemDto {
   @IsString()
@@ -125,12 +125,6 @@ class TransitionOrderDto {
   @IsString()
   trackingNumber?: string;
 }
-
-const RESERVED_STATES = new Set<DbOrderStatus>([
-  DbOrderStatus.CONFIRMED,
-  DbOrderStatus.PACKING,
-  DbOrderStatus.READY_TO_SHIP,
-]);
 
 @ApiTags('Orders')
 @ApiBearerAuth()
@@ -372,6 +366,7 @@ export class OrdersController {
     @Body() dto: TransitionOrderDto,
   ) {
     return this.prisma.$transaction(async (tx) => {
+      await lockOrder(tx, id);
       const order = await tx.order.findFirst({
         where: { id, organizationId: user.organizationId },
         include: { items: true },
@@ -384,96 +379,9 @@ export class OrdersController {
         throw new BadRequestException(`Cannot transition order from ${order.status} to ${dto.status}`);
       }
 
-      // 1. NEW -> CONFIRMED: Reserve inventory
-      if (order.status === DbOrderStatus.NEW && dto.status === DbOrderStatus.CONFIRMED) {
-        for (const item of order.items) {
-          const level = await tx.inventoryLevel.findUnique({
-            where: { warehouseId_variantId: { warehouseId: order.warehouseId, variantId: item.variantId } },
-          });
-          const available = (level?.onHand ?? 0) - (level?.reserved ?? 0);
-          if (available < item.quantity) {
-            throw new BadRequestException(
-              `Insufficient available stock for SKU ${item.sku} (available: ${available}, requested: ${item.quantity})`,
-            );
-          }
-          await tx.inventoryLevel.update({
-            where: { warehouseId_variantId: { warehouseId: order.warehouseId, variantId: item.variantId } },
-            data: { reserved: { increment: item.quantity } },
-          });
-          await tx.stockMovement.create({
-            data: {
-              warehouseId: order.warehouseId,
-              variantId: item.variantId,
-              type: StockMovementType.RESERVE,
-              quantity: item.quantity,
-              referenceId: order.id,
-              note: `Reserved for ${order.orderCode}`,
-            },
-          });
-        }
-      }
+      await moveOrderStock(tx, order, dto.status, { refuseShortage: order.status === DbOrderStatus.NEW });
 
-      // 2. READY_TO_SHIP -> SHIPPING: Deduct onHand and release reserved
-      if (order.status === DbOrderStatus.READY_TO_SHIP && dto.status === DbOrderStatus.SHIPPING) {
-        for (const item of order.items) {
-          await tx.inventoryLevel.update({
-            where: { warehouseId_variantId: { warehouseId: order.warehouseId, variantId: item.variantId } },
-            data: {
-              onHand: { decrement: item.quantity },
-              reserved: { decrement: item.quantity },
-            },
-          });
-          await tx.stockMovement.create({
-            data: {
-              warehouseId: order.warehouseId,
-              variantId: item.variantId,
-              type: StockMovementType.DEDUCT,
-              quantity: -item.quantity,
-              referenceId: order.id,
-              note: `Shipped ${order.orderCode}`,
-            },
-          });
-        }
-      }
-
-      // 3. CANCELLED from a reserved state: Release reserved stock
-      if (dto.status === DbOrderStatus.CANCELLED && RESERVED_STATES.has(order.status)) {
-        for (const item of order.items) {
-          await tx.inventoryLevel.update({
-            where: { warehouseId_variantId: { warehouseId: order.warehouseId, variantId: item.variantId } },
-            data: { reserved: { decrement: item.quantity } },
-          });
-          await tx.stockMovement.create({
-            data: {
-              warehouseId: order.warehouseId,
-              variantId: item.variantId,
-              type: StockMovementType.RELEASE,
-              quantity: item.quantity,
-              referenceId: order.id,
-              note: `Released on cancel ${order.orderCode}`,
-            },
-          });
-        }
-      }
-
-      // 4. RETURNING -> RETURNED: Restock warehouse + increment customer return counter
       if (order.status === DbOrderStatus.RETURNING && dto.status === DbOrderStatus.RETURNED) {
-        for (const item of order.items) {
-          await tx.inventoryLevel.update({
-            where: { warehouseId_variantId: { warehouseId: order.warehouseId, variantId: item.variantId } },
-            data: { onHand: { increment: item.quantity } },
-          });
-          await tx.stockMovement.create({
-            data: {
-              warehouseId: order.warehouseId,
-              variantId: item.variantId,
-              type: StockMovementType.RESTOCK,
-              quantity: item.quantity,
-              referenceId: order.id,
-              note: `Restocked returned order ${order.orderCode}`,
-            },
-          });
-        }
         if (order.customerId) {
           const customer = await tx.customer.update({
             where: { id: order.customerId },

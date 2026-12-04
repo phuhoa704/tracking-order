@@ -133,6 +133,7 @@
     "syncOrders": "Đồng bộ đơn",
     "pushStock": "Đẩy tồn kho",
     "simulateWebhook": "Giả lập Webhook",
+    "importListings": "Nhập sản phẩm từ Shopee",
     "connectTitle": "Kết nối gian hàng TMĐT (OAuth / Sandbox)",
     "shopIdPlaceholder": "Mã gian hàng (vd: 992100)",
     "storeNamePlaceholder": "Tên gian hàng",
@@ -152,7 +153,15 @@
     "summaryError": "Tóm tắt / Lỗi",
     "retry": "Thử lại",
     "allStores": "Tất cả gian hàng",
-    "noLogs": "Chưa có tác vụ đồng bộ nào. Nhấn \"Đồng bộ đơn\", \"Đẩy tồn kho\" hoặc \"Giả lập Webhook\"."
+    "noLogs": "Chưa có tác vụ đồng bộ nào. Nhấn \"Đồng bộ đơn\", \"Đẩy tồn kho\" hoặc \"Giả lập Webhook\".",
+    "connectShopee": "Kết nối shop Shopee",
+    "shopeeConnecting": "Đang kết nối shop Shopee…",
+    "shopeeConnected": "Đã kết nối shop Shopee {name}",
+    "shopeeCallbackFailed": "Không thể kết nối shop Shopee",
+    "shopeeCallbackMissing": "Shopee không trả về mã ủy quyền và gian hàng. Hãy bắt đầu lại từ trang Kênh bán.",
+    "backToChannels": "Quay lại Kênh bán",
+    "expiredNotice": "Ủy quyền Shopee đã hết hạn. Chủ sở hữu (Owner) hoặc Quản lý (Manager) cần kết nối lại gian hàng.",
+    "reconnect": "Kết nối lại"
   },
   "fulfillment": {
     "pendingTitle": "Đơn chờ tạo vận đơn",

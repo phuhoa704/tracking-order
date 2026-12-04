@@ -133,6 +133,7 @@
     "syncOrders": "Sync Orders",
     "pushStock": "Push Stock",
     "simulateWebhook": "Simulate Webhook",
+    "importListings": "Import Listings",
     "connectTitle": "Connect Marketplace Store (OAuth / Sandbox)",
     "shopIdPlaceholder": "Shop ID (e.g. 992100)",
     "storeNamePlaceholder": "Store Name",
@@ -152,7 +153,15 @@
     "summaryError": "Summary / Error",
     "retry": "Retry",
     "allStores": "All Connected Stores",
-    "noLogs": "No sync jobs yet. Click \"Sync Orders\", \"Push Stock\", or \"Simulate Webhook\" above."
+    "noLogs": "No sync jobs yet. Click \"Sync Orders\", \"Push Stock\", or \"Simulate Webhook\" above.",
+    "connectShopee": "Connect Shopee shop",
+    "shopeeConnecting": "Connecting your Shopee shop…",
+    "shopeeConnected": "Shopee shop {name} connected",
+    "shopeeCallbackFailed": "Could not connect the Shopee shop",
+    "shopeeCallbackMissing": "Shopee did not return an authorization code and shop. Start again from Channels.",
+    "backToChannels": "Back to Channels",
+    "expiredNotice": "Shopee authorization expired. An Owner or Manager must reconnect the shop.",
+    "reconnect": "Reconnect"
   },
   "fulfillment": {
     "pendingTitle": "Pending Waybill Creation",
