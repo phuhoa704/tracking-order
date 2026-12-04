@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import { Logger } from '@nestjs/common';
 import {
   ConnectionStatus,
+  StockMovementType,
   OrderStatus,
   PaymentMethod,
   SalesChannel,
@@ -30,6 +31,10 @@ function makeStore() {
     customers: [] as Row[],
     logs: [] as Row[],
     events: [] as Row[],
+    levels: [] as Row[],
+    movements: [] as Row[],
+    trace: [] as string[],
+    locks: [] as { sql: string; values: unknown[] }[],
   };
 }
 type Store = ReturnType<typeof makeStore>;
@@ -44,7 +49,45 @@ function createPrisma(db: Store) {
   const addHistory = (orderId: string, data: Row) =>
     db.history.push({ id: nextId('h'), orderId, fromState: null, changedBy: null, createdAt: new Date(), ...data });
 
+  const levelOf = (key: Row) =>
+    db.levels.find((l) => l.warehouseId === key.warehouseId && l.variantId === key.variantId);
+  const apply = (value: number, change: Row | undefined) => value + (change?.increment ?? 0) - (change?.decrement ?? 0);
+
   const prisma: Row = {
+    $queryRaw: jest.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      db.trace.push('lock');
+      db.locks.push({ sql: strings.join('?'), values });
+      return [];
+    }),
+    inventoryLevel: {
+      findUnique: jest.fn(async ({ where }: Row) => {
+        const row = levelOf(where.warehouseId_variantId);
+        return row ? { ...row } : null;
+      }),
+      upsert: jest.fn(async ({ where, create, update }: Row) => {
+        db.trace.push('level.upsert');
+        const row = levelOf(where.warehouseId_variantId);
+        if (!row) {
+          db.levels.push({ ...create });
+          return { ...create };
+        }
+        row.onHand = apply(row.onHand, update.onHand);
+        row.reserved = apply(row.reserved, update.reserved);
+        return { ...row };
+      }),
+    },
+    stockMovement: {
+      findMany: jest.fn(async ({ where }: Row) => {
+        db.trace.push('movement.findMany');
+        return db.movements.filter((m) => m.referenceId === where.referenceId).map((m) => ({ ...m }));
+      }),
+      create: jest.fn(async ({ data }: Row) => {
+        db.trace.push('movement.create');
+        const row = { id: nextId('mv'), ...data };
+        db.movements.push(row);
+        return row;
+      }),
+    },
     channelConnection: {
       findUniqueOrThrow: jest.fn(async ({ where }: Row) => {
         const row = pick(db.connections, where);
@@ -68,6 +111,10 @@ function createPrisma(db: Store) {
     },
     order: {
       findFirst: jest.fn(async ({ where }: Row) => pick(db.orders, where) ?? null),
+      findUnique: jest.fn(async ({ where }: Row) => {
+        db.trace.push('order.findUnique');
+        return pick(db.orders, where) ?? null;
+      }),
       create: jest.fn(async ({ data }: Row) => {
         const { items, statusHistory, ...fields } = data;
         const row = { id: nextId('order'), ...fields, items: items.create };
@@ -76,6 +123,7 @@ function createPrisma(db: Store) {
         return row;
       }),
       update: jest.fn(async ({ where, data }: Row) => {
+        db.trace.push('order.update');
         const row = pick(db.orders, where)!;
         const { statusHistory, ...fields } = data;
         Object.assign(row, fields);
@@ -85,6 +133,7 @@ function createPrisma(db: Store) {
     },
     orderStatusHistory: {
       findFirst: jest.fn(async ({ where }: Row) => {
+        db.trace.push('history.findFirst');
         const rows = db.history.filter((h) => Object.entries(where).every(([k, v]) => h[k] === v));
         return rows[rows.length - 1] ?? null;
       }),
@@ -121,7 +170,18 @@ function createPrisma(db: Store) {
       }),
     },
   };
-  prisma.$transaction = jest.fn(async (cb: (tx: Row) => unknown) => cb(prisma));
+  prisma.$transaction = jest.fn(async (cb: (tx: Row) => unknown) => {
+    const { trace, locks, ...data } = db;
+    const snapshot = structuredClone(data);
+    try {
+      return await cb(prisma);
+    } catch (err) {
+      for (const key of Object.keys(snapshot) as (keyof typeof snapshot)[]) {
+        db[key].splice(0, db[key].length, ...(snapshot[key] as Row[]));
+      }
+      throw err;
+    }
+  });
   return prisma;
 }
 
@@ -219,6 +279,8 @@ function seedOrder(
   const order = {
     id: `existing-${sn}`,
     organizationId: ORG,
+    orderCode: `OMS-SEED-${sn}`,
+    warehouseId: 'wh-1',
     channel,
     externalOrderId: sn,
     status,
@@ -228,7 +290,7 @@ function seedOrder(
     totalAmount: 500,
     customerId: 'cust-old',
     trackingNumber: 'TRK-1',
-    items: [{ variantId: 'v-master', quantity: 1 }],
+    items: [{ variantId: 'v-master', sku: 'MASTER-1', quantity: 1 }],
   };
   db.orders.push(order);
   db.customers.push({ id: 'cust-old', organizationId: ORG, phone: '0900000000', totalOrders: 3 });
@@ -485,5 +547,360 @@ describe('order ingest: messages', () => {
     for (const secret of [BUYER.name, BUYER.phone, BUYER.address, TOKEN]) {
       expect(texts).not.toContain(secret);
     }
+  });
+});
+
+describe('order ingest: stock moves', () => {
+  const Q = 2;
+  const ORDER_CODE = /^OMS-\d{8}-\d{4}$/;
+  const R = StockMovementType.RESERVE;
+  const D = StockMovementType.DEDUCT;
+  const SIGN: Record<string, number> = {
+    [StockMovementType.ADJUSTMENT]: 0,
+    [StockMovementType.RESERVE]: 1,
+    [StockMovementType.RELEASE]: 1,
+    [StockMovementType.DEDUCT]: -1,
+    [StockMovementType.RESTOCK]: 1,
+  };
+  const synced = (toState: OrderStatus) => ({ toState, note: 'Synced from SHOPEE' });
+  const tracked = () => setup({ lastSyncedAt: new Date(NOW.getTime() - 60 * MINUTE) });
+  type Harness = ReturnType<typeof setup>;
+
+  function withLevel(h: Harness, onHand: number, reserved: number, variantId = 'v-master') {
+    h.db.levels.push({ warehouseId: 'wh-1', variantId, onHand, reserved });
+  }
+  const level = (h: Harness, variantId = 'v-master') =>
+    h.db.levels.find((l) => l.warehouseId === 'wh-1' && l.variantId === variantId);
+  const orderOf = (h: Harness, sn: string) => h.db.orders.find((o) => o.externalOrderId === sn)!;
+  const movementsOf = (h: Harness, orderId: string) => h.db.movements.filter((m) => m.referenceId === orderId);
+
+  function seedTracked(h: Harness, status: OrderStatus, lastSynced: OrderStatus, moves: StockMovementType[]) {
+    const order = seedOrder(h.db, 'SN-S', status, [synced(lastSynced)]);
+    order.items[0].quantity = Q;
+    for (const type of moves) {
+      h.db.movements.push({
+        id: `seed-mv-${h.db.movements.length}`,
+        warehouseId: 'wh-1',
+        variantId: 'v-master',
+        type,
+        quantity: SIGN[type] * Q,
+        referenceId: order.id,
+        note: 'seeded',
+      });
+    }
+    return { order, seeded: h.db.movements.length };
+  }
+
+  const itemsOf = (sku: string) => [{ externalSku: sku, productName: 'P', variantName: '', quantity: Q, unitPrice: 100 }];
+  const newOrder = (status: OrderStatus) => extOrder('SN-N', ['MASTER-1'], { status, items: itemsOf('MASTER-1') });
+
+  describe('new order of a later sync or a webhook', () => {
+    it.each([OrderStatus.CONFIRMED, OrderStatus.PACKING, OrderStatus.READY_TO_SHIP])(
+      'reserves for first status %s',
+      async (status) => {
+        const h = tracked();
+        withLevel(h, 10, 1);
+        const log = await h.sync([newOrder(status)]);
+        const order = orderOf(h, 'SN-N');
+        expect(log.status).toBe(SyncJobStatus.COMPLETED);
+        expect(order.orderCode).toMatch(ORDER_CODE);
+        expect(level(h)).toMatchObject({ onHand: 10, reserved: 1 + Q });
+        expect(movementsOf(h, order.id)).toEqual([
+          expect.objectContaining({
+            warehouseId: 'wh-1',
+            variantId: 'v-master',
+            type: StockMovementType.RESERVE,
+            quantity: Q,
+            note: `Reserved for ${order.orderCode}`,
+          }),
+        ]);
+      },
+    );
+
+    it.each([OrderStatus.SHIPPING, OrderStatus.DELIVERED, OrderStatus.DELIVERY_FAILED, OrderStatus.RETURNING])(
+      'deducts on hand only for first status %s',
+      async (status) => {
+        const h = tracked();
+        withLevel(h, 10, 1);
+        await h.sync([newOrder(status)]);
+        const order = orderOf(h, 'SN-N');
+        expect(level(h)).toMatchObject({ onHand: 10 - Q, reserved: 1 });
+        expect(movementsOf(h, order.id)).toEqual([
+          expect.objectContaining({ type: StockMovementType.DEDUCT, quantity: -Q, note: `Shipped ${order.orderCode}` }),
+        ]);
+      },
+    );
+
+    it.each([OrderStatus.NEW, OrderStatus.CANCELLED, OrderStatus.RETURNED])('writes no stock for first status %s', async (status) => {
+      const h = tracked();
+      withLevel(h, 10, 1);
+      const log = await h.sync([newOrder(status)]);
+      expect(log.summary).toBe('Imported 1 order(s), updated 0, unchanged 0');
+      expect(h.db.movements).toEqual([]);
+      expect(h.prisma.inventoryLevel.upsert).not.toHaveBeenCalled();
+      expect(level(h)).toMatchObject({ onHand: 10, reserved: 1 });
+    });
+
+    it('reserves for a webhook order even before the shop first synced', async () => {
+      const h = setup();
+      withLevel(h, 10, 0);
+      const event = await h.webhook(newOrder(OrderStatus.CONFIRMED));
+      expect(event.status).toBe(WebhookStatus.PROCESSED);
+      expect(level(h)).toMatchObject({ onHand: 10, reserved: Q });
+      expect(h.db.movements).toEqual([expect.objectContaining({ type: StockMovementType.RESERVE, quantity: Q })]);
+    });
+
+    it('imports an order short of stock and creates a missing level at 0', async () => {
+      const h = tracked();
+      withLevel(h, 1, 1);
+      const log = await h.sync([
+        newOrder(OrderStatus.CONFIRMED),
+        extOrder('SN-M', ['OTHER-1'], { status: OrderStatus.SHIPPING, items: itemsOf('OTHER-1') }),
+      ]);
+      expect(log.status).toBe(SyncJobStatus.COMPLETED);
+      expect(log.errorMessage).toBeUndefined();
+      expect(log.summary).toBe('Imported 2 order(s), updated 0, unchanged 0');
+      expect(level(h)).toMatchObject({ onHand: 1, reserved: 1 + Q });
+      expect(level(h, 'v-other')).toEqual({ warehouseId: 'wh-1', variantId: 'v-other', onHand: -Q, reserved: 0 });
+    });
+  });
+
+  describe('status change of an existing order', () => {
+    it.each<[string, OrderStatus, StockMovementType[], OrderStatus, [StockMovementType, number][], number, number]>([
+      ['none -> packing reserves', OrderStatus.CONFIRMED, [], OrderStatus.PACKING, [[R, Q]], 10, 4 + Q],
+      [
+        'released reserve -> ready to ship reserves again',
+        OrderStatus.CANCELLED,
+        [R, StockMovementType.RELEASE],
+        OrderStatus.READY_TO_SHIP,
+        [[R, Q]],
+        10,
+        4 + Q,
+      ],
+      ['reserved -> shipping deducts', OrderStatus.READY_TO_SHIP, [R], OrderStatus.SHIPPING, [[D, -Q]], 10 - Q, 4 - Q],
+      ['reserved -> delivered deducts', OrderStatus.READY_TO_SHIP, [R], OrderStatus.DELIVERED, [[D, -Q]], 10 - Q, 4 - Q],
+      ['reserved -> delivery failed deducts', OrderStatus.READY_TO_SHIP, [R], OrderStatus.DELIVERY_FAILED, [[D, -Q]], 10 - Q, 4 - Q],
+      ['reserved -> returning deducts', OrderStatus.READY_TO_SHIP, [R], OrderStatus.RETURNING, [[D, -Q]], 10 - Q, 4 - Q],
+      ['reserved -> cancelled releases', OrderStatus.PACKING, [R], OrderStatus.CANCELLED, [[StockMovementType.RELEASE, Q]], 10, 4 - Q],
+      ['deducted -> returned restocks', OrderStatus.RETURNING, [R, D], OrderStatus.RETURNED, [[StockMovementType.RESTOCK, Q]], 10 + Q, 4],
+      [
+        'reserved -> returned deducts then restocks',
+        OrderStatus.READY_TO_SHIP,
+        [R],
+        OrderStatus.RETURNED,
+        [
+          [D, -Q],
+          [StockMovementType.RESTOCK, Q],
+        ],
+        10,
+        4 - Q,
+      ],
+      ['an order with no movements -> shipping deducts on hand only', OrderStatus.READY_TO_SHIP, [], OrderStatus.SHIPPING, [[D, -Q]], 10 - Q, 4],
+    ])('%s', async (_name, omsStatus, moves, marketplaceStatus, expected, onHand, reserved) => {
+      const h = tracked();
+      withLevel(h, 10, 4);
+      const { order, seeded } = seedTracked(h, omsStatus, omsStatus, moves);
+
+      const log = await h.sync([extOrder('SN-S', ['MASTER-1'], { status: marketplaceStatus })]);
+
+      expect(log.summary).toBe('Imported 0 order(s), updated 1, unchanged 0');
+      expect(h.db.movements.slice(seeded)).toEqual(
+        expected.map(([type, quantity]) =>
+          expect.objectContaining({ warehouseId: 'wh-1', variantId: 'v-master', type, quantity, referenceId: order.id }),
+        ),
+      );
+      expect(level(h)).toMatchObject({ onHand, reserved });
+      expect(orderOf(h, 'SN-S').status).toBe(marketplaceStatus);
+    });
+
+    it('writes the move notes with the order code', async () => {
+      const h = tracked();
+      withLevel(h, 10, 4);
+      const returned = seedTracked(h, OrderStatus.READY_TO_SHIP, OrderStatus.READY_TO_SHIP, [R]);
+      await h.sync([extOrder('SN-S', ['MASTER-1'], { status: OrderStatus.RETURNED })]);
+      expect(h.db.movements.slice(returned.seeded).map((m) => m.note)).toEqual([
+        `Shipped ${returned.order.orderCode}`,
+        `Restocked returned order ${returned.order.orderCode}`,
+      ]);
+
+      const h2 = tracked();
+      withLevel(h2, 10, 4);
+      const cancelled = seedTracked(h2, OrderStatus.PACKING, OrderStatus.PACKING, [R]);
+      await h2.sync([extOrder('SN-S', ['MASTER-1'], { status: OrderStatus.CANCELLED })]);
+      expect(h2.db.movements.slice(cancelled.seeded).map((m) => m.note)).toEqual([
+        `Released on cancel ${cancelled.order.orderCode}`,
+      ]);
+    });
+
+    it.each<[string, StockMovementType[], OrderStatus, OrderStatus]>([
+      ['reserved -> new', [R], OrderStatus.CONFIRMED, OrderStatus.NEW],
+      ['reserved -> confirmed', [R], OrderStatus.PACKING, OrderStatus.CONFIRMED],
+      ['reserved -> packing', [R], OrderStatus.CONFIRMED, OrderStatus.PACKING],
+      ['reserved -> ready to ship', [R], OrderStatus.CONFIRMED, OrderStatus.READY_TO_SHIP],
+      ['deducted -> cancelled', [R, D], OrderStatus.SHIPPING, OrderStatus.CANCELLED],
+      ['deducted -> ready to ship', [R, D], OrderStatus.SHIPPING, OrderStatus.READY_TO_SHIP],
+      ['deducted -> delivered', [R, D], OrderStatus.SHIPPING, OrderStatus.DELIVERED],
+      ['restocked -> confirmed', [R, D, StockMovementType.RESTOCK], OrderStatus.RETURNED, OrderStatus.CONFIRMED],
+      ['none -> new', [], OrderStatus.CONFIRMED, OrderStatus.NEW],
+      ['none -> cancelled', [], OrderStatus.CONFIRMED, OrderStatus.CANCELLED],
+      ['none -> returned', [], OrderStatus.CONFIRMED, OrderStatus.RETURNED],
+    ])('%s writes no stock but updates status and history', async (_name, moves, omsStatus, marketplaceStatus) => {
+      const h = tracked();
+      withLevel(h, 10, 4);
+      const { order, seeded } = seedTracked(h, omsStatus, omsStatus, moves);
+      const historyBefore = h.db.history.length;
+
+      const log = await h.sync([extOrder('SN-S', ['MASTER-1'], { status: marketplaceStatus })]);
+
+      expect(log.summary).toBe('Imported 0 order(s), updated 1, unchanged 0');
+      expect(h.db.movements).toHaveLength(seeded);
+      expect(h.prisma.inventoryLevel.upsert).not.toHaveBeenCalled();
+      expect(level(h)).toMatchObject({ onHand: 10, reserved: 4 });
+      expect(order.status).toBe(marketplaceStatus);
+      expect(h.db.history).toHaveLength(historyBefore + 1);
+      expect(h.db.history[historyBefore]).toMatchObject({ fromState: omsStatus, toState: marketplaceStatus, changedBy: null });
+    });
+  });
+
+  describe('repeated status and staff moves', () => {
+    it.each(['sync', 'webhook'])('a repeated status by %s writes nothing the second time', async (second) => {
+      const h = tracked();
+      withLevel(h, 10, 0);
+      const ext = extOrder('SN-R', ['MASTER-1'], { status: OrderStatus.CONFIRMED });
+      await h.sync([ext]);
+      const snapshot = () => structuredClone({ orders: h.db.orders, history: h.db.history, levels: h.db.levels, movements: h.db.movements });
+      const after = snapshot();
+      expect(after.movements).toHaveLength(1);
+
+      if (second === 'sync') {
+        const log = await h.sync([ext]);
+        expect(log.summary).toBe('Imported 0 order(s), updated 0, unchanged 1');
+      } else {
+        const event = await h.webhook(ext);
+        expect(event.status).toBe(WebhookStatus.PROCESSED);
+      }
+
+      expect(h.prisma.order.update).not.toHaveBeenCalled();
+      expect(h.prisma.inventoryLevel.upsert).toHaveBeenCalledTimes(1);
+      expect(snapshot()).toEqual(after);
+    });
+
+    it('writes no second DEDUCT after staff shipped the order', async () => {
+      const h = tracked();
+      withLevel(h, 8, 2);
+      const { order, seeded } = seedTracked(h, OrderStatus.SHIPPING, OrderStatus.READY_TO_SHIP, [R, D]);
+      h.db.history.push({
+        id: 'staff-h',
+        orderId: order.id,
+        fromState: OrderStatus.READY_TO_SHIP,
+        toState: OrderStatus.SHIPPING,
+        changedBy: 'staff@example.test',
+      });
+      const historyBefore = h.db.history.length;
+
+      const log = await h.sync([extOrder('SN-S', ['MASTER-1'], { status: OrderStatus.SHIPPING })]);
+
+      expect(log.summary).toBe('Imported 0 order(s), updated 1, unchanged 0');
+      expect(h.db.history).toHaveLength(historyBefore + 1);
+      expect(h.db.movements).toHaveLength(seeded);
+      expect(level(h)).toMatchObject({ onHand: 8, reserved: 2 });
+    });
+
+    it('writes no movement when staff are at packing and the marketplace reports ready to ship', async () => {
+      const h = tracked();
+      withLevel(h, 10, 2);
+      const { order, seeded } = seedTracked(h, OrderStatus.PACKING, OrderStatus.CONFIRMED, [R]);
+
+      await h.sync([extOrder('SN-S', ['MASTER-1'], { status: OrderStatus.READY_TO_SHIP })]);
+
+      expect(order.status).toBe(OrderStatus.READY_TO_SHIP);
+      expect(h.db.movements).toHaveLength(seeded);
+      expect(level(h)).toMatchObject({ onHand: 10, reserved: 2 });
+    });
+
+    it('updates an existing order that has no stock level', async () => {
+      const h = tracked();
+      seedTracked(h, OrderStatus.NEW, OrderStatus.NEW, []);
+      const log = await h.sync([extOrder('SN-S', ['MASTER-1'], { status: OrderStatus.CONFIRMED })]);
+      expect(log.status).toBe(SyncJobStatus.COMPLETED);
+      expect(log.summary).toBe('Imported 0 order(s), updated 1, unchanged 0');
+      expect(level(h)).toEqual({ warehouseId: 'wh-1', variantId: 'v-master', onHand: 0, reserved: Q });
+    });
+  });
+
+  describe('lock and rollback', () => {
+    it('locks the order row with a parameterized query before reading it', async () => {
+      const h = tracked();
+      withLevel(h, 10, 4);
+      const { order } = seedTracked(h, OrderStatus.READY_TO_SHIP, OrderStatus.READY_TO_SHIP, [R]);
+
+      await h.sync([extOrder('SN-S', ['MASTER-1'], { status: OrderStatus.SHIPPING })]);
+
+      expect(h.db.locks).toEqual([{ sql: 'SELECT "id" FROM "Order" WHERE "id" = ? FOR UPDATE', values: [order.id] }]);
+      expect(h.db.trace).toEqual([
+        'lock',
+        'order.findUnique',
+        'history.findFirst',
+        'movement.findMany',
+        'level.upsert',
+        'movement.create',
+        'order.update',
+      ]);
+      expect(h.prisma.$transaction).toHaveBeenCalledTimes(1);
+    });
+
+    it('writes no stock, status or history of an order whose status update fails', async () => {
+      const h = tracked();
+      withLevel(h, 10, 4);
+      const { seeded } = seedTracked(h, OrderStatus.READY_TO_SHIP, OrderStatus.READY_TO_SHIP, [R]);
+      const historyBefore = h.db.history.length;
+      h.prisma.order.update.mockRejectedValueOnce(new Error('write failed'));
+
+      await expect(h.sync([extOrder('SN-S', ['MASTER-1'], { status: OrderStatus.SHIPPING })])).rejects.toThrow(
+        'write failed',
+      );
+
+      expect(h.prisma.inventoryLevel.upsert).toHaveBeenCalledTimes(1);
+      expect(h.db.movements).toHaveLength(seeded);
+      expect(level(h)).toMatchObject({ onHand: 10, reserved: 4 });
+      expect(h.db.history).toHaveLength(historyBefore);
+      expect(orderOf(h, 'SN-S').status).toBe(OrderStatus.READY_TO_SHIP);
+    });
+  });
+
+  describe('first sync of a shop', () => {
+    it('marks every item of its orders untracked and moves no stock now or later', async () => {
+      const h = setup();
+      withLevel(h, 10, 0);
+      withLevel(h, 5, 0, 'v-listing');
+      const first = await h.sync([extOrder('SN-F', ['MASTER-1', 'SHOP-1'], { status: OrderStatus.READY_TO_SHIP })]);
+      const order = orderOf(h, 'SN-F');
+
+      expect(first.status).toBe(SyncJobStatus.COMPLETED);
+      expect(h.db.movements).toEqual(
+        ['v-master', 'v-listing'].map((variantId) =>
+          expect.objectContaining({
+            warehouseId: 'wh-1',
+            variantId,
+            type: StockMovementType.ADJUSTMENT,
+            quantity: 0,
+            referenceId: order.id,
+            note: "Stock not moved: imported by the shop's first sync",
+          }),
+        ),
+      );
+      expect(h.prisma.inventoryLevel.upsert).not.toHaveBeenCalled();
+      expect(h.db.connections[0].lastSyncedAt).toEqual(NOW);
+
+      jest.setSystemTime(NOW.getTime() + 10 * MINUTE);
+      const later = await h.sync([extOrder('SN-F', ['MASTER-1', 'SHOP-1'], { status: OrderStatus.SHIPPING })]);
+
+      expect(later.summary).toBe('Imported 0 order(s), updated 1, unchanged 0');
+      expect(order.status).toBe(OrderStatus.SHIPPING);
+      expect(h.db.movements).toHaveLength(2);
+      expect(h.prisma.inventoryLevel.upsert).not.toHaveBeenCalled();
+      expect(level(h)).toMatchObject({ onHand: 10, reserved: 0 });
+      expect(level(h, 'v-listing')).toMatchObject({ onHand: 5, reserved: 0 });
+    });
   });
 });

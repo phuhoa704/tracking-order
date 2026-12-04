@@ -11,6 +11,7 @@ import {
   WebhookStatus,
 } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
+import { lockOrder, markStockUntracked, moveOrderStock } from '../orders/order-stock';
 import { CryptoService } from './crypto.service';
 import { IChannelAdapter, NormalizedExternalOrder } from './adapters/channel-adapter.interface';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
@@ -231,6 +232,8 @@ export class ChannelSyncService {
       const adapter = this.getAdapter(conn.channel);
       const accessToken = conn.accessTokenEnc ? this.crypto.decrypt(conn.accessTokenEnc) : '';
       const syncStartedAt = new Date();
+      // The shop's first sync imports orders whose stock Import listings already took from Shopee's available stock.
+      const trackStock = conn.lastSyncedAt !== null;
       const floor = syncStartedAt.getTime() - ORDER_SYNC_MAX_LOOKBACK_MS;
       const since = new Date(
         conn.lastSyncedAt ? Math.max(conn.lastSyncedAt.getTime() - ORDER_SYNC_OVERLAP_MS, floor) : floor,
@@ -243,7 +246,7 @@ export class ChannelSyncService {
       const heldSkus: string[] = [];
       const heldOrders: string[] = [];
       for (const ext of externalOrders) {
-        const result = await this.ingestNormalizedOrder(conn.organizationId, conn.id, ext);
+        const result = await this.ingestNormalizedOrder(conn.organizationId, conn.id, ext, trackStock);
         if (result.kind === 'created') imported++;
         else if (result.kind === 'updated') updated++;
         else if (result.kind === 'unchanged') unchanged++;
@@ -410,7 +413,7 @@ export class ChannelSyncService {
         return;
       }
 
-      const result = await this.ingestNormalizedOrder(conn.organizationId, conn.id, normalized);
+      const result = await this.ingestNormalizedOrder(conn.organizationId, conn.id, normalized, true);
       const sn = normalized.externalOrderId;
 
       if (result.kind === 'unmapped') {
@@ -471,26 +474,34 @@ export class ChannelSyncService {
     organizationId: string,
     channelConnectionId: string,
     ext: NormalizedExternalOrder,
+    trackStock: boolean,
   ): Promise<IngestResult> {
     const existing = await this.prisma.order.findFirst({
       where: { organizationId, channel: ext.channel, externalOrderId: ext.externalOrderId },
+      select: { id: true },
     });
     if (existing) {
-      const note = `Synced from ${ext.channel}`;
-      const lastSynced = await this.prisma.orderStatusHistory.findFirst({
-        where: { orderId: existing.id, note, changedBy: null },
-        orderBy: { createdAt: 'desc' },
-      });
-      if (lastSynced && lastSynced.toState === ext.status) return { kind: 'unchanged' };
+      return this.prisma.$transaction(async (tx): Promise<IngestResult> => {
+        await lockOrder(tx, existing.id);
+        const order = await tx.order.findUnique({ where: { id: existing.id }, include: { items: true } });
+        if (!order) throw new Error('Order not found');
+        const note = `Synced from ${ext.channel}`;
+        const lastSynced = await tx.orderStatusHistory.findFirst({
+          where: { orderId: order.id, note, changedBy: null },
+          orderBy: { createdAt: 'desc' },
+        });
+        if (lastSynced && lastSynced.toState === ext.status) return { kind: 'unchanged' };
 
-      await this.prisma.order.update({
-        where: { id: existing.id },
-        data: {
-          status: ext.status,
-          statusHistory: { create: { fromState: existing.status, toState: ext.status, note } },
-        },
+        await moveOrderStock(tx, order, ext.status, { refuseShortage: false });
+        await tx.order.update({
+          where: { id: order.id },
+          data: {
+            status: ext.status,
+            statusHistory: { create: { fromState: order.status, toState: ext.status, note } },
+          },
+        });
+        return { kind: 'updated' };
       });
-      return { kind: 'updated' };
     }
 
     const resolvedItems: {
@@ -554,7 +565,7 @@ export class ChannelSyncService {
           })
         : null;
 
-      await tx.order.create({
+      const order = await tx.order.create({
         data: {
           organizationId,
           warehouseId: warehouse.id,
@@ -584,7 +595,11 @@ export class ChannelSyncService {
             create: [{ toState: ext.status || OrderStatus.NEW, note: `Synced from ${ext.channel}` }],
           },
         },
+        include: { items: true },
       });
+
+      if (trackStock) await moveOrderStock(tx, order, order.status, { refuseShortage: false });
+      else await markStockUntracked(tx, order);
     });
 
     return { kind: 'created' };
