@@ -34,7 +34,7 @@ function uniqueInOrder(values: string[]): string[] {
   return [...new Set(values)];
 }
 
-function capList(values: string[]): string {
+export function capList(values: string[]): string {
   const shown = values.slice(0, LIST_CAP).join(', ');
   const rest = values.length - LIST_CAP;
   return rest > 0 ? `${shown} (+${rest} more)` : shown;
@@ -45,6 +45,17 @@ function unmappedMessage(skus: string[], orderNumbers: string[]): string {
     `${orderNumbers.length} order(s) not imported. Unmapped SKUs: ${capList(uniqueInOrder(skus))}. ` +
     `Orders: ${capList(orderNumbers)}. Map or import these SKUs; the next sync imports the orders.`
   );
+}
+
+export function listingImportRefusal(conn: {
+  channel: SalesChannel;
+  isSandbox: boolean;
+  status: ConnectionStatus;
+}): string | null {
+  if (conn.channel !== SalesChannel.SHOPEE || conn.isSandbox) return 'Import listings needs a live Shopee shop';
+  if (conn.status === ConnectionStatus.EXPIRED) return 'Shop authorization expired. Reconnect the shop.';
+  if (conn.status !== ConnectionStatus.CONNECTED) return 'Shop is disconnected.';
+  return null;
 }
 
 function isUsablePhone(phone: string | null | undefined): phone is string {
@@ -85,6 +96,43 @@ export class ChannelSyncService {
     await this.syncQueue.add(
       'sync-orders',
       { logId: log.id, organizationId, channelConnectionId },
+      { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
+    );
+
+    return log;
+  }
+
+  async enqueueListingImport(
+    organizationId: string,
+    conn: { id: string; channel: SalesChannel; isSandbox: boolean; status: ConnectionStatus },
+  ) {
+    const refusal = listingImportRefusal(conn);
+    if (refusal) throw new BadRequestException(refusal);
+
+    const pending = await this.prisma.syncJobLog.findFirst({
+      where: {
+        organizationId,
+        channelConnectionId: conn.id,
+        jobType: 'IMPORT_LISTINGS',
+        status: { in: [SyncJobStatus.QUEUED, SyncJobStatus.RUNNING] },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (pending) return pending;
+
+    const log = await this.prisma.syncJobLog.create({
+      data: {
+        organizationId,
+        channelConnectionId: conn.id,
+        jobType: 'IMPORT_LISTINGS',
+        status: SyncJobStatus.QUEUED,
+        summary: 'Queued listing import from marketplace',
+      },
+    });
+
+    await this.syncQueue.add(
+      'import-listings',
+      { logId: log.id, organizationId, channelConnectionId: conn.id },
       { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
     );
 

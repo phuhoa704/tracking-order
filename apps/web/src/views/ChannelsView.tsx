@@ -13,6 +13,7 @@ import {
   Clock,
   Store,
   RotateCcw,
+  PackagePlus,
 } from 'lucide-react';
 import { SalesChannel, formatVNDateTime } from '@oms/shared';
 import { useChannels } from '@/hooks';
@@ -175,6 +176,15 @@ export function ChannelsView() {
                 >
                   <Webhook className="h-3.5 w-3.5 text-secondary" /> {t('simulateWebhook')}
                 </button>
+                {canManageChannels && conn.channel === 'SHOPEE' && !conn.isSandbox && (
+                  <button
+                    disabled={busy === `${conn.id}:import-listings`}
+                    onClick={() => triggerChannelAction(conn.id, 'import-listings')}
+                    className="btn-secondary px-2.5 py-1.5 text-xs"
+                  >
+                    <PackagePlus className="h-3.5 w-3.5 text-secondary" /> {t('importListings')}
+                  </button>
+                )}
               </div>
             )}
           </div>

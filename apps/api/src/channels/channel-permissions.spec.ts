@@ -93,6 +93,7 @@ function createSyncService() {
     })),
     enqueueOrderSync: jest.fn(async () => ({ queued: true, jobType: 'SYNC_ORDERS' })),
     enqueueInventoryPush: jest.fn(async () => ({ queued: true, jobType: 'PUSH_INVENTORY' })),
+    enqueueListingImport: jest.fn(async () => ({ id: 'log-import', jobType: 'IMPORT_LISTINGS' })),
     enqueueWebhookProcessing: jest.fn(async () => ({ queued: true })),
   };
 }
@@ -199,6 +200,13 @@ const MANAGEMENT_ENDPOINTS: ManagementEndpoint[] = [
     result: { queued: true, jobType: 'PUSH_INVENTORY' },
   },
   {
+    name: 'import listings',
+    method: 'POST',
+    path: '/channels/conn-a/import-listings',
+    status: 201,
+    result: { jobType: 'IMPORT_LISTINGS' },
+  },
+  {
     name: 'simulate a webhook',
     method: 'POST',
     path: '/channels/conn-a/simulate-webhook',
@@ -214,6 +222,7 @@ function expectNothingWrittenOrQueued() {
   expect(prisma.webhookEvent.create).not.toHaveBeenCalled();
   expect(sync.enqueueOrderSync).not.toHaveBeenCalled();
   expect(sync.enqueueInventoryPush).not.toHaveBeenCalled();
+  expect(sync.enqueueListingImport).not.toHaveBeenCalled();
   expect(sync.enqueueWebhookProcessing).not.toHaveBeenCalled();
 }
 
@@ -238,6 +247,13 @@ describe('channel management endpoints', () => {
     expect(sync.enqueueInventoryPush).toHaveBeenCalledWith(ORG, 'conn-a');
     await call('manager', 'POST', '/channels/conn-a/simulate-webhook');
     expect(sync.enqueueWebhookProcessing).toHaveBeenCalledWith('evt-new');
+  });
+
+  it('answers 400 to a manager importing listings of a connection outside the organization', async () => {
+    const res = await call('manager', 'POST', '/channels/conn-b/import-listings');
+    expect(res.status).toBe(400);
+    expect((await res.json()).message).toBe('Channel connection not found');
+    expect(sync.enqueueListingImport).not.toHaveBeenCalled();
   });
 
   it('answers 403 to staff even for a connection of another organization', async () => {

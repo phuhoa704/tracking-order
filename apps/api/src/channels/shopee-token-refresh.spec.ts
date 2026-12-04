@@ -6,6 +6,7 @@ import { PrismaService } from '../prisma/prisma.module';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
 import { ShopeeApiError } from './adapters/shopee-client';
 import { ChannelSyncProcessor } from './channel-sync.processor';
+import { ListingImportService } from './listing-import.service';
 import { ChannelSyncService } from './channel-sync.service';
 import { CryptoService } from './crypto.service';
 import {
@@ -376,6 +377,7 @@ describe('ShopeeTokenRefreshService', () => {
       const processor = new ChannelSyncProcessor(
         syncService as unknown as ChannelSyncService,
         tokenRefresh as unknown as ShopeeTokenRefreshService,
+        { importListings: jest.fn() } as unknown as ListingImportService,
       );
 
       await processor.process({ name: 'refresh-shopee-tokens', id: 'job-1', data: {} } as Job);

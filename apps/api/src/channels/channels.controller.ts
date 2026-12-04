@@ -212,6 +212,16 @@ export class ChannelsController {
     return this.syncService.enqueueInventoryPush(user.organizationId, id);
   }
 
+  @Post(':id/import-listings')
+  @Roles(CHANNEL_MANAGER_ROLES)
+  async importListings(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    const conn = await this.prisma.channelConnection.findFirst({
+      where: { id, organizationId: user.organizationId },
+    });
+    if (!conn) throw new BadRequestException('Channel connection not found');
+    return this.syncService.enqueueListingImport(user.organizationId, conn);
+  }
+
   @Post(':id/simulate-webhook')
   @Roles(CHANNEL_MANAGER_ROLES)
   async simulateWebhook(@CurrentUser() user: AuthUser, @Param('id') id: string) {
