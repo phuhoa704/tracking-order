@@ -1,9 +1,10 @@
 import 'reflect-metadata';
 import { BadRequestException, Logger } from '@nestjs/common';
-import { ConnectionStatus, SalesChannel, StockMovementType, SyncJobStatus } from '@oms/database';
+import { UnrecoverableError } from 'bullmq';
+import { ConnectionStatus, Prisma, SalesChannel, StockMovementType, SyncJobStatus } from '@oms/database';
 import { ShopeeApiError } from './adapters/shopee-client';
 import { ShopeeListing } from './adapters/shopee-listings';
-import { ChannelSyncService } from './channel-sync.service';
+import { ChannelSyncService, listingImportDeduplicationId } from './channel-sync.service';
 import { ListingImportService } from './listing-import.service';
 
 type Row = Record<string, any>;
@@ -60,6 +61,7 @@ function createPrisma(db: Store) {
     syncJobLog: {
       update: update(db.logs),
       create: insert(db.logs, 'log'),
+      delete: jest.fn(async ({ where }: Row) => db.logs.splice(db.logs.findIndex((l) => l.id === where.id), 1)[0]),
       findFirst: jest.fn(
         async ({ where }: Row) =>
           db.logs.find((l) => Object.entries(where).every(([k, v]) => matches(l[k], v))) ?? null,
@@ -159,7 +161,7 @@ function setup(conn: Row = {}) {
   const crypto = { decrypt: jest.fn(() => TOKEN) };
   const shopee = { fetchListings: jest.fn(async () => [] as ShopeeListing[]) };
   const importer = new ListingImportService(prisma as any, crypto as any, shopee as any);
-  const queue = { add: jest.fn() };
+  const queue = { add: jest.fn(async (_name: string, _data: Row, opts: Row) => ({ id: opts.jobId })) };
   const sync = new ChannelSyncService(prisma as any, crypto as any, shopee as any, {} as any, {} as any, queue as any);
 
   let runs = 0;
@@ -200,9 +202,9 @@ describe('queueing a listing import', () => {
     expect(queue.add).not.toHaveBeenCalled();
   });
 
-  it('creates one QUEUED log and one import-listings job', async () => {
+  it('creates one QUEUED log and one import-listings job keyed by the log and deduplicated per shop', async () => {
     const { db, sync, queue } = setup();
-    const log = await sync.enqueueListingImport(ORG, db.connections[0] as any);
+    const log = (await sync.enqueueListingImport(ORG, db.connections[0] as any))!;
     expect(log).toMatchObject({
       organizationId: ORG,
       channelConnectionId: 'conn-1',
@@ -213,8 +215,30 @@ describe('queueing a listing import', () => {
     expect(queue.add).toHaveBeenCalledWith(
       'import-listings',
       { logId: log.id, organizationId: ORG, channelConnectionId: 'conn-1' },
-      { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
+      {
+        jobId: log.id,
+        deduplication: { id: 'import-listings-conn-1' },
+        attempts: 3,
+        backoff: { type: 'exponential', delay: 2000 },
+      },
     );
+    expect(listingImportDeduplicationId('conn-1')).toBe('import-listings-conn-1');
+    expect(db.logs).toEqual([log]);
+  });
+
+  it('deletes the new log and returns the pending import when the queue keeps the pending job of the shop', async () => {
+    const { db, sync, queue } = setup();
+    const pending = { id: 'pending', organizationId: ORG, channelConnectionId: 'conn-1', jobType: 'IMPORT_LISTINGS', status: SyncJobStatus.QUEUED };
+    queue.add.mockImplementationOnce(async () => {
+      db.logs.push(pending);
+      return { id: 'pending' };
+    });
+
+    const answer = await sync.enqueueListingImport(ORG, db.connections[0] as any);
+
+    expect(answer).toEqual(pending);
+    expect(db.logs).toEqual([pending]);
+    expect(queue.add).toHaveBeenCalledTimes(1);
   });
 
   it.each([SyncJobStatus.QUEUED, SyncJobStatus.RUNNING])('returns the %s import instead of queueing another', async (status) => {
@@ -360,14 +384,17 @@ describe('importing listings', () => {
     expect(loggerOutput()).not.toContain(TOKEN);
   });
 
-  it('fails without a write when the organization has no warehouse', async () => {
+  it('fails without a write or a retry when the organization has no warehouse', async () => {
     const t = setup();
     t.db.warehouses.length = 0;
     t.shopee.fetchListings.mockResolvedValue([listing('800', undefined, 'NEW')]);
     t.db.logs.push({ id: 'log-wh', status: SyncJobStatus.QUEUED });
-    await expect(
-      new ListingImportService(t.prisma as any, t.crypto as any, t.shopee as any).importListings('log-wh', ORG, 'conn-1'),
-    ).rejects.toThrow('Organization has no warehouse');
+    const error = await new ListingImportService(t.prisma as any, t.crypto as any, t.shopee as any)
+      .importListings('log-wh', ORG, 'conn-1')
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(UnrecoverableError);
+    expect((error as Error).message).toBe('Organization has no warehouse');
+    expect(t.shopee.fetchListings).not.toHaveBeenCalled();
     expect(t.catalogSize()).toEqual([0, 0, 0, 0, 0]);
     expect(t.db.logs[0]).toMatchObject({ status: SyncJobStatus.FAILED, errorMessage: 'Organization has no warehouse' });
   });
@@ -385,6 +412,32 @@ describe('importing listings', () => {
     expect(t.crypto.decrypt).not.toHaveBeenCalled();
     expect(log).toMatchObject({ status: SyncJobStatus.FAILED, errorMessage: message });
     expect(t.catalogSize()).toEqual([0, 0, 0, 0, 0]);
+  });
+
+  it.each([
+    [
+      'a Prisma error',
+      new Prisma.PrismaClientKnownRequestError('Invalid `create()` invocation: phone "0912345678" at 12 Secret Street', {
+        code: 'P2002',
+        clientVersion: 'test',
+      }),
+      'Database error PrismaClientKnownRequestError P2002',
+    ],
+    ['a TypeError', new TypeError('Cannot read 0912345678 of 12 Secret Street'), 'TypeError'],
+  ])('stores and logs only the name of %s', async (_label, failure, text) => {
+    const t = setup();
+    t.prisma.product.create.mockRejectedValueOnce(failure);
+    t.db.logs.push({ id: 'log-db', status: SyncJobStatus.QUEUED });
+    t.shopee.fetchListings.mockResolvedValue([listing('810', undefined, 'NEW-1')]);
+    await expect(
+      new ListingImportService(t.prisma as any, t.crypto as any, t.shopee as any).importListings('log-db', ORG, 'conn-1'),
+    ).rejects.toBe(failure);
+    expect(t.db.logs[0]).toMatchObject({ status: SyncJobStatus.FAILED, errorMessage: text });
+    expect(loggerOutput()).toContain(text);
+    for (const secret of ['0912345678', '12 Secret Street']) {
+      expect(t.db.logs[0].errorMessage).not.toContain(secret);
+      expect(loggerOutput()).not.toContain(secret);
+    }
   });
 
   it('keeps tokens out of summaries, errors and logger output', async () => {

@@ -6,6 +6,7 @@ import {
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
+  Prisma,
   SalesChannel,
   SyncJobStatus,
   WebhookStatus,
@@ -29,11 +30,46 @@ export function orderSyncDeduplicationId(channelConnectionId: string): string {
   return `sync-orders-${channelConnectionId}`;
 }
 
+export function listingImportDeduplicationId(channelConnectionId: string): string {
+  return `import-listings-${channelConnectionId}`;
+}
+
+export function isUniqueConstraintError(err: unknown): boolean {
+  return err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002';
+}
+
+const ERROR_TEXT_MAX = 300;
+const MESSAGE_SAFE_ERRORS = new Set(['Error', 'ShopeeApiError', 'UnrecoverableError']);
+
+// Prisma messages quote the query arguments (recipient name, phone, address), so only their name and code are kept.
+export function safeErrorText(err: unknown): string {
+  if (!(err instanceof Error)) return 'Unknown error';
+  if (MESSAGE_SAFE_ERRORS.has(err.name)) {
+    const message = err.message.replace(/[\r\n]+/g, ' ').trim();
+    return message ? message.slice(0, ERROR_TEXT_MAX) : 'Unknown error';
+  }
+  if (err.name.startsWith('PrismaClient')) {
+    const code = (err as { code?: unknown }).code;
+    return typeof code === 'string' && code ? `Database error ${err.name} ${code}` : `Database error ${err.name}`;
+  }
+  return err.name || 'Unknown error';
+}
+
 export type IngestResult =
   | { kind: 'created' }
   | { kind: 'updated' }
   | { kind: 'unchanged' }
   | { kind: 'unmapped'; skus: string[] };
+
+interface ResolvedItem {
+  variantId: string;
+  sku: string;
+  productName: string;
+  variantName: string;
+  quantity: number;
+  unitPrice: number;
+  totalPrice: number;
+}
 
 function uniqueInOrder(values: string[]): string[] {
   return [...new Set(values)];
@@ -164,13 +200,24 @@ export class ChannelSyncService {
       },
     });
 
-    await this.syncQueue.add(
+    const job = await this.syncQueue.add(
       'import-listings',
       { logId: log.id, organizationId, channelConnectionId: conn.id },
-      { attempts: 3, backoff: { type: 'exponential', delay: 2000 } },
+      {
+        jobId: log.id,
+        deduplication: { id: listingImportDeduplicationId(conn.id) },
+        attempts: 3,
+        backoff: { type: 'exponential', delay: 2000 },
+      },
     );
 
-    return log;
+    if (job.id === log.id) return log;
+
+    // The queue kept the pending import of this shop and answered with its id instead of adding a job.
+    await this.prisma.syncJobLog.delete({ where: { id: log.id } });
+    return this.prisma.syncJobLog.findFirst({
+      where: { id: job.id, organizationId, jobType: 'IMPORT_LISTINGS' },
+    });
   }
 
   async enqueueInventoryPush(organizationId: string, channelConnectionId?: string, variantId?: string) {
@@ -279,13 +326,14 @@ export class ChannelSyncService {
           finishedAt: new Date(),
         },
       });
-    } catch (err: any) {
-      this.logger.error(`Order sync failed (${logId}): ${err.message}`);
+    } catch (err) {
+      const errorMessage = safeErrorText(err);
+      this.logger.error(`Order sync failed (${logId}): ${errorMessage}`);
       await this.prisma.syncJobLog.update({
         where: { id: logId },
         data: {
           status: SyncJobStatus.FAILED,
-          errorMessage: err.message || 'Unknown error',
+          errorMessage,
           finishedAt: new Date(),
         },
       });
@@ -356,13 +404,14 @@ export class ChannelSyncService {
           finishedAt: new Date(),
         },
       });
-    } catch (err: any) {
-      this.logger.error(`Inventory push failed (${logId}): ${err.message}`);
+    } catch (err) {
+      const errorMessage = safeErrorText(err);
+      this.logger.error(`Inventory push failed (${logId}): ${errorMessage}`);
       await this.prisma.syncJobLog.update({
         where: { id: logId },
         data: {
           status: SyncJobStatus.FAILED,
-          errorMessage: err.message || 'Unknown error',
+          errorMessage,
           finishedAt: new Date(),
         },
       });
@@ -457,12 +506,12 @@ export class ChannelSyncService {
           finishedAt: new Date(),
         },
       });
-    } catch (err: any) {
+    } catch (err) {
       await this.prisma.webhookEvent.update({
         where: { id: event.id },
         data: {
           status: WebhookStatus.FAILED,
-          errorMessage: err.message || 'Webhook processing failed',
+          errorMessage: safeErrorText(err),
           attempts: { increment: 1 },
         },
       });
@@ -480,39 +529,9 @@ export class ChannelSyncService {
       where: { organizationId, channel: ext.channel, externalOrderId: ext.externalOrderId },
       select: { id: true },
     });
-    if (existing) {
-      return this.prisma.$transaction(async (tx): Promise<IngestResult> => {
-        await lockOrder(tx, existing.id);
-        const order = await tx.order.findUnique({ where: { id: existing.id }, include: { items: true } });
-        if (!order) throw new Error('Order not found');
-        const note = `Synced from ${ext.channel}`;
-        const lastSynced = await tx.orderStatusHistory.findFirst({
-          where: { orderId: order.id, note, changedBy: null },
-          orderBy: { createdAt: 'desc' },
-        });
-        if (lastSynced && lastSynced.toState === ext.status) return { kind: 'unchanged' };
+    if (existing) return this.updateExistingOrder(existing.id, ext);
 
-        await moveOrderStock(tx, order, ext.status, { refuseShortage: false });
-        await tx.order.update({
-          where: { id: order.id },
-          data: {
-            status: ext.status,
-            statusHistory: { create: { fromState: order.status, toState: ext.status, note } },
-          },
-        });
-        return { kind: 'updated' };
-      });
-    }
-
-    const resolvedItems: {
-      variantId: string;
-      sku: string;
-      productName: string;
-      variantName: string;
-      quantity: number;
-      unitPrice: number;
-      totalPrice: number;
-    }[] = [];
+    const resolvedItems: ResolvedItem[] = [];
     const unmapped: string[] = [];
 
     for (const item of ext.items) {
@@ -549,67 +568,108 @@ export class ChannelSyncService {
     const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, '');
     const orderCode = `OMS-${datePart}-${Math.floor(1000 + Math.random() * 9000)}`;
 
-    await this.prisma.$transaction(async (tx) => {
-      const phone = ext.recipientPhone;
-      const customer = isUsablePhone(phone)
-        ? await tx.customer.upsert({
-            where: { organizationId_phone: { organizationId, phone } },
-            update: { fullName: ext.recipientName, address: ext.shippingAddress, totalOrders: { increment: 1 } },
-            create: {
-              organizationId,
-              fullName: ext.recipientName,
-              phone,
-              address: ext.shippingAddress,
-              totalOrders: 1,
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        const phone = ext.recipientPhone;
+        const customer = isUsablePhone(phone)
+          ? await tx.customer.upsert({
+              where: { organizationId_phone: { organizationId, phone } },
+              update: { fullName: ext.recipientName, address: ext.shippingAddress, totalOrders: { increment: 1 } },
+              create: {
+                organizationId,
+                fullName: ext.recipientName,
+                phone,
+                address: ext.shippingAddress,
+                totalOrders: 1,
+              },
+            })
+          : null;
+
+        const order = await tx.order.create({
+          data: {
+            organizationId,
+            warehouseId: warehouse.id,
+            customerId: customer?.id ?? null,
+            orderCode,
+            externalOrderId: ext.externalOrderId,
+            channel: ext.channel,
+            status: ext.status || OrderStatus.NEW,
+            paymentMethod: ext.paymentMethod,
+            paymentStatus,
+            recipientName: ext.recipientName,
+            recipientPhone: ext.recipientPhone,
+            shippingAddress: ext.shippingAddress,
+            provinceName: ext.provinceName,
+            districtName: ext.districtName,
+            wardName: ext.wardName,
+            subtotalAmount,
+            shippingFee: ext.shippingFee,
+            discountAmount: ext.discountAmount,
+            totalAmount,
+            codAmount,
+            carrierCode: ext.carrierCode,
+            trackingNumber: ext.trackingNumber,
+            customerNote: ext.customerNote,
+            items: { create: resolvedItems },
+            statusHistory: {
+              create: [{ toState: ext.status || OrderStatus.NEW, note: `Synced from ${ext.channel}` }],
             },
-          })
-        : null;
-
-      const order = await tx.order.create({
-        data: {
-          organizationId,
-          warehouseId: warehouse.id,
-          customerId: customer?.id ?? null,
-          orderCode,
-          externalOrderId: ext.externalOrderId,
-          channel: ext.channel,
-          status: ext.status || OrderStatus.NEW,
-          paymentMethod: ext.paymentMethod,
-          paymentStatus,
-          recipientName: ext.recipientName,
-          recipientPhone: ext.recipientPhone,
-          shippingAddress: ext.shippingAddress,
-          provinceName: ext.provinceName,
-          districtName: ext.districtName,
-          wardName: ext.wardName,
-          subtotalAmount,
-          shippingFee: ext.shippingFee,
-          discountAmount: ext.discountAmount,
-          totalAmount,
-          codAmount,
-          carrierCode: ext.carrierCode,
-          trackingNumber: ext.trackingNumber,
-          customerNote: ext.customerNote,
-          items: { create: resolvedItems },
-          statusHistory: {
-            create: [{ toState: ext.status || OrderStatus.NEW, note: `Synced from ${ext.channel}` }],
           },
-        },
-        include: { items: true },
-      });
+          include: { items: true },
+        });
 
-      if (trackStock) await moveOrderStock(tx, order, order.status, { refuseShortage: false });
-      else await markStockUntracked(tx, order);
-    });
+        if (trackStock) await moveOrderStock(tx, order, order.status, { refuseShortage: false });
+        else await markStockUntracked(tx, order);
+      });
+    } catch (err) {
+      if (!isUniqueConstraintError(err)) throw err;
+      // Another ingest created the same marketplace order meanwhile; the rolled-back write left nothing behind.
+      const created = await this.prisma.order.findFirst({
+        where: { organizationId, channel: ext.channel, externalOrderId: ext.externalOrderId },
+        select: { id: true },
+      });
+      if (!created) throw err;
+      return this.updateExistingOrder(created.id, ext);
+    }
 
     return { kind: 'created' };
   }
 
+  private async updateExistingOrder(orderId: string, ext: NormalizedExternalOrder): Promise<IngestResult> {
+    return this.prisma.$transaction(async (tx): Promise<IngestResult> => {
+      await lockOrder(tx, orderId);
+      const order = await tx.order.findUnique({ where: { id: orderId }, include: { items: true } });
+      if (!order) throw new Error('Order not found');
+      const note = `Synced from ${ext.channel}`;
+      const lastSynced = await tx.orderStatusHistory.findFirst({
+        where: { orderId: order.id, note, changedBy: null },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (lastSynced && lastSynced.toState === ext.status) return { kind: 'unchanged' };
+
+      await moveOrderStock(tx, order, ext.status, { refuseShortage: false });
+      await tx.order.update({
+        where: { id: order.id },
+        data: {
+          status: ext.status,
+          statusHistory: { create: { fromState: order.status, toState: ext.status, note } },
+        },
+      });
+      return { kind: 'updated' };
+    });
+  }
+
   private async resolveVariant(organizationId: string, channelConnectionId: string, externalSku: string) {
-    if (!externalSku.trim()) return null;
-    const listing = await this.prisma.channelListing.findUnique({
-      where: { channelConnectionId_externalSku: { channelConnectionId, externalSku } },
+    const sku = externalSku.trim();
+    if (!sku) return null;
+    const listing = await this.prisma.channelListing.findFirst({
+      where: {
+        channelConnectionId,
+        externalSku: { equals: sku, mode: 'insensitive' },
+        variant: { product: { organizationId } },
+      },
       include: { variant: { include: { product: true } } },
+      orderBy: { updatedAt: 'desc' },
     });
     if (listing) return listing.variant;
     return this.prisma.productVariant.findFirst({

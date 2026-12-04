@@ -68,6 +68,11 @@ function createPrisma() {
       upsert: jest.fn(async (args: Row) => ({ id: 'listing-upserted', ...args.create })),
       delete: jest.fn(async () => LISTING),
     },
+    productVariant: {
+      findFirst: jest.fn(async (args: Row) =>
+        args.where.id === 'v-1' && args.where.product?.organizationId === ORG ? { id: 'v-1' } : null,
+      ),
+    },
     syncJobLog: {
       findMany: jest.fn(async () => []),
       findFirst: jest.fn(
