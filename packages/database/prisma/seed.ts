@@ -9,8 +9,6 @@ import {
 } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
 
-const prisma = new PrismaClient();
-
 const VN_LOCATIONS = [
   // Provinces
   { code: '79', name: 'TP. Hồ Chí Minh', type: 'PROVINCE', parentCode: null, ghnId: 202, ghtkName: 'TP. Hồ Chí Minh' },
@@ -47,7 +45,14 @@ const VN_LOCATIONS = [
   { code: '20263', name: 'Phường An Hải Bắc', type: 'WARD', parentCode: '493', ghnId: null, ghtkName: 'Phường An Hải Bắc' },
 ];
 
-async function main() {
+export function parseSeedDemo(value: string | undefined): boolean {
+  const normalized = (value ?? '').trim().toLowerCase();
+  if (normalized === '' || normalized === 'true') return true;
+  if (normalized === 'false') return false;
+  throw new Error('SEED_DEMO must be true or false');
+}
+
+export async function seed(prisma: PrismaClient, opts: { demo: boolean }): Promise<void> {
   console.log('Seeding Vietnam locations...');
   for (const loc of VN_LOCATIONS) {
     await prisma.vnLocation.upsert({
@@ -105,6 +110,13 @@ async function main() {
       isDefault: true,
     },
   });
+
+  if (!opts.demo) {
+    console.log(
+      'Clean seed completed (no demo data). Sign in: admin@oms.vn / Admin123! and change this password in Profile.',
+    );
+    return;
+  }
 
   const warehouseHn = await prisma.warehouse.upsert({
     where: { organizationId_code: { organizationId: org.id, code: 'WH-HN-01' } },
@@ -460,11 +472,26 @@ async function main() {
   console.log('Seed completed! Demo login: admin@oms.vn / Admin123!');
 }
 
-main()
-  .catch((e) => {
-    console.error(e);
+async function main(): Promise<void> {
+  let demo: boolean;
+  try {
+    demo = parseSeedDemo(process.env.SEED_DEMO);
+  } catch (e) {
+    console.error((e as Error).message);
     process.exit(1);
-  })
-  .finally(async () => {
+  }
+
+  const prisma = new PrismaClient();
+  try {
+    await seed(prisma, { demo });
+  } catch (e) {
+    console.error(e);
+    process.exitCode = 1;
+  } finally {
     await prisma.$disconnect();
-  });
+  }
+}
+
+if (require.main === module) {
+  void main();
+}
