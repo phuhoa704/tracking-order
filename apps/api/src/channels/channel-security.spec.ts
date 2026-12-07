@@ -401,6 +401,12 @@ describe('Shopee callback', () => {
 });
 
 describe('JWT secret', () => {
+  const SECRET_16 = 'abcdefghijklmnop';
+  const SECRET_31 = 'abcdefghijklmnopqrstuvwxyz01234';
+  const SECRET_32 = 'abcdefghijklmnopqrstuvwxyz012345';
+  const LENGTH_MESSAGE = 'JWT_SECRET must be at least 32 characters when Shopee credentials are set';
+  const SHORT_LABEL = '31 characters with a Shopee partner id';
+  const PADDED_SHORT_LABEL = '31 characters padded with spaces to 40 and a Shopee partner key';
   const REFUSED: [string, Record<string, string | undefined>][] = [
     ['unset', {}],
     ['empty', { JWT_SECRET: '' }],
@@ -408,11 +414,38 @@ describe('JWT secret', () => {
     ['the former built-in default', { JWT_SECRET: FORMER_DEFAULT }],
     ['the example value with a Shopee partner id', { JWT_SECRET: EXAMPLE_SECRET, SHOPEE_PARTNER_ID: '123' }],
     ['the example value with a Shopee partner key', { JWT_SECRET: EXAMPLE_SECRET, SHOPEE_PARTNER_KEY: 'k' }],
+    ['the former built-in default with surrounding whitespace', { JWT_SECRET: `  ${FORMER_DEFAULT}	
+` }],
+    [
+      'the example value with surrounding spaces and a Shopee partner id',
+      { JWT_SECRET: `  ${EXAMPLE_SECRET}  `, SHOPEE_PARTNER_ID: '123' },
+    ],
+    [SHORT_LABEL, { JWT_SECRET: SECRET_31, SHOPEE_PARTNER_ID: '123' }],
+    [PADDED_SHORT_LABEL, { JWT_SECRET: `${' '.repeat(4)}${SECRET_31}${' '.repeat(5)}`, SHOPEE_PARTNER_KEY: 'k' }],
   ];
+  const TOO_SHORT = new Set([SHORT_LABEL, PADDED_SHORT_LABEL]);
   const ACCEPTED: [string, Record<string, string | undefined>, string][] = [
-    ['a real secret', { JWT_SECRET: ' a-real-secret-value ', SHOPEE_PARTNER_ID: '123' }, ' a-real-secret-value '],
+    [
+      'a 32-character secret with surrounding spaces and a Shopee partner id',
+      { JWT_SECRET: ` ${SECRET_32} `, SHOPEE_PARTNER_ID: '123' },
+      ` ${SECRET_32} `,
+    ],
+    ['exactly 32 characters with a Shopee partner key', { JWT_SECRET: SECRET_32, SHOPEE_PARTNER_KEY: 'k' }, SECRET_32],
+    ['a 16-character secret without Shopee credentials', { JWT_SECRET: SECRET_16 }, SECRET_16],
     ['the example value without Shopee credentials', { JWT_SECRET: EXAMPLE_SECRET, SHOPEE_PARTNER_ID: ' ' }, EXAMPLE_SECRET],
   ];
+
+  function expectSecretFreeMessage(error: unknown, values: Record<string, string | undefined>) {
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain('JWT_SECRET');
+    const trimmed = values.JWT_SECRET?.trim();
+    if (trimmed) {
+      expect(message).not.toContain(values.JWT_SECRET);
+      expect(message).not.toContain(trimmed);
+    }
+    return message;
+  }
 
   function expectRefused(build: () => unknown, values: Record<string, string | undefined>) {
     let error: unknown;
@@ -421,10 +454,7 @@ describe('JWT secret', () => {
     } catch (e) {
       error = e;
     }
-    expect(error).toBeInstanceOf(Error);
-    const message = (error as Error).message;
-    expect(message).toContain('JWT_SECRET');
-    if (values.JWT_SECRET?.trim()) expect(message).not.toContain(values.JWT_SECRET);
+    return expectSecretFreeMessage(error, values);
   }
 
   async function compileAuthModule(values: Record<string, string | undefined>) {
@@ -446,16 +476,18 @@ describe('JWT secret', () => {
       .compile();
   }
 
-  it.each(REFUSED)('refuses a secret that is %s', (_label, values) => {
-    expectRefused(() => resolveJwtSecret(configOf(values)), values);
-    expectRefused(() => new JwtStrategy(configOf(values)), values);
+  it.each(REFUSED)('refuses a secret that is %s', (label, values) => {
+    const messages = [
+      expectRefused(() => resolveJwtSecret(configOf(values)), values),
+      expectRefused(() => new JwtStrategy(configOf(values)), values),
+    ];
+    if (TOO_SHORT.has(label)) for (const message of messages) expect(message).toBe(LENGTH_MESSAGE);
   });
 
-  it.each(REFUSED)('stops the JwtModule factory with a secret that is %s', async (_label, values) => {
+  it.each(REFUSED)('stops the JwtModule factory with a secret that is %s', async (label, values) => {
     const error = await compileAuthModule(values).catch((e: unknown) => e);
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toContain('JWT_SECRET');
-    if (values.JWT_SECRET?.trim()) expect((error as Error).message).not.toContain(values.JWT_SECRET);
+    const message = expectSecretFreeMessage(error, values);
+    if (TOO_SHORT.has(label)) expect(message).toContain(LENGTH_MESSAGE);
   });
 
   it.each(ACCEPTED)('uses %s exactly as given', async (_label, values, secret) => {
