@@ -180,7 +180,7 @@ export function ChannelsView() {
                     <Webhook className="h-3.5 w-3.5 text-secondary" /> {t('simulateWebhook')}
                   </button>
                 )}
-                {canManageChannels && conn.channel === 'SHOPEE' && !conn.isSandbox && (
+                {canManageChannels && conn.channel === 'SHOPEE' && !conn.isSandbox && conn.status === 'CONNECTED' && (
                   <button
                     disabled={busy === `${conn.id}:import-listings`}
                     onClick={() => triggerChannelAction(conn.id, 'import-listings')}

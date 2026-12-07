@@ -45,8 +45,8 @@ export class ShopeeTokenRefreshService implements OnApplicationBootstrap {
         },
       );
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.logger.error(`Could not register the Shopee token refresh schedule: ${message}`);
+      const name = err instanceof Error ? err.name : 'UnknownError';
+      this.logger.error(`Could not register the Shopee token refresh schedule: ${name}`);
     }
   }
 

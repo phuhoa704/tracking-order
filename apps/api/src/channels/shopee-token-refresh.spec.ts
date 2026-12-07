@@ -358,13 +358,29 @@ describe('ShopeeTokenRefreshService', () => {
       expect(SHOPEE_TOKEN_REFRESH_JOB).toBe('refresh-shopee-tokens');
     });
 
-    it('logs a scheduler registration error without throwing', async () => {
+    it('logs only the name of a scheduler registration error without throwing', async () => {
       const { service, queue } = build([]);
-      queue.upsertJobScheduler.mockRejectedValueOnce(new Error('connect ECONNREFUSED'));
+      queue.upsertJobScheduler.mockRejectedValueOnce(new Error('connect ECONNREFUSED 127.0.0.1:6379'));
 
       await expect(service.onApplicationBootstrap()).resolves.toBeUndefined();
 
-      expect(loggerOutput()).toContain('ECONNREFUSED');
+      expect(Logger.prototype.error).toHaveBeenCalledWith(
+        'Could not register the Shopee token refresh schedule: Error',
+      );
+      expect(loggerOutput()).not.toContain('ECONNREFUSED');
+      expect(loggerOutput()).not.toContain('127.0.0.1');
+    });
+
+    it('logs UnknownError when the scheduler registration rejects with a value that is not an Error', async () => {
+      const { service, queue } = build([]);
+      queue.upsertJobScheduler.mockRejectedValueOnce('boom');
+
+      await expect(service.onApplicationBootstrap()).resolves.toBeUndefined();
+
+      expect(Logger.prototype.error).toHaveBeenCalledWith(
+        'Could not register the Shopee token refresh schedule: UnknownError',
+      );
+      expect(loggerOutput()).not.toContain('boom');
     });
 
     it('runs refreshDueTokens once when the processor receives the refresh job', async () => {
