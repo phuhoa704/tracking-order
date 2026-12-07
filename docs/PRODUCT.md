@@ -25,6 +25,7 @@ One row per feature; Summary ≤ 300 characters: what it does, main screens, mai
 | Live TikTok Shop connection | Connect a real TikTok Shop by OAuth, pull orders, push stock, verify webhooks (API details unverified). Screen: /channels. | none | planned |
 | Shopee push webhooks | Receive Shopee order push on a stable public URL as a fast path next to polling. API: /webhooks/shopee. | none | planned |
 | Live Lazada connection | Connect a real Lazada shop, orders and stock. Screen: /channels. | none | planned |
+| Carrier webhook authentication | Carrier tracking webhooks POST /webhooks/ghn, /ghtk, /vtp have no guard or signature check: anyone who knows a tracking number can change a shipment and move order stock. Add each carrier's signature or token check once live carriers are connected. | none | planned |
 | Automatic stock push | Push stock to every mapped marketplace listing when stock changes. | none | planned |
 | Sign-in hardening | Rate limiting and lockout on sign-in against password guessing (gap found by the S-01 security review); JWT_SECRET: a minimum length when Shopee credentials are set, and the trimmed value checked against the deny-list. API: POST /auth/login. | docs/specs/sign-in.md | in progress |
 | Dependency security upgrades | Upgrade the packages flagged by pnpm audit in S-01 (5 high: postcss via next, deepmerge-ts, zod, effect) and confirm typecheck and tests still pass. | none | in progress |
