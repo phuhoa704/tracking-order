@@ -149,6 +149,7 @@
     "masterSku": "Master SKU",
     "lastPushed": "Last Pushed Stock",
     "logsTitle": "BullMQ Sync & Webhook Logs",
+    "allJobTypes": "All",
     "recentWebhooks": "Recent Webhook Events:",
     "jobType": "Job Type",
     "summaryError": "Summary / Error",

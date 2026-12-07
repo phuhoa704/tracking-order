@@ -29,6 +29,16 @@ import { ChannelSyncService, isUniqueConstraintError, SIMULATED_CONNECTION_KEY }
 export const CHANNEL_MANAGER_ROLES: Role[] = [Role.OWNER, Role.MANAGER];
 export const SHOP_HELD_ELSEWHERE_MESSAGE = 'This shop is already connected by another organization';
 
+// Mutable string[] on purpose: Prisma's `notIn` rejects a readonly tuple.
+export const SYNC_LOG_JOB_TYPES: string[] = [
+  'SYNC_ORDERS',
+  'PUSH_INVENTORY',
+  'IMPORT_LISTINGS',
+  'PROCESS_WEBHOOK',
+  'REFRESH_TOKEN',
+];
+export const SYNC_LOGS_PER_JOB_TYPE = 30;
+
 export const CONNECTION_PUBLIC_SELECT = {
   id: true,
   channel: true,
@@ -335,13 +345,19 @@ export class ChannelsController {
       select: { channel: true, shopId: true },
     });
 
-    const [syncLogs, webhookEvents] = await Promise.all([
+    const findLogs = (jobType: Prisma.SyncJobLogWhereInput['jobType']) =>
       this.prisma.syncJobLog.findMany({
-        where: { organizationId: user.organizationId },
+        where: { organizationId: user.organizationId, jobType },
         include: { channelConnection: { select: { shopName: true, channel: true } } },
         orderBy: { createdAt: 'desc' },
-        take: 30,
-      }),
+        take: SYNC_LOGS_PER_JOB_TYPE,
+      });
+
+    const [logGroups, webhookEvents] = await Promise.all([
+      Promise.all([
+        ...SYNC_LOG_JOB_TYPES.map((jobType) => findLogs(jobType)),
+        findLogs({ notIn: SYNC_LOG_JOB_TYPES }),
+      ]),
       connections.length === 0
         ? Promise.resolve([])
         : this.prisma.webhookEvent.findMany({
@@ -350,6 +366,12 @@ export class ChannelsController {
             take: 20,
           }),
     ]);
+
+    const syncLogs = logGroups.flat().sort((a, b) => {
+      const byTime = b.createdAt.getTime() - a.createdAt.getTime();
+      if (byTime !== 0) return byTime;
+      return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+    });
 
     return { syncLogs, webhookEvents };
   }

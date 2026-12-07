@@ -149,6 +149,7 @@
     "masterSku": "SKU kho chuẩn",
     "lastPushed": "Tồn đẩy gần nhất",
     "logsTitle": "Nhật ký BullMQ Sync & Webhook",
+    "allJobTypes": "Tất cả",
     "recentWebhooks": "Webhook gần đây:",
     "jobType": "Loại tác vụ",
     "summaryError": "Tóm tắt / Lỗi",
