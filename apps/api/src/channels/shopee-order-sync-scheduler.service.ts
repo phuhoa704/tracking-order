@@ -26,8 +26,8 @@ export class ShopeeOrderSyncSchedulerService implements OnApplicationBootstrap {
         },
       );
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.logger.error(`Could not register the Shopee order sync schedule: ${message}`);
+      const name = err instanceof Error ? err.name : 'UnknownError';
+      this.logger.error(`Could not register the Shopee order sync schedule: ${name}`);
     }
   }
 }

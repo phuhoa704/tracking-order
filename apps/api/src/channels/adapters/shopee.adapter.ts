@@ -13,6 +13,7 @@ import { ShopeeClient } from './shopee-client';
 import { ShopeeListing, fetchShopeeListings } from './shopee-listings';
 import { SHOPEE_ORDER_STATUS, fetchShopeeOrders } from './shopee-orders';
 import { pushShopeeStock } from './shopee-stock';
+import { shopeeId, shopeeNumber, shopeeText } from './shopee-values';
 
 @Injectable()
 export class ShopeeAdapter implements IChannelAdapter {
@@ -157,33 +158,109 @@ export class ShopeeAdapter implements IChannelAdapter {
   }
 
   normalizeWebhookPayload(payload: any): NormalizedExternalOrder | null {
-    const data = payload?.data ?? payload;
-    if (!data?.ordersn) return null;
-
-    return {
-      externalOrderId: String(data.ordersn),
-      channel: SalesChannel.SHOPEE,
-      status: SHOPEE_ORDER_STATUS[data.status] ?? OrderStatus.NEW,
-      paymentMethod: data.cod === false ? PaymentMethod.PREPAID : PaymentMethod.COD,
-      recipientName: data.recipient_name || 'Khách Shopee',
-      recipientPhone: data.recipient_phone || '0900000000',
-      shippingAddress: data.shipping_address || 'Địa chỉ Shopee',
-      provinceName: data.province || 'TP. Hồ Chí Minh',
-      districtName: data.district || 'Quận 1',
-      wardName: data.ward || 'Phường Bến Nghé',
-      shippingFee: Number(data.shipping_fee ?? 22000),
-      discountAmount: Number(data.discount_amount ?? 0),
-      carrierCode: data.carrier_code || 'SPX',
-      trackingNumber: data.tracking_number,
-      customerNote: data.note,
-      items: (data.items || []).map((it: any) => ({
-        externalSku: it.sku || 'TEE-BLK-M',
-        externalItemId: it.item_id,
-        productName: it.product_name || 'Shopee Product',
-        variantName: it.variant_name || 'Default',
-        quantity: Number(it.quantity ?? 1),
-        unitPrice: Number(it.unit_price ?? 289000),
-      })),
-    };
+    try {
+      return readWebhookOrder(payload);
+    } catch (err) {
+      if (err instanceof MalformedWebhookField) return null;
+      throw err;
+    }
   }
+}
+
+class MalformedWebhookField extends Error {}
+
+type WebhookFields = Record<string, unknown>;
+
+function isPlainObject(value: unknown): value is WebhookFields {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isMissing(value: unknown): value is null | undefined {
+  return value === undefined || value === null;
+}
+
+function scalar(value: unknown, read: (value: unknown) => string): string {
+  if (isMissing(value)) return '';
+  if (typeof value !== 'string' && typeof value !== 'number') throw new MalformedWebhookField();
+  return read(value);
+}
+
+function webhookText(value: unknown): string {
+  return scalar(value, shopeeText);
+}
+
+function webhookId(value: unknown): string {
+  return scalar(value, shopeeId);
+}
+
+function webhookMoney(value: unknown, fallback: number): number {
+  if (isMissing(value)) return fallback;
+  const n = shopeeNumber(value);
+  if (n === null) throw new MalformedWebhookField();
+  return Math.max(0, Math.round(n));
+}
+
+function webhookQuantity(value: unknown): number {
+  if (isMissing(value)) return 1;
+  const n = shopeeNumber(value);
+  if (n === null || Math.round(n) < 1) throw new MalformedWebhookField();
+  return Math.round(n);
+}
+
+function webhookStatus(value: unknown): OrderStatus {
+  const status = webhookId(value);
+  return Object.hasOwn(SHOPEE_ORDER_STATUS, status) ? SHOPEE_ORDER_STATUS[status] : OrderStatus.NEW;
+}
+
+function readWebhookOrder(payload: unknown): NormalizedExternalOrder | null {
+  const data = isPlainObject(payload) && !isMissing(payload.data) ? payload.data : payload;
+  if (!isPlainObject(data)) return null;
+
+  const orderSn = webhookId(data.ordersn);
+  if (!orderSn) return null;
+  const status = webhookStatus(data.status);
+  const recipientName = webhookText(data.recipient_name) || 'Khách Shopee';
+  const recipientPhone = webhookText(data.recipient_phone) || '0900000000';
+  const shippingAddress = webhookText(data.shipping_address) || 'Địa chỉ Shopee';
+  const provinceName = webhookText(data.province) || 'TP. Hồ Chí Minh';
+  const districtName = webhookText(data.district) || 'Quận 1';
+  const wardName = webhookText(data.ward) || 'Phường Bến Nghé';
+  const shippingFee = webhookMoney(data.shipping_fee, 22000);
+  const discountAmount = webhookMoney(data.discount_amount, 0);
+  const carrierCode = webhookId(data.carrier_code) || 'SPX';
+  const trackingNumber = webhookId(data.tracking_number) || undefined;
+  const customerNote = webhookText(data.note) || undefined;
+
+  if (isMissing(data.items)) return null;
+  if (!Array.isArray(data.items) || data.items.length === 0) throw new MalformedWebhookField();
+  const items = data.items.map((item: unknown) => {
+    if (!isPlainObject(item)) throw new MalformedWebhookField();
+    return {
+      externalSku: webhookId(item.sku) || 'TEE-BLK-M',
+      externalItemId: webhookId(item.item_id) || undefined,
+      productName: webhookText(item.product_name) || 'Shopee Product',
+      variantName: webhookText(item.variant_name) || 'Default',
+      quantity: webhookQuantity(item.quantity),
+      unitPrice: webhookMoney(item.unit_price, 289000),
+    };
+  });
+
+  return {
+    externalOrderId: orderSn,
+    channel: SalesChannel.SHOPEE,
+    status,
+    paymentMethod: data.cod === false ? PaymentMethod.PREPAID : PaymentMethod.COD,
+    recipientName,
+    recipientPhone,
+    shippingAddress,
+    provinceName,
+    districtName,
+    wardName,
+    shippingFee,
+    discountAmount,
+    carrierCode,
+    trackingNumber,
+    customerNote,
+    items,
+  };
 }

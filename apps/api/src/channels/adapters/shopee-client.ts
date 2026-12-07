@@ -1,5 +1,6 @@
 import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
+import { oneLine } from './shopee-values';
 
 export const SHOPEE_TEST_HOST = 'https://partner.test-stable.shopeemobile.com';
 export const SHOPEE_LIVE_HOST = 'https://partner.shopeemobile.com';
@@ -14,14 +15,17 @@ export interface ShopeeTokens {
 }
 
 export class ShopeeApiError extends Error {
+  readonly code: string;
+
   constructor(
     path: string,
-    readonly code: string,
+    code: string,
     message: string,
     readonly requestId?: string,
     readonly status?: number,
   ) {
-    super(`Shopee ${path} failed: ${code} ${message}`.trim());
+    super(`Shopee ${path} failed: ${oneLine(code)} ${oneLine(message)}`.trim());
+    this.code = oneLine(code);
     this.name = 'ShopeeApiError';
   }
 }

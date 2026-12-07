@@ -553,6 +553,17 @@ export async function seed(prisma: PrismaClient, opts: SeedOptions): Promise<voi
   console.log('Seed completed! Demo login: admin@oms.vn / Admin123!');
 }
 
+// Prisma messages quote query arguments and the connection target, so only the error name and code are printed.
+export function seedFailureText(err: unknown): string {
+  if (!(err instanceof Error)) return 'Seed failed';
+  if (err.name === 'Error') return err.message;
+  if (err.name.startsWith('PrismaClient')) {
+    const code = (err as { code?: unknown }).code;
+    return typeof code === 'string' && code !== '' ? `Seed failed: ${err.name} ${code}` : `Seed failed: ${err.name}`;
+  }
+  return `Seed failed: ${err.name}`;
+}
+
 async function main(): Promise<void> {
   let opts: SeedOptions;
   try {
@@ -567,7 +578,7 @@ async function main(): Promise<void> {
   try {
     await seed(prisma, opts);
   } catch (e) {
-    console.error(e instanceof Error ? e.message : 'Seed failed');
+    console.error(seedFailureText(e));
     process.exitCode = 1;
   } finally {
     await prisma.$disconnect();

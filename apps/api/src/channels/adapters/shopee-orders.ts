@@ -2,6 +2,7 @@ import { Logger } from '@nestjs/common';
 import { OrderStatus, PaymentMethod, SalesChannel } from '@oms/database';
 import { NormalizedExternalOrder } from './channel-adapter.interface';
 import { ShopeeApiError, ShopeeClient } from './shopee-client';
+import { oneLine, shopeeText as text } from './shopee-values';
 
 const ORDER_LIST_PATH = '/api/v2/order/get_order_list';
 const ORDER_DETAIL_PATH = '/api/v2/order/get_order_detail';
@@ -105,13 +106,13 @@ export async function fetchShopeeOrders(
       const result = normalizeShopeeOrder(detail);
       if ('skip' in result) {
         logger.warn(
-          `Skipped Shopee order ${text(detail?.order_sn) || '(none)'} status ${text(detail?.order_status) || '(none)'}: ${result.skip}`,
+          `Skipped Shopee order ${oneLine(text(detail?.order_sn)) || '(none)'} status ${oneLine(text(detail?.order_status)) || '(none)'}: ${result.skip}`,
         );
         continue;
       }
       if (text(detail.currency) && text(detail.currency) !== 'VND') {
         logger.warn(
-          `Shopee order ${result.order.externalOrderId} status ${text(detail.order_status)}: currency ${text(detail.currency)} is not VND`,
+          `Shopee order ${oneLine(result.order.externalOrderId)} status ${oneLine(text(detail.order_status))}: currency ${oneLine(text(detail.currency))} is not VND`,
         );
       }
       orders.push(result.order);
@@ -119,7 +120,7 @@ export async function fetchShopeeOrders(
     const returned = new Set(details.map((detail) => text(detail?.order_sn)));
     for (const sn of batch) {
       if (!returned.has(sn)) {
-        logger.warn(`Skipped Shopee order ${sn}: missing from the order detail answer`);
+        logger.warn(`Skipped Shopee order ${oneLine(sn)}: missing from the order detail answer`);
       }
     }
   }
@@ -218,12 +219,6 @@ export function normalizeShopeeOrder(
       items,
     },
   };
-}
-
-function text(value: unknown): string {
-  if (typeof value === 'string') return value.trim();
-  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
-  return '';
 }
 
 function num(value: unknown): number {

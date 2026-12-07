@@ -335,6 +335,32 @@ describe('importing listings', () => {
     );
   });
 
+  it('never refreshes or reuses a listing whose variant belongs to another organization', async () => {
+    const t = setup();
+    seedVariant(t.db, 'v-foreign', 'SHOP-SKU', OTHER_ORG);
+    const foreignListing = { id: 'l-foreign', channelConnectionId: 'conn-1', variantId: 'v-foreign', externalSku: 'SHOP-SKU', externalItemId: 'old-item', externalModelId: 'old-model', externalName: 'Old name' };
+    t.db.listings.push({ ...foreignListing });
+    const log = await t.run([listing('600', '1', 'shop-sku'), listing('601', undefined, 'NEW-1')]);
+
+    const reason = 'SKU shop-sku mapped to a variant outside this organization';
+    expect(t.db.listings[0]).toEqual(foreignListing);
+    expect(t.db.listings.filter((l) => l.variantId === 'v-foreign')).toHaveLength(1);
+    expect(t.db.variants.some((v) => v.sku.toUpperCase() === 'SHOP-SKU' && v.id !== 'v-foreign')).toBe(false);
+    expect(t.db.products.filter((p) => p.organizationId === ORG).map((p) => p.name)).toEqual(['Shirt 601']);
+    expect(t.db.movements.some((m) => m.variantId === 'v-foreign')).toBe(false);
+    expect(log.status).toBe(SyncJobStatus.COMPLETED);
+    expect(log.summary).toBe(
+      'Created 1 product(s) and 1 variant(s), mapped 0 existing SKU(s), 0 already mapped, 1 need manual mapping. ' +
+        `Need manual mapping: Shirt 600 / Model 1 (item 600, model 1): ${reason}. ` +
+        'Set a seller SKU on Shopee and import again, or map them by hand.',
+    );
+    expect(log.payload.needsMapping).toEqual([
+      { externalItemId: '600', externalModelId: '1', name: 'Shirt 600 / Model 1', reason },
+    ]);
+    const created = t.db.variants.find((v) => v.sku === 'NEW-1')!;
+    expect(t.db.listings.find((l) => l.externalSku === 'NEW-1')).toMatchObject({ variantId: created.id, externalItemId: '601' });
+  });
+
   it('lists SKU-less and ambiguous listings for manual mapping without writing them', async () => {
     const t = setup();
     seedVariant(t.db, 'v-a', 'DUP-CAT');

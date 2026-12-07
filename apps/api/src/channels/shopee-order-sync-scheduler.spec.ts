@@ -159,16 +159,31 @@ describe('Scheduled Shopee order sync', () => {
       expect(SHOPEE_ORDER_SYNC_JOB).toBe('schedule-shopee-order-sync');
     });
 
-    it('logs the error and still resolves when the registration is rejected', async () => {
+    it('logs only the error name and still resolves when the registration is rejected', async () => {
       const queue = createQueue();
       queue.upsertJobScheduler.mockRejectedValueOnce(new Error('connect ECONNREFUSED 127.0.0.1:6379'));
       const scheduler = new ShopeeOrderSyncSchedulerService(queue as unknown as Queue);
 
       await expect(scheduler.onApplicationBootstrap()).resolves.toBeUndefined();
 
+      expect(Logger.prototype.error).toHaveBeenCalledTimes(1);
+      expect(Logger.prototype.error).toHaveBeenCalledWith('Could not register the Shopee order sync schedule: Error');
+      const output = loggerOutput();
+      expect(output).not.toContain('ECONNREFUSED');
+      expect(output).not.toContain('127.0.0.1');
+    });
+
+    it('logs UnknownError when the registration rejects with a value that is not an Error', async () => {
+      const queue = createQueue();
+      queue.upsertJobScheduler.mockRejectedValueOnce('boom');
+      const scheduler = new ShopeeOrderSyncSchedulerService(queue as unknown as Queue);
+
+      await expect(scheduler.onApplicationBootstrap()).resolves.toBeUndefined();
+
       expect(Logger.prototype.error).toHaveBeenCalledWith(
-        'Could not register the Shopee order sync schedule: connect ECONNREFUSED 127.0.0.1:6379',
+        'Could not register the Shopee order sync schedule: UnknownError',
       );
+      expect(loggerOutput()).not.toContain('boom');
     });
   });
 

@@ -111,6 +111,10 @@ export class ListingImportService {
             where: { channelConnectionId: conn.id, externalSku: { equals: sku, mode: 'insensitive' } },
             include: { variant: { include: { product: true } } },
           });
+          if (listing && listing.variant.product.organizationId !== organizationId) {
+            manual(row, `SKU ${sku} mapped to a variant outside this organization`);
+            continue;
+          }
           if (listing) {
             plans.push({ kind: 'refresh', row, listingId: listing.id, product: listing.variant.product });
             continue;

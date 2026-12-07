@@ -23,6 +23,7 @@ import { PrismaService } from '../prisma/prisma.module';
 import { AuthUser, CurrentUser, JwtAuthGuard } from '../auth/auth.decorators';
 import { FORBIDDEN_ROLE_MESSAGE, membershipRole, Roles, RolesGuard } from '../auth/roles.guard';
 import { CryptoService } from './crypto.service';
+import { shopeeId } from './adapters/shopee-values';
 import { ChannelSyncService, isUniqueConstraintError, SIMULATED_CONNECTION_KEY } from './channel-sync.service';
 
 export const CHANNEL_MANAGER_ROLES: Role[] = [Role.OWNER, Role.MANAGER];
@@ -424,10 +425,14 @@ export class WebhooksController {
       throw new UnauthorizedException('Invalid webhook signature');
     }
 
-    const externalEventId = String(
-      body?.event_id || body?.msg_id || body?.data?.ordersn || body?.data?.order_id || Date.now(),
-    );
-    const shopId = body?.shop_id ? String(body.shop_id) : undefined;
+    const externalEventId =
+      shopeeId(body?.event_id) ||
+      shopeeId(body?.msg_id) ||
+      shopeeId(body?.data?.ordersn) ||
+      shopeeId(body?.data?.order_id) ||
+      String(Date.now());
+    const shopId = shopeeId(body?.shop_id) || undefined;
+    const eventType = shopeeId(body?.type) || shopeeId(body?.code) || 'ORDER_EVENT';
 
     // Idempotent deduplication via unique (provider, externalEventId)
     const existing = await this.prisma.webhookEvent.findUnique({
@@ -442,7 +447,7 @@ export class WebhooksController {
         provider,
         externalEventId,
         shopId,
-        eventType: String(body?.type || body?.code || 'ORDER_EVENT'),
+        eventType,
         payload: body,
         status: WebhookStatus.PENDING,
       },
