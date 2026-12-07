@@ -108,8 +108,14 @@ function createPrisma(db: Db) {
 
   const tx: Row = {
     $queryRaw: jest.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const sql = strings.join('?');
+      db.locks.push({ sql, values });
+      if (sql.includes('"InventoryLevel"')) {
+        db.trace.push(`level.lock ${values[1]}`);
+        const row = levelOf({ warehouseId: values[0], variantId: values[1] });
+        return row ? [{ onHand: row.onHand, reserved: row.reserved }] : [];
+      }
       db.trace.push('lock');
-      db.locks.push({ sql: strings.join('?'), values });
       return [];
     }),
     order: {
@@ -128,12 +134,9 @@ function createPrisma(db: Db) {
       }),
     },
     inventoryLevel: {
-      findUnique: jest.fn(async ({ where }: Row) => {
-        const row = levelOf(where.warehouseId_variantId);
-        return row ? { ...row } : null;
-      }),
+      findUnique: jest.fn(),
       upsert: jest.fn(async ({ where, create, update }: Row) => {
-        db.trace.push('level.upsert');
+        db.trace.push(`level.upsert ${where.warehouseId_variantId.variantId}`);
         const row = levelOf(where.warehouseId_variantId);
         if (!row) {
           db.levels.push({ ...create });
@@ -150,7 +153,7 @@ function createPrisma(db: Db) {
         return db.movements.filter((mv) => mv.referenceId === where.referenceId).map((mv) => ({ ...mv }));
       }),
       create: jest.fn(async ({ data }: Row) => {
-        db.trace.push('movement.create');
+        db.trace.push(`movement.create ${data.variantId}`);
         const row = { id: `mv-${++seq}`, ...data };
         db.movements.push(row);
         return row;
@@ -387,13 +390,154 @@ describe('staff status change: stock results', () => {
   });
 });
 
+const ORDER_LOCK_SQL = 'SELECT "id" FROM "Order" WHERE "id" = ? AND "organizationId" = ? FOR UPDATE';
+const LEVEL_LOCK_SQL =
+  'SELECT "onHand", "reserved" FROM "InventoryLevel" WHERE "warehouseId" = ? AND "variantId" = ? FOR UPDATE';
+
+describe('staff status change: locked shortage check', () => {
+  const twoVariants = [
+    { variantId: 'v-2', sku: 'SKU-2', quantity: 1 },
+    { variantId: 'v-1', sku: 'SKU-1', quantity: 2 },
+  ];
+
+  it('locks each variant level in ascending variant id order after the reads and before any write', async () => {
+    const h = setup({
+      status: OrderStatus.NEW,
+      items: [...twoVariants, { variantId: 'v-2', sku: 'SKU-2', quantity: 1 }],
+      levels: [
+        { variantId: 'v-1', onHand: 10, reserved: 0 },
+        { variantId: 'v-2', onHand: 10, reserved: 0 },
+      ],
+    });
+    await h.transition(OrderStatus.CONFIRMED);
+    expect(h.db.locks).toEqual([
+      { sql: ORDER_LOCK_SQL, values: ['order-1', ORG] },
+      { sql: LEVEL_LOCK_SQL, values: ['wh-1', 'v-1'] },
+      { sql: LEVEL_LOCK_SQL, values: ['wh-1', 'v-2'] },
+    ]);
+    expect(h.db.trace.slice(0, 6)).toEqual([
+      'lock',
+      'order.findFirst',
+      'movement.findMany',
+      'level.lock v-1',
+      'level.lock v-2',
+      'level.upsert v-1',
+    ]);
+    expect(h.prisma.inventoryLevel.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('checks availability against the values the locked query returns', async () => {
+    const h = setup({ status: OrderStatus.NEW, levels: [{ variantId: 'v-1', onHand: 10, reserved: 9 }] });
+    await expect(h.transition(OrderStatus.CONFIRMED)).rejects.toThrow(
+      'Insufficient available stock for SKU SKU-1 (available: 1, requested: 2)',
+    );
+    expect(h.prisma.inventoryLevel.findUnique).not.toHaveBeenCalled();
+    expect(h.prisma.inventoryLevel.upsert).not.toHaveBeenCalled();
+  });
+
+  it('sums the lines of one variant and refuses two lines of 2 against 3 available', async () => {
+    const h = setup({
+      status: OrderStatus.NEW,
+      items: [
+        { variantId: 'v-1', sku: 'SKU-1', quantity: 2 },
+        { variantId: 'v-1', sku: 'SKU-1', quantity: 2 },
+      ],
+      levels: [{ variantId: 'v-1', onHand: 5, reserved: 2 }],
+    });
+    const levelsBefore = structuredClone(h.db.levels);
+    const result = h.transition(OrderStatus.CONFIRMED);
+    await expect(result).rejects.toThrow(BadRequestException);
+    await expect(result).rejects.toThrow('Insufficient available stock for SKU SKU-1 (available: 3, requested: 4)');
+    expect(h.db.locks.filter((l) => l.sql === LEVEL_LOCK_SQL)).toHaveLength(1);
+    expect(h.db.levels).toEqual(levelsBefore);
+    expect(h.db.movements).toEqual([]);
+    expect(h.db.history).toEqual([]);
+    expect(h.db.orders[0].status).toBe(OrderStatus.NEW);
+  });
+
+  it('confirms two lines of one variant with exactly enough available, one RESERVE per line', async () => {
+    const h = setup({
+      status: OrderStatus.NEW,
+      items: [
+        { variantId: 'v-1', sku: 'SKU-1', quantity: 2 },
+        { variantId: 'v-1', sku: 'SKU-1', quantity: 2 },
+      ],
+      levels: [{ variantId: 'v-1', onHand: 6, reserved: 2 }],
+    });
+    await h.transition(OrderStatus.CONFIRMED);
+    expect(h.level()).toMatchObject({ onHand: 6, reserved: 6 });
+    expect(h.newMovements()).toEqual([
+      expect.objectContaining({ variantId: 'v-1', type: StockMovementType.RESERVE, quantity: 2 }),
+      expect.objectContaining({ variantId: 'v-1', type: StockMovementType.RESERVE, quantity: 2 }),
+    ]);
+    expect(h.db.orders[0].status).toBe(OrderStatus.CONFIRMED);
+  });
+
+  it('writes levels and movements in ascending variant id order with the same quantities and notes', async () => {
+    const h = setup({
+      status: OrderStatus.READY_TO_SHIP,
+      movements: [StockMovementType.RESERVE],
+      items: twoVariants,
+      levels: [
+        { variantId: 'v-1', onHand: 10, reserved: 2 },
+        { variantId: 'v-2', onHand: 10, reserved: 1 },
+      ],
+    });
+    await h.transition(OrderStatus.SHIPPING);
+    expect(h.db.trace.filter((t) => t.startsWith('level.upsert') || t.startsWith('movement.create'))).toEqual([
+      'level.upsert v-1',
+      'movement.create v-1',
+      'level.upsert v-2',
+      'movement.create v-2',
+    ]);
+    expect(h.newMovements()).toEqual([
+      expect.objectContaining({
+        variantId: 'v-1',
+        type: StockMovementType.DEDUCT,
+        quantity: -2,
+        note: 'Shipped OMS-20260601-1234',
+      }),
+      expect.objectContaining({
+        variantId: 'v-2',
+        type: StockMovementType.DEDUCT,
+        quantity: -1,
+        note: 'Shipped OMS-20260601-1234',
+      }),
+    ]);
+    expect(h.level('v-1')).toMatchObject({ onHand: 8, reserved: 0 });
+    expect(h.level('v-2')).toMatchObject({ onHand: 9, reserved: 0 });
+  });
+});
+
 describe('staff status change: lock and errors', () => {
   it('locks the order row with a parameterized query before the first read', async () => {
     const h = setup({ status: OrderStatus.NEW });
     await h.transition(OrderStatus.CONFIRMED);
-    expect(h.db.locks).toEqual([{ sql: 'SELECT "id" FROM "Order" WHERE "id" = ? FOR UPDATE', values: ['order-1'] }]);
+    expect(h.db.locks[0]).toEqual({ sql: ORDER_LOCK_SQL, values: ['order-1', ORG] });
     expect(h.db.trace.slice(0, 3)).toEqual(['lock', 'order.findFirst', 'movement.findMany']);
-    expect(h.db.trace.indexOf('order.update')).toBeGreaterThan(h.db.trace.lastIndexOf('movement.create'));
+    expect(h.db.trace.indexOf('order.update')).toBeGreaterThan(h.db.trace.lastIndexOf('movement.create v-1'));
+  });
+
+  it.each<[OrderStatus, OrderStatus, StockMovementType[]]>([
+    [OrderStatus.READY_TO_SHIP, OrderStatus.SHIPPING, [StockMovementType.RESERVE]],
+    [OrderStatus.CONFIRMED, OrderStatus.CANCELLED, [StockMovementType.RESERVE]],
+    [OrderStatus.CONFIRMED, OrderStatus.PACKING, [StockMovementType.RESERVE]],
+  ])('locks only the order, by organization, on %s -> %s', async (from, to, movements) => {
+    const h = setup({ status: from, movements });
+    await h.transition(to);
+    expect(h.db.locks).toEqual([{ sql: ORDER_LOCK_SQL, values: ['order-1', ORG] }]);
+  });
+
+  it('locks nothing of another organization and answers 404 without writes', async () => {
+    const h = setup({ status: OrderStatus.NEW });
+    h.db.orders[0].organizationId = 'org-b';
+    const levelsBefore = structuredClone(h.db.levels);
+    await expect(h.transition(OrderStatus.CONFIRMED)).rejects.toThrow(NotFoundException);
+    expect(h.db.locks).toEqual([{ sql: ORDER_LOCK_SQL, values: ['order-1', ORG] }]);
+    expect(h.db.levels).toEqual(levelsBefore);
+    expect(h.db.movements).toEqual([]);
+    expect(h.db.history).toEqual([]);
+    expect(h.db.orders[0].status).toBe(OrderStatus.NEW);
   });
 
   it('answers 404 for an order of another organization', async () => {

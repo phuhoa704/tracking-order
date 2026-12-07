@@ -149,7 +149,7 @@ export class ShippingService {
         );
 
         await this.prisma.$transaction(async (tx) => {
-          await lockOrder(tx, orderId);
+          await lockOrder(tx, orderId, organizationId);
           const locked = await tx.order.findFirst({
             where: { id: orderId, organizationId },
             include: { items: true },
@@ -274,7 +274,7 @@ export class ShippingService {
     }
 
     return this.prisma.$transaction(async (tx) => {
-      await lockOrder(tx, shipment.orderId);
+      await lockOrder(tx, shipment.orderId, shipment.organizationId);
       const order = await tx.order.findFirst({
         where: { id: shipment.orderId, organizationId: shipment.organizationId },
         include: { items: true },

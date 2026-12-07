@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, Logger } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue, UnrecoverableError } from 'bullmq';
 import {
@@ -12,6 +12,7 @@ import {
   WebhookStatus,
 } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
+import { createWithOrderCode } from '../orders/order-code';
 import { lockOrder, markStockUntracked, moveOrderStock } from '../orders/order-stock';
 import { CryptoService } from './crypto.service';
 import {
@@ -637,7 +638,7 @@ export class ChannelSyncService {
       where: { organizationId, channel: ext.channel, externalOrderId: ext.externalOrderId },
       select: { id: true },
     });
-    if (existing) return this.updateExistingOrder(existing.id, ext);
+    if (existing) return this.updateExistingOrder(organizationId, existing.id, ext);
 
     const resolvedItems: ResolvedItem[] = [];
     const unmapped: string[] = [];
@@ -673,63 +674,64 @@ export class ChannelSyncService {
     const paymentStatus =
       ext.paymentMethod === PaymentMethod.COD ? PaymentStatus.COD_PENDING : PaymentStatus.PAID;
 
-    const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const orderCode = `OMS-${datePart}-${Math.floor(1000 + Math.random() * 9000)}`;
-
     try {
-      await this.prisma.$transaction(async (tx) => {
-        const phone = ext.recipientPhone;
-        const customer = isUsablePhone(phone)
-          ? await tx.customer.upsert({
-              where: { organizationId_phone: { organizationId, phone } },
-              update: { fullName: ext.recipientName, address: ext.shippingAddress, totalOrders: { increment: 1 } },
-              create: {
-                organizationId,
-                fullName: ext.recipientName,
-                phone,
-                address: ext.shippingAddress,
-                totalOrders: 1,
+      await createWithOrderCode((orderCode) =>
+        this.prisma.$transaction(async (tx) => {
+          const phone = ext.recipientPhone;
+          const customer = isUsablePhone(phone)
+            ? await tx.customer.upsert({
+                where: { organizationId_phone: { organizationId, phone } },
+                update: { fullName: ext.recipientName, address: ext.shippingAddress, totalOrders: { increment: 1 } },
+                create: {
+                  organizationId,
+                  fullName: ext.recipientName,
+                  phone,
+                  address: ext.shippingAddress,
+                  totalOrders: 1,
+                },
+              })
+            : null;
+
+          const order = await tx.order.create({
+            data: {
+              organizationId,
+              warehouseId: warehouse.id,
+              customerId: customer?.id ?? null,
+              orderCode,
+              externalOrderId: ext.externalOrderId,
+              channel: ext.channel,
+              status: ext.status || OrderStatus.NEW,
+              paymentMethod: ext.paymentMethod,
+              paymentStatus,
+              recipientName: ext.recipientName,
+              recipientPhone: ext.recipientPhone,
+              shippingAddress: ext.shippingAddress,
+              provinceName: ext.provinceName,
+              districtName: ext.districtName,
+              wardName: ext.wardName,
+              subtotalAmount,
+              shippingFee: ext.shippingFee,
+              discountAmount: ext.discountAmount,
+              totalAmount,
+              codAmount,
+              carrierCode: ext.carrierCode,
+              trackingNumber: ext.trackingNumber,
+              customerNote: ext.customerNote,
+              items: { create: resolvedItems },
+              statusHistory: {
+                create: [{ toState: ext.status || OrderStatus.NEW, note: `Synced from ${ext.channel}` }],
               },
-            })
-          : null;
-
-        const order = await tx.order.create({
-          data: {
-            organizationId,
-            warehouseId: warehouse.id,
-            customerId: customer?.id ?? null,
-            orderCode,
-            externalOrderId: ext.externalOrderId,
-            channel: ext.channel,
-            status: ext.status || OrderStatus.NEW,
-            paymentMethod: ext.paymentMethod,
-            paymentStatus,
-            recipientName: ext.recipientName,
-            recipientPhone: ext.recipientPhone,
-            shippingAddress: ext.shippingAddress,
-            provinceName: ext.provinceName,
-            districtName: ext.districtName,
-            wardName: ext.wardName,
-            subtotalAmount,
-            shippingFee: ext.shippingFee,
-            discountAmount: ext.discountAmount,
-            totalAmount,
-            codAmount,
-            carrierCode: ext.carrierCode,
-            trackingNumber: ext.trackingNumber,
-            customerNote: ext.customerNote,
-            items: { create: resolvedItems },
-            statusHistory: {
-              create: [{ toState: ext.status || OrderStatus.NEW, note: `Synced from ${ext.channel}` }],
             },
-          },
-          include: { items: true },
-        });
+            include: { items: true },
+          });
 
-        if (trackStock) await moveOrderStock(tx, order, order.status, { refuseShortage: false });
-        else await markStockUntracked(tx, order);
-      });
+          if (trackStock) await moveOrderStock(tx, order, order.status, { refuseShortage: false });
+          else await markStockUntracked(tx, order);
+        }),
+      );
     } catch (err) {
+      // safeErrorText stores only the name of a Nest exception, so the message travels in a plain Error.
+      if (err instanceof ConflictException) throw new Error(err.message);
       if (!isUniqueConstraintError(err)) throw err;
       // Another ingest created the same marketplace order meanwhile; the rolled-back write left nothing behind.
       const created = await this.prisma.order.findFirst({
@@ -737,16 +739,20 @@ export class ChannelSyncService {
         select: { id: true },
       });
       if (!created) throw err;
-      return this.updateExistingOrder(created.id, ext);
+      return this.updateExistingOrder(organizationId, created.id, ext);
     }
 
     return { kind: 'created' };
   }
 
-  private async updateExistingOrder(orderId: string, ext: NormalizedExternalOrder): Promise<IngestResult> {
+  private async updateExistingOrder(
+    organizationId: string,
+    orderId: string,
+    ext: NormalizedExternalOrder,
+  ): Promise<IngestResult> {
     return this.prisma.$transaction(async (tx): Promise<IngestResult> => {
-      await lockOrder(tx, orderId);
-      const order = await tx.order.findUnique({ where: { id: orderId }, include: { items: true } });
+      await lockOrder(tx, orderId, organizationId);
+      const order = await tx.order.findFirst({ where: { id: orderId, organizationId }, include: { items: true } });
       if (!order) throw new Error('Order not found');
       const note = `Synced from ${ext.channel}`;
       const lastSynced = await tx.orderStatusHistory.findFirst({
