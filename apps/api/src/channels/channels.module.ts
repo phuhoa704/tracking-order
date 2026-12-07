@@ -12,13 +12,11 @@ import { ShopeeTokenRefreshService } from './shopee-token-refresh.service';
 import { ShopeeOrderSyncSchedulerService } from './shopee-order-sync-scheduler.service';
 import { ListingImportService } from './listing-import.service';
 
+const channelSyncQueue = BullModule.registerQueue({ name: CHANNEL_SYNC_QUEUE });
+
 @Global()
 @Module({
-  imports: [
-    BullModule.registerQueue({
-      name: CHANNEL_SYNC_QUEUE,
-    }),
-  ],
+  imports: [channelSyncQueue],
   controllers: [ChannelsController, WebhooksController, ShopeeOAuthController],
   providers: [
     CryptoService,
@@ -32,6 +30,6 @@ import { ListingImportService } from './listing-import.service';
     ShopeeOrderSyncSchedulerService,
     ListingImportService,
   ],
-  exports: [ChannelSyncService, CryptoService],
+  exports: [ChannelSyncService, CryptoService, channelSyncQueue],
 })
 export class ChannelsModule {}
