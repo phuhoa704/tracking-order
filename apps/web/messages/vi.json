@@ -38,7 +38,8 @@
     "password": "Mật khẩu",
     "signingIn": "Đang đăng nhập...",
     "signIn": "Đăng nhập",
-    "demoAccount": "Tài khoản demo:"
+    "demoAccount": "Tài khoản demo:",
+    "tooManyAttempts": "Quá nhiều lần thử đăng nhập. Vui lòng thử lại sau."
   },
   "kpi": {
     "activeOrders": "Đơn hàng hoạt động",

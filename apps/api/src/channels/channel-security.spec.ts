@@ -11,6 +11,7 @@ import { PrismaService } from '../prisma/prisma.module';
 import { JwtAuthGuard } from '../auth/auth.decorators';
 import { AuthModule } from '../auth/auth.module';
 import { JwtStrategy, resolveJwtSecret } from '../auth/jwt.strategy';
+import { LoginThrottleService } from '../auth/login-throttle';
 import { RolesGuard } from '../auth/roles.guard';
 import { SHOPEE_LIVE_HOST, SHOPEE_TEST_HOST, ShopeeApiError, ShopeeClient } from './adapters/shopee-client';
 import { CryptoService } from './crypto.service';
@@ -439,6 +440,8 @@ describe('JWT secret', () => {
 
     return Test.createTestingModule({ imports: [TestGlobals, AuthModule] })
       .overrideProvider(JwtStrategy)
+      .useValue({})
+      .overrideProvider(LoginThrottleService)
       .useValue({})
       .compile();
   }

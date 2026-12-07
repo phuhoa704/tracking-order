@@ -38,7 +38,8 @@
     "password": "Password",
     "signingIn": "Signing in...",
     "signIn": "Sign In",
-    "demoAccount": "Demo account:"
+    "demoAccount": "Demo account:",
+    "tooManyAttempts": "Too many sign-in attempts. Try again later."
   },
   "kpi": {
     "activeOrders": "Active Orders",

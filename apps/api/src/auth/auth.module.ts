@@ -4,6 +4,7 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  Ip,
   Module,
   Patch,
   Post,
@@ -20,6 +21,7 @@ import { Role } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { AuthUser, CurrentUser, JwtAuthGuard } from './auth.decorators';
 import { JwtStrategy, resolveJwtSecret } from './jwt.strategy';
+import { LoginThrottleService } from './login-throttle';
 
 class LoginDto {
   @IsEmail()
@@ -91,6 +93,7 @@ export class AuthController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly jwtService: JwtService,
+    private readonly loginThrottle: LoginThrottleService,
   ) {}
 
   @Post('register')
@@ -157,7 +160,10 @@ export class AuthController {
   }
 
   @Post('login')
-  async login(@Body() dto: LoginDto) {
+  async login(@Body() dto: LoginDto, @Ip() ip: string) {
+    await this.loginThrottle.checkIp(ip);
+    await this.loginThrottle.checkEmail(dto.email);
+
     const user = await this.prisma.user.findUnique({
       where: { email: dto.email.toLowerCase() },
       include: { memberships: { include: { organization: true }, take: 1 } },
@@ -176,6 +182,8 @@ export class AuthController {
     if (!membership) {
       throw new UnauthorizedException('User has no organization membership');
     }
+
+    await this.loginThrottle.clearEmail(dto.email);
 
     const payload: AuthUser = {
       userId: user.id,
@@ -284,7 +292,7 @@ export class AuthController {
     }),
   ],
   controllers: [AuthController],
-  providers: [JwtStrategy],
+  providers: [JwtStrategy, LoginThrottleService],
   exports: [JwtModule],
 })
 export class AuthModule {}
