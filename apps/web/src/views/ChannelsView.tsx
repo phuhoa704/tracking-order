@@ -141,6 +141,14 @@ export function ChannelsView() {
                     {t('lastSynced')} {formatVNDateTime(conn.lastSyncedAt)}
                   </div>
                 )}
+                {conn.tokenRefreshFailure && (
+                  <p className="mt-1 text-xs text-error">
+                    {t('refreshFailedNotice', {
+                      error: conn.tokenRefreshFailure.errorMessage ?? 'UnknownError',
+                      time: formatVNDateTime(conn.tokenRefreshFailure.createdAt),
+                    })}
+                  </p>
+                )}
               </div>
               <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary-light text-primary">
                 <Store className="h-4 w-4" />

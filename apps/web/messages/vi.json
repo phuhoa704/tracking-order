@@ -163,6 +163,7 @@
     "shopeeCallbackMissing": "Shopee không trả về mã ủy quyền và gian hàng. Hãy bắt đầu lại từ trang Kênh bán.",
     "backToChannels": "Quay lại Kênh bán",
     "expiredNotice": "Ủy quyền Shopee đã hết hạn. Chủ sở hữu (Owner) hoặc Quản lý (Manager) cần kết nối lại gian hàng.",
+    "refreshFailedNotice": "Làm mới token Shopee thất bại ({error}) lúc {time}. Lần kiểm tra tiếp theo sẽ thử lại.",
     "reconnect": "Kết nối lại"
   },
   "fulfillment": {

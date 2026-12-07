@@ -25,6 +25,7 @@ import { FORBIDDEN_ROLE_MESSAGE, membershipRole, Roles, RolesGuard } from '../au
 import { CryptoService } from './crypto.service';
 import { shopeeId } from './adapters/shopee-values';
 import { ChannelSyncService, isUniqueConstraintError, SIMULATED_CONNECTION_KEY } from './channel-sync.service';
+import { tokenRefreshFailureOf } from './shopee-token-refresh.service';
 
 export const CHANNEL_MANAGER_ROLES: Role[] = [Role.OWNER, Role.MANAGER];
 export const SHOP_HELD_ELSEWHERE_MESSAGE = 'This shop is already connected by another organization';
@@ -107,8 +108,8 @@ export class ChannelsController {
   ) {}
 
   @Get()
-  list(@CurrentUser() user: AuthUser) {
-    return this.prisma.channelConnection.findMany({
+  async list(@CurrentUser() user: AuthUser) {
+    const connections = await this.prisma.channelConnection.findMany({
       where: { organizationId: user.organizationId },
       select: {
         ...CONNECTION_PUBLIC_SELECT,
@@ -119,9 +120,19 @@ export class ChannelsController {
           },
           orderBy: { createdAt: 'desc' },
         },
+        syncJobLogs: {
+          where: { organizationId: user.organizationId, jobType: 'REFRESH_TOKEN' },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          take: 1,
+          select: { status: true, errorMessage: true, payload: true, createdAt: true },
+        },
       },
       orderBy: { createdAt: 'desc' },
     });
+    return connections.map(({ syncJobLogs, ...rest }) => ({
+      ...rest,
+      tokenRefreshFailure: tokenRefreshFailureOf(rest, syncJobLogs?.[0]),
+    }));
   }
 
   @Post('connect')

@@ -1,7 +1,7 @@
 import { Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
-import { ConnectionStatus, SalesChannel, SyncJobStatus } from '@oms/database';
+import { ConnectionStatus, Prisma, SalesChannel, SyncJobStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { CryptoService } from './crypto.service';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
@@ -14,6 +14,31 @@ export const SHOPEE_TOKEN_REFRESH_JOB = 'refresh-shopee-tokens';
 const REFRESH_EVERY_MS = 30 * 60 * 1000;
 // Shopee access tokens last 4 hours (unverified); a 90-minute window gives three runs before expiry.
 const REFRESH_WINDOW_MS = 90 * 60 * 1000;
+
+export const TOKEN_REFRESH_FAILED_SUMMARY = 'Shopee token refresh failed';
+
+export interface TokenRefreshFailure {
+  errorMessage: string | null;
+  createdAt: Date;
+}
+
+// A failure log stays current only while the connection still holds the tokenExpiresAt it was written about:
+// every token write (refresh, Connect, Shopee callback) sets a new one.
+export function tokenRefreshFailureOf(
+  connection: { status: ConnectionStatus; tokenExpiresAt: Date | null },
+  latestLog:
+    | { status: SyncJobStatus; errorMessage: string | null; payload: Prisma.JsonValue; createdAt: Date }
+    | undefined,
+): TokenRefreshFailure | null {
+  if (connection.status !== ConnectionStatus.CONNECTED) return null;
+  if (!latestLog || latestLog.status !== SyncJobStatus.FAILED) return null;
+  const payload = latestLog.payload;
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  if (!Object.prototype.hasOwnProperty.call(payload, 'tokenExpiresAt')) return null;
+  const current = connection.tokenExpiresAt?.toISOString() ?? null;
+  if (payload.tokenExpiresAt !== current) return null;
+  return { errorMessage: latestLog.errorMessage, createdAt: latestLog.createdAt };
+}
 
 interface DueConnection {
   id: string;
@@ -105,6 +130,24 @@ export class ShopeeTokenRefreshService implements OnApplicationBootstrap {
     if (!(err instanceof ShopeeApiError)) {
       const name = err instanceof Error ? err.name : 'UnknownError';
       this.logger.error(`Shopee token refresh of connection ${connection.id} failed: ${name}`);
+      const current = await this.prisma.channelConnection.findFirst({
+        where: { id: connection.id, refreshTokenEnc: readRefreshTokenEnc, status: ConnectionStatus.CONNECTED },
+        select: { tokenExpiresAt: true },
+      });
+      if (!current) return;
+      await this.prisma.syncJobLog.create({
+        data: {
+          organizationId: connection.organizationId,
+          channelConnectionId: connection.id,
+          jobType: 'REFRESH_TOKEN',
+          status: SyncJobStatus.FAILED,
+          summary: TOKEN_REFRESH_FAILED_SUMMARY,
+          errorMessage: name,
+          startedAt,
+          finishedAt: new Date(),
+          payload: { tokenExpiresAt: current.tokenExpiresAt?.toISOString() ?? null },
+        },
+      });
       return;
     }
 
