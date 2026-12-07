@@ -11,3 +11,6 @@ allowBuilds:
   "@parcel/watcher": false
   "@scarf/scarf": false
   "msgpackr-extract": false
+
+overrides:
+  "next>postcss": "^8.5.34"
