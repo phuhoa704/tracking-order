@@ -28,11 +28,16 @@ export const CHANNEL_SYNC_QUEUE = 'channel-sync';
 export const SIMULATED_CONNECTION_KEY = 'simulatedConnectionId';
 export const ORDER_SYNC_MAX_LOOKBACK_MS = 15 * 24 * 60 * 60_000;
 export const ORDER_SYNC_OVERLAP_MS = 10 * 60_000;
+export const ORDER_SYNC_SPREAD_MS = 5 * 60_000;
 
 const LIST_CAP = 20;
 
 export function orderSyncDeduplicationId(channelConnectionId: string): string {
   return `sync-orders-${channelConnectionId}`;
+}
+
+export function scheduledOrderSyncDelay(index: number, count: number): number {
+  return Math.floor((index * ORDER_SYNC_SPREAD_MS) / count);
 }
 
 export function listingImportDeduplicationId(channelConnectionId: string): string {
@@ -155,7 +160,7 @@ export class ChannelSyncService {
     throw new BadRequestException(`Unsupported marketplace adapter: ${channel}`);
   }
 
-  async enqueueOrderSync(organizationId: string, channelConnectionId: string) {
+  async enqueueOrderSync(organizationId: string, channelConnectionId: string, scheduledDelayMs?: number) {
     const log = await this.prisma.syncJobLog.create({
       data: {
         organizationId,
@@ -176,6 +181,7 @@ export class ChannelSyncService {
         backoff: { type: 'exponential', delay: 2000 },
         removeOnComplete: true,
         removeOnFail: 20,
+        ...(scheduledDelayMs !== undefined && scheduledDelayMs > 0 ? { delay: scheduledDelayMs } : {}),
       },
     );
 
@@ -183,7 +189,18 @@ export class ChannelSyncService {
 
     // The queue kept the pending sync of this shop and answered with its id instead of adding a job.
     await this.prisma.syncJobLog.delete({ where: { id: log.id } });
+    if (scheduledDelayMs === undefined && job.id) await this.startPendingOrderSyncNow(channelConnectionId, job.id);
     return this.prisma.syncJobLog.findFirst({ where: { id: job.id, organizationId } });
+  }
+
+  private async startPendingOrderSyncNow(channelConnectionId: string, jobId: string): Promise<void> {
+    try {
+      const pending = await this.syncQueue.getJob(jobId);
+      if (pending && (await pending.isDelayed())) await pending.promote();
+    } catch (err) {
+      const name = err instanceof Error ? err.name : 'UnknownError';
+      this.logger.warn(`Pending order sync of connection ${channelConnectionId} could not be started now: ${name}`);
+    }
   }
 
   async enqueueScheduledOrderSyncs(): Promise<void> {
@@ -192,11 +209,12 @@ export class ChannelSyncService {
     const connections = await this.prisma.channelConnection.findMany({
       where: { channel: SalesChannel.SHOPEE, isSandbox: false, status: ConnectionStatus.CONNECTED },
       select: { id: true, organizationId: true },
+      orderBy: { id: 'asc' },
     });
 
-    for (const conn of connections) {
+    for (const [index, conn] of connections.entries()) {
       try {
-        await this.enqueueOrderSync(conn.organizationId, conn.id);
+        await this.enqueueOrderSync(conn.organizationId, conn.id, scheduledOrderSyncDelay(index, connections.length));
       } catch (err) {
         const name = err instanceof Error ? err.name : 'UnknownError';
         this.logger.error(`Scheduled order sync of connection ${conn.id} could not be queued: ${name}`);
