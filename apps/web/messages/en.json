@@ -163,6 +163,7 @@
     "shopeeCallbackMissing": "Shopee did not return an authorization code and shop. Start again from Channels.",
     "backToChannels": "Back to Channels",
     "expiredNotice": "Shopee authorization expired. An Owner or Manager must reconnect the shop.",
+    "refreshFailedNotice": "Shopee token refresh failed ({error}) at {time}. The next check tries again.",
     "reconnect": "Reconnect"
   },
   "fulfillment": {

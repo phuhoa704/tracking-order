@@ -202,9 +202,23 @@ describe('channel endpoints', () => {
 
   describe('answers without token fields', () => {
     it('lists connections through the public select with listing counts and mapped products', async () => {
+      const failedAt = new Date('2026-12-01T03:04:00.000Z');
+      const refreshLog = (tokenExpiresAt: string) => ({
+        status: SyncJobStatus.FAILED,
+        errorMessage: 'Error',
+        payload: { tokenExpiresAt },
+        createdAt: failedAt,
+      });
+      prisma.channelConnection.findMany.mockImplementationOnce(async (args: Row) => [
+        applySelect(connectionRow({ syncJobLogs: [refreshLog('2027-01-01T00:00:00.000Z')] }), args.select),
+        applySelect(
+          connectionRow({ id: 'conn-b', syncJobLogs: [refreshLog('2026-12-31T00:00:00.000Z')] }),
+          args.select,
+        ),
+      ]);
       const res = await call('GET', '/channels');
       expect(res.status).toBe(200);
-      const [conn] = await res.json();
+      const [conn, refreshed] = await res.json();
 
       const args = prisma.channelConnection.findMany.mock.calls[0][0];
       expect(args.include).toBeUndefined();
@@ -215,8 +229,19 @@ describe('channel endpoints', () => {
           include: { variant: { include: { product: { select: { name: true } } } } },
           orderBy: { createdAt: 'desc' },
         },
+        syncJobLogs: {
+          where: { organizationId: ORG, jobType: 'REFRESH_TOKEN' },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          take: 1,
+          select: { status: true, errorMessage: true, payload: true, createdAt: true },
+        },
       });
-      for (const key of TOKEN_KEYS) expect(conn).not.toHaveProperty(key);
+      expect(conn.tokenRefreshFailure).toEqual({ errorMessage: 'Error', createdAt: failedAt.toISOString() });
+      expect(refreshed.id).toBe('conn-b');
+      expect(refreshed.tokenRefreshFailure).toBeNull();
+      for (const item of [conn, refreshed]) {
+        for (const key of [...TOKEN_KEYS, 'syncJobLogs', 'payload']) expect(item).not.toHaveProperty(key);
+      }
       expect(conn).toMatchObject({
         id: 'conn-a',
         channel: SalesChannel.SHOPEE,
