@@ -20,7 +20,7 @@ Monorepo built with **Next.js 15** (App Router), **NestJS 11**, **Prisma + Postg
    pnpm db:push
    pnpm db:seed
    ```
-   `.env` must set `JWT_SECRET` (the API does not start without it, nor with the `.env.example` value once Shopee credentials are set). On an existing database, run `pnpm --filter @oms/database exec tsx prisma/check-unique-conflicts.ts` before `pnpm db:push` when the schema adds a unique key: it lists rows that would block it and changes nothing.
+   `.env` must set `JWT_SECRET` (the API does not start without it, nor, once Shopee credentials are set, with the `.env.example` value or a secret shorter than 32 characters). On an existing database, run `pnpm --filter @oms/database exec tsx prisma/check-unique-conflicts.ts` before `pnpm db:push` when the schema adds a unique key: it lists rows that would block it and changes nothing.
    For a real organization without demo data, seed an empty database with `SEED_DEMO=false SEED_OWNER_EMAIL=you@example.com SEED_OWNER_PASSWORD='<at least 12 characters>' pnpm db:seed` (PowerShell: `$env:SEED_DEMO='false'; $env:SEED_OWNER_EMAIL='you@example.com'; $env:SEED_OWNER_PASSWORD='<at least 12 characters>'; pnpm db:seed`): only locations, the organization, your owner account and a default warehouse.
 
 4. **Run Frontend & Backend in dev mode**
