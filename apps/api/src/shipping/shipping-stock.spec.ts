@@ -6,7 +6,10 @@ type Row = Record<string, any>;
 
 const ORG = 'org-a';
 const CODE = 'OMS-20260601-1234';
-const LOCK_SQL = 'SELECT "id" FROM "Order" WHERE "id" = ? FOR UPDATE';
+const LOCK_SQL = 'SELECT "id" FROM "Order" WHERE "id" = ? AND "organizationId" = ? FOR UPDATE';
+const LEVEL_LOCK_SQL =
+  'SELECT "onHand", "reserved" FROM "InventoryLevel" WHERE "warehouseId" = ? AND "variantId" = ? FOR UPDATE';
+const ORDER_LOCK = { sql: LOCK_SQL, values: ['order-1', ORG] };
 
 const MOVE_QUANTITY: Partial<Record<StockMovementType, number>> = {
   [StockMovementType.ADJUSTMENT]: 0,
@@ -67,8 +70,14 @@ function setup(opts: SeedOptions) {
 
   const tx: Row = {
     $queryRaw: jest.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const sql = strings.join('?');
+      locks.push({ sql, values });
+      if (sql.includes('"InventoryLevel"')) {
+        trace.push('level.lock');
+        const row = levelOf({ warehouseId: values[0], variantId: values[1] });
+        return row ? [{ onHand: row.onHand, reserved: row.reserved }] : [];
+      }
       trace.push('lock');
-      locks.push({ sql: strings.join('?'), values });
       return [];
     }),
     order: {
@@ -115,10 +124,7 @@ function setup(opts: SeedOptions) {
       }),
     },
     inventoryLevel: {
-      findUnique: jest.fn(async ({ where }: Row) => {
-        const row = levelOf(where.warehouseId_variantId);
-        return row ? { ...row } : null;
-      }),
+      findUnique: jest.fn(),
       update: jest.fn(async ({ where, data }: Row) => {
         const row = levelOf(where.warehouseId_variantId)!;
         row.onHand = apply(row.onHand, data.onHand);
@@ -197,8 +203,8 @@ describe('waybill creation moves stock through the locked order', () => {
     expect(h.db.shipments).toEqual([expect.objectContaining({ status: ShipmentStatus.CREATED, events: [expect.objectContaining({ status: ShipmentStatus.CREATED })] })]);
     expect(h.db.orders[0]).toMatchObject({ status: OrderStatus.READY_TO_SHIP, trackingNumber: 'GHN-NEW' });
     expect(h.db.history).toEqual([expect.objectContaining({ fromState: OrderStatus.NEW, toState: OrderStatus.READY_TO_SHIP })]);
-    expect(h.txTrace().slice(0, 2)).toEqual(['lock', 'order.findFirst']);
-    expect(h.locks).toEqual([{ sql: LOCK_SQL, values: ['order-1'] }]);
+    expect(h.txTrace().slice(0, 3)).toEqual(['lock', 'order.findFirst', 'level.lock']);
+    expect(h.locks).toEqual([ORDER_LOCK, { sql: LEVEL_LOCK_SQL, values: ['wh-1', 'v-1'] }]);
     expect(h.orgFilters).toEqual([ORG, ORG]);
   });
 
@@ -228,6 +234,7 @@ describe('waybill creation moves stock through the locked order', () => {
     expect(h.newMoves()).toEqual([]);
     expect(h.level()).toMatchObject({ onHand: 10, reserved: 4 });
     expect(h.db.orders[0].status).toBe(OrderStatus.READY_TO_SHIP);
+    expect(h.locks).toEqual([ORDER_LOCK]);
   });
 
   it('reserves a Packing order with no movement without refusing it for stock', async () => {
@@ -236,6 +243,7 @@ describe('waybill creation moves stock through the locked order', () => {
     expect(res.results[0].error).toBeUndefined();
     expect(h.newMoves()).toEqual([[StockMovementType.RESERVE, 2, `Reserved for ${CODE}`]]);
     expect(h.level()).toMatchObject({ onHand: 1, reserved: 3 });
+    expect(h.locks).toEqual([ORDER_LOCK]);
   });
 
   it('reads the order again under the lock when a sync confirmed and reserved it meanwhile', async () => {
@@ -311,7 +319,8 @@ describe('carrier tracking events move stock through the locked order', () => {
     const returned = target === OrderStatus.RETURNED;
     expect(h.db.customers[0]).toEqual({ id: 'cust-1', returnedOrders: returned ? 2 : 1, riskFlag: returned });
     expect(h.txTrace().slice(0, 2)).toEqual(['lock', 'order.findFirst']);
-    expect(h.locks).toEqual([{ sql: LOCK_SQL, values: ['order-1'] }]);
+    expect(h.locks).toEqual([ORDER_LOCK]);
+    expect(h.trace).not.toContain('level.lock');
     expect(h.orgFilters).toEqual([ORG]);
   });
 
