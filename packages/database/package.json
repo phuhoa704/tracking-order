@@ -6,8 +6,11 @@
   "types": "./dist/index.d.ts",
   "scripts": {
     "db:generate": "prisma generate",
-    "db:push": "prisma db push",
     "db:migrate": "prisma migrate dev",
+    "db:deploy": "prisma migrate deploy",
+    "db:baseline": "prisma migrate resolve --applied 0_init",
+    "db:status": "prisma migrate status",
+    "db:diff": "prisma migrate diff --from-schema-datasource prisma/schema.prisma --to-schema-datamodel prisma/schema.prisma",
     "db:seed": "tsx prisma/seed.ts",
     "build": "prisma generate && tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit"

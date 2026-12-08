@@ -1,1 +1,2 @@
 docs/design/DESIGN.md merge=union
+packages/database/prisma/migrations/** text eol=lf
