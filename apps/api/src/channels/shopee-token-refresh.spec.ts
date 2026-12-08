@@ -1,7 +1,7 @@
 import 'reflect-metadata';
 import { Logger } from '@nestjs/common';
 import { Job, Queue } from 'bullmq';
-import { ConnectionStatus, SalesChannel, SyncJobStatus } from '@oms/database';
+import { ConnectionStatus, Prisma, SalesChannel, SyncJobStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
 import { ShopeeApiError } from './adapters/shopee-client';
@@ -13,6 +13,8 @@ import {
   SHOPEE_TOKEN_REFRESH_JOB,
   SHOPEE_TOKEN_REFRESH_SCHEDULER,
   ShopeeTokenRefreshService,
+  TOKEN_REFRESH_FAILED_SUMMARY,
+  tokenRefreshFailureOf,
 } from './shopee-token-refresh.service';
 
 type Row = Record<string, any>;
@@ -71,6 +73,10 @@ function createPrisma(rows: Row[]) {
       findMany: jest.fn(async (args: Row) =>
         rows.filter((row) => matches(row, args.where ?? {})).map((row) => pick(row, args.select)),
       ),
+      findFirst: jest.fn(async (args: Row) => {
+        const row = rows.find((candidate) => matches(candidate, args.where ?? {}));
+        return row ? pick(row, args.select) : null;
+      }),
       updateMany: jest.fn(async (args: Row) => {
         const hits = rows.filter((row) => matches(row, args.where));
         for (const row of hits) Object.assign(row, args.data);
@@ -280,20 +286,196 @@ describe('ShopeeTokenRefreshService', () => {
       expect(rows[0].refreshTokenEnc).toBe(enc('new-refresh-flaky'));
       expect(rows[0].status).toBe(ConnectionStatus.CONNECTED);
     });
+  });
 
-    it('leaves the shop unchanged when the failure is not a Shopee error', async () => {
+  describe('failure that is not a Shopee answer', () => {
+    const DECRYPT_MESSAGE = 'Unsupported state or unable to authenticate data';
+
+    function failDecryptOnce(crypto: { decrypt: jest.Mock }, thrown: unknown = new Error(DECRYPT_MESSAGE)) {
+      crypto.decrypt.mockImplementationOnce(() => {
+        throw thrown;
+      });
+    }
+
+    it('keeps the shop CONNECTED with its tokens, writes one FAILED REFRESH_TOKEN log and still refreshes the others', async () => {
       const rows = [connection('broken'), connection('fine')];
       const before = { ...rows[0] };
       const { service, crypto, prisma } = build(rows);
-      crypto.decrypt.mockImplementationOnce(() => {
-        throw new Error('Unsupported state or unable to authenticate data');
-      });
+      failDecryptOnce(crypto);
 
       await service.refreshDueTokens();
 
       expect(rows[0]).toEqual(before);
       expect(rows[1].refreshTokenEnc).toBe(enc('new-refresh-fine'));
+      expect(rows[1].status).toBe(ConnectionStatus.CONNECTED);
+      expect(prisma.logs).toHaveLength(1);
+      expect(prisma.logs[0]).toMatchObject({
+        organizationId: 'org-broken',
+        channelConnectionId: 'broken',
+        jobType: 'REFRESH_TOKEN',
+        status: SyncJobStatus.FAILED,
+        summary: 'Shopee token refresh failed',
+        errorMessage: 'Error',
+        payload: { tokenExpiresAt: before.tokenExpiresAt.toISOString() },
+      });
+      expect(TOKEN_REFRESH_FAILED_SUMMARY).toBe('Shopee token refresh failed');
+      expect(prisma.logs[0].startedAt).toBeInstanceOf(Date);
+      expect(prisma.logs[0].finishedAt).toBeInstanceOf(Date);
+    });
+
+    it('names a thrown value that is not an Error UnknownError', async () => {
+      const rows = [connection('broken')];
+      const { service, crypto, prisma } = build(rows);
+      failDecryptOnce(crypto, 'boom');
+
+      await service.refreshDueTokens();
+
+      expect(prisma.logs).toHaveLength(1);
+      expect(prisma.logs[0].errorMessage).toBe('UnknownError');
+      expect(JSON.stringify(prisma.logs) + loggerOutput()).not.toContain('boom');
+    });
+
+    it('stores a null tokenExpiresAt for a shop without expiry', async () => {
+      const rows = [connection('noexpiry', { tokenExpiresAt: null })];
+      const { service, crypto, prisma } = build(rows);
+      failDecryptOnce(crypto);
+
+      await service.refreshDueTokens();
+
+      expect(prisma.logs).toHaveLength(1);
+      expect(prisma.logs[0].payload).toEqual({ tokenExpiresAt: null });
+      expect(rows[0].tokenExpiresAt).toBeNull();
+    });
+
+    it('keeps the error message, tokens and the partner key out of the log row and the logger output', async () => {
+      const rows = [connection('broken')];
+      const { service, crypto, prisma } = build(rows);
+      failDecryptOnce(crypto);
+
+      await service.refreshDueTokens();
+
+      const written = JSON.stringify(prisma.logs) + loggerOutput();
+      for (const secret of ['Unsupported state', 'authenticate', 'refresh-broken', 'access-broken', PARTNER_KEY]) {
+        expect(written).not.toContain(secret);
+      }
+      const lines = logged.flatMap((spy) => spy.mock.calls).filter((args) => String(args[0]).includes('broken'));
+      expect(lines).toEqual([['Shopee token refresh of connection broken failed: Error']]);
+    });
+
+    it('writes one more FAILED log when the next run fails again', async () => {
+      const rows = [connection('broken')];
+      const { service, crypto, shopee, prisma } = build(rows);
+      failDecryptOnce(crypto);
+      failDecryptOnce(crypto);
+
+      await service.refreshDueTokens();
+      await service.refreshDueTokens();
+
+      expect(crypto.decrypt).toHaveBeenCalledTimes(2);
+      expect(shopee.refreshAccessToken).not.toHaveBeenCalled();
+      expect(prisma.logs).toHaveLength(2);
+      for (const log of prisma.logs) {
+        expect(log).toMatchObject({ jobType: 'REFRESH_TOKEN', status: SyncJobStatus.FAILED, errorMessage: 'Error' });
+      }
+      expect(rows[0].status).toBe(ConnectionStatus.CONNECTED);
+    });
+
+    it('stores the new tokens and writes no log when the next run succeeds', async () => {
+      const rows = [connection('broken')];
+      const { service, crypto, shopee, prisma } = build(rows);
+      failDecryptOnce(crypto);
+
+      await service.refreshDueTokens();
+      await service.refreshDueTokens();
+
+      expect(crypto.decrypt).toHaveBeenCalledTimes(2);
+      expect(shopee.refreshAccessToken).toHaveBeenCalledTimes(1);
+      expect(rows[0].accessTokenEnc).toBe(enc('new-access-for-refresh-broken'));
+      expect(rows[0].refreshTokenEnc).toBe(enc('new-refresh-broken'));
+      expect(rows[0].tokenExpiresAt).toEqual(NEW_EXPIRY);
+      expect(rows[0].status).toBe(ConnectionStatus.CONNECTED);
+      expect(prisma.logs).toHaveLength(1);
+    });
+
+    it.each([
+      [
+        'its refresh token was replaced by a reconnect',
+        (row: Row) => {
+          row.accessTokenEnc = enc('reconnected-access');
+          row.refreshTokenEnc = enc('reconnected-refresh');
+          row.tokenExpiresAt = NEW_EXPIRY;
+        },
+      ],
+      [
+        'it was disconnected',
+        (row: Row) => {
+          row.status = ConnectionStatus.DISCONNECTED;
+        },
+      ],
+    ])('writes no log and changes nothing when %s during the failing call', async (_label, change) => {
+      const rows = [connection('race')];
+      const { service, crypto, prisma } = build(rows);
+      let afterChange: Row = {};
+      crypto.decrypt.mockImplementationOnce(() => {
+        change(rows[0]);
+        afterChange = { ...rows[0] };
+        throw new Error(DECRYPT_MESSAGE);
+      });
+
+      await service.refreshDueTokens();
+
       expect(prisma.logs).toHaveLength(0);
+      expect(prisma.channelConnection.updateMany).not.toHaveBeenCalled();
+      expect(rows[0]).toEqual(afterChange);
+    });
+  });
+
+  describe('tokenRefreshFailureOf', () => {
+    const EXPIRY = new Date('2027-01-01T04:00:00.000Z');
+    const CREATED = new Date('2026-12-01T03:04:00.000Z');
+    const connected = { status: ConnectionStatus.CONNECTED, tokenExpiresAt: EXPIRY };
+    const latestLog = (payload: Prisma.JsonValue, status: SyncJobStatus = SyncJobStatus.FAILED) => ({
+      status,
+      errorMessage: 'Error',
+      payload,
+      createdAt: CREATED,
+    });
+
+    it('returns the failure while the connection still holds the tokenExpiresAt it was about', () => {
+      expect(tokenRefreshFailureOf(connected, latestLog({ tokenExpiresAt: EXPIRY.toISOString() }))).toEqual({
+        errorMessage: 'Error',
+        createdAt: CREATED,
+      });
+    });
+
+    it('treats a null tokenExpiresAt on both sides as equal', () => {
+      expect(
+        tokenRefreshFailureOf(
+          { status: ConnectionStatus.CONNECTED, tokenExpiresAt: null },
+          latestLog({ tokenExpiresAt: null }),
+        ),
+      ).toEqual({ errorMessage: 'Error', createdAt: CREATED });
+    });
+
+    it.each([
+      ['tokens refreshed or reconnected since', connected, latestLog({ tokenExpiresAt: '2027-01-01T00:00:00.000Z' })],
+      ['a stored null while the connection has an expiry', connected, latestLog({ tokenExpiresAt: null })],
+      ['a refusal log without payload', connected, latestLog(null)],
+      ['a payload without tokenExpiresAt', connected, latestLog({})],
+      ['a COMPLETED log', connected, latestLog({ tokenExpiresAt: EXPIRY.toISOString() }, SyncJobStatus.COMPLETED)],
+      [
+        'an EXPIRED connection',
+        { status: ConnectionStatus.EXPIRED, tokenExpiresAt: EXPIRY },
+        latestLog({ tokenExpiresAt: EXPIRY.toISOString() }),
+      ],
+      [
+        'a DISCONNECTED connection',
+        { status: ConnectionStatus.DISCONNECTED, tokenExpiresAt: EXPIRY },
+        latestLog({ tokenExpiresAt: EXPIRY.toISOString() }),
+      ],
+      ['no log', connected, undefined],
+    ])('returns null for %s', (_label, conn, log) => {
+      expect(tokenRefreshFailureOf(conn, log)).toBeNull();
     });
   });
 
@@ -358,13 +540,29 @@ describe('ShopeeTokenRefreshService', () => {
       expect(SHOPEE_TOKEN_REFRESH_JOB).toBe('refresh-shopee-tokens');
     });
 
-    it('logs a scheduler registration error without throwing', async () => {
+    it('logs only the name of a scheduler registration error without throwing', async () => {
       const { service, queue } = build([]);
-      queue.upsertJobScheduler.mockRejectedValueOnce(new Error('connect ECONNREFUSED'));
+      queue.upsertJobScheduler.mockRejectedValueOnce(new Error('connect ECONNREFUSED 127.0.0.1:6379'));
 
       await expect(service.onApplicationBootstrap()).resolves.toBeUndefined();
 
-      expect(loggerOutput()).toContain('ECONNREFUSED');
+      expect(Logger.prototype.error).toHaveBeenCalledWith(
+        'Could not register the Shopee token refresh schedule: Error',
+      );
+      expect(loggerOutput()).not.toContain('ECONNREFUSED');
+      expect(loggerOutput()).not.toContain('127.0.0.1');
+    });
+
+    it('logs UnknownError when the scheduler registration rejects with a value that is not an Error', async () => {
+      const { service, queue } = build([]);
+      queue.upsertJobScheduler.mockRejectedValueOnce('boom');
+
+      await expect(service.onApplicationBootstrap()).resolves.toBeUndefined();
+
+      expect(Logger.prototype.error).toHaveBeenCalledWith(
+        'Could not register the Shopee token refresh schedule: UnknownError',
+      );
+      expect(loggerOutput()).not.toContain('boom');
     });
 
     it('runs refreshDueTokens once when the processor receives the refresh job', async () => {

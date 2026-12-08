@@ -7,7 +7,7 @@ import { ShopeeAdapter } from './adapters/shopee.adapter';
 import { TikTokShopAdapter } from './adapters/tiktok.adapter';
 import { LazadaAdapter } from './adapters/lazada.adapter';
 import { ChannelSyncProcessor } from './channel-sync.processor';
-import { ChannelSyncService, orderSyncDeduplicationId } from './channel-sync.service';
+import { ChannelSyncService, orderSyncDeduplicationId, scheduledOrderSyncDelay } from './channel-sync.service';
 import { CryptoService } from './crypto.service';
 import { ListingImportService } from './listing-import.service';
 import {
@@ -50,9 +50,11 @@ function createPrisma(rows: Row[]) {
   return {
     logs,
     channelConnection: {
-      findMany: jest.fn(async (args: Row) =>
-        rows.filter((row) => matches(row, args.where ?? {})).map((row) => pick(row, args.select)),
-      ),
+      findMany: jest.fn(async (args: Row) => {
+        const found = rows.filter((row) => matches(row, args.where ?? {}));
+        if (args.orderBy?.id === 'asc') found.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        return found.map((row) => pick(row, args.select));
+      }),
     },
     syncJobLog: {
       create: jest.fn(async (args: Row) => {
@@ -70,20 +72,45 @@ function createPrisma(rows: Row[]) {
   };
 }
 
-// Mirrors BullMQ simple-mode deduplication: the key holds the first job id until that job finishes.
+// Mirrors BullMQ simple-mode deduplication: the key holds the first job id until that job finishes,
+// also while that job waits in the delayed state.
 function createQueue() {
   const jobs: { name: string; data: Row; opts: Row }[] = [];
   const dedup = new Map<string, string>();
+  const delayed = new Set<string>();
+  const promotions = new Map<string, jest.Mock>();
   const add = jest.fn(async (name: string, data: Row, opts: Row) => {
     const key = opts.deduplication?.id as string | undefined;
     if (key && dedup.has(key)) return { id: dedup.get(key), name, data };
     if (key) dedup.set(key, opts.jobId);
+    if (typeof opts.delay === 'number' && opts.delay > 0) delayed.add(opts.jobId);
     jobs.push({ name, data, opts });
     return { id: opts.jobId, name, data };
+  });
+  function promoteOf(id: string): jest.Mock {
+    if (!promotions.has(id)) {
+      promotions.set(
+        id,
+        jest.fn(async () => {
+          delayed.delete(id);
+        }),
+      );
+    }
+    return promotions.get(id)!;
+  }
+  const getJob = jest.fn(async (id: string) => {
+    if (!jobs.some((job) => job.opts.jobId === id)) return undefined;
+    return { id, isDelayed: jest.fn(async () => delayed.has(id)), promote: promoteOf(id) };
   });
   return {
     jobs,
     add,
+    getJob,
+    delayed,
+    promoteOf,
+    promotedIds(): string[] {
+      return [...promotions.entries()].filter(([, fn]) => fn.mock.calls.length > 0).map(([id]) => id);
+    },
     finish(channelConnectionId: string) {
       dedup.delete(orderSyncDeduplicationId(channelConnectionId));
     },
@@ -159,16 +186,31 @@ describe('Scheduled Shopee order sync', () => {
       expect(SHOPEE_ORDER_SYNC_JOB).toBe('schedule-shopee-order-sync');
     });
 
-    it('logs the error and still resolves when the registration is rejected', async () => {
+    it('logs only the error name and still resolves when the registration is rejected', async () => {
       const queue = createQueue();
       queue.upsertJobScheduler.mockRejectedValueOnce(new Error('connect ECONNREFUSED 127.0.0.1:6379'));
       const scheduler = new ShopeeOrderSyncSchedulerService(queue as unknown as Queue);
 
       await expect(scheduler.onApplicationBootstrap()).resolves.toBeUndefined();
 
+      expect(Logger.prototype.error).toHaveBeenCalledTimes(1);
+      expect(Logger.prototype.error).toHaveBeenCalledWith('Could not register the Shopee order sync schedule: Error');
+      const output = loggerOutput();
+      expect(output).not.toContain('ECONNREFUSED');
+      expect(output).not.toContain('127.0.0.1');
+    });
+
+    it('logs UnknownError when the registration rejects with a value that is not an Error', async () => {
+      const queue = createQueue();
+      queue.upsertJobScheduler.mockRejectedValueOnce('boom');
+      const scheduler = new ShopeeOrderSyncSchedulerService(queue as unknown as Queue);
+
+      await expect(scheduler.onApplicationBootstrap()).resolves.toBeUndefined();
+
       expect(Logger.prototype.error).toHaveBeenCalledWith(
-        'Could not register the Shopee order sync schedule: connect ECONNREFUSED 127.0.0.1:6379',
+        'Could not register the Shopee order sync schedule: UnknownError',
       );
+      expect(loggerOutput()).not.toContain('boom');
     });
   });
 
@@ -294,6 +336,176 @@ describe('Scheduled Shopee order sync', () => {
       expect(queue.jobs).toHaveLength(2);
       expect(prisma.logs.map((log) => log.status)).toEqual([SyncJobStatus.COMPLETED, SyncJobStatus.QUEUED]);
       expect(queue.jobs[1].opts.jobId).toBe(prisma.logs[1].id);
+    });
+  });
+
+  describe('spreading a tick over the first five minutes', () => {
+    it('reads the shops by ascending id and delays each one by an even share of five minutes', async () => {
+      const { service, prisma, queue } = build([
+        connection('b1', 'org-b'),
+        connection('a2', 'org-a'),
+        connection('sandbox', 'org-a', { isSandbox: true }),
+        connection('a1', 'org-a'),
+      ]);
+
+      await service.enqueueScheduledOrderSyncs();
+
+      expect(prisma.channelConnection.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({ orderBy: { id: 'asc' } }),
+      );
+      expect(queue.jobs.map((job) => job.data.channelConnectionId)).toEqual(['a1', 'a2', 'b1']);
+      expect('delay' in queue.jobs[0].opts).toBe(false);
+      expect(queue.jobs[1].opts.delay).toBe(100000);
+      expect(queue.jobs[2].opts.delay).toBe(200000);
+    });
+
+    it('starts a single shop at once with no delay', async () => {
+      const { service, queue } = build([connection('a1', 'org-a')]);
+
+      await service.enqueueScheduledOrderSyncs();
+
+      expect(queue.jobs).toHaveLength(1);
+      expect('delay' in queue.jobs[0].opts).toBe(false);
+    });
+
+    it('spaces seven shops evenly with strictly increasing delays below five minutes', async () => {
+      const ids = ['s1', 's2', 's3', 's4', 's5', 's6', 's7'];
+      const { service, queue } = build([...ids].reverse().map((id) => connection(id, 'org-a')));
+
+      await service.enqueueScheduledOrderSyncs();
+
+      expect(queue.jobs.map((job) => job.data.channelConnectionId)).toEqual(ids);
+      expect('delay' in queue.jobs[0].opts).toBe(false);
+      const delays = queue.jobs.map((job) => (job.opts.delay as number | undefined) ?? 0);
+      expect(delays).toEqual(ids.map((_, i) => Math.floor((i * 300000) / 7)));
+      for (let i = 1; i < delays.length; i++) expect(delays[i]).toBeGreaterThan(delays[i - 1]);
+      for (const delay of delays) expect(delay).toBeLessThan(300000);
+      expect(ids.map((_, i) => scheduledOrderSyncDelay(i, 7))).toEqual(delays);
+    });
+
+    it('adds a delayed tick job with the standard options plus the delay and nothing else', async () => {
+      const { service, prisma, queue } = build([connection('a1', 'org-a'), connection('a2', 'org-a')]);
+
+      await service.enqueueScheduledOrderSyncs();
+
+      expect(queue.jobs[1].opts).toEqual({
+        jobId: prisma.logs[1].id,
+        deduplication: { id: 'sync-orders-a2' },
+        attempts: 3,
+        backoff: { type: 'exponential', delay: 2000 },
+        removeOnComplete: true,
+        removeOnFail: 20,
+        delay: 150000,
+      });
+    });
+
+    it('keeps one queued log per shop and promotes nothing when a second tick finds the delayed jobs pending', async () => {
+      const { service, prisma, queue } = build([
+        connection('a1', 'org-a'),
+        connection('a2', 'org-a'),
+        connection('b1', 'org-b'),
+      ]);
+      await service.enqueueScheduledOrderSyncs();
+
+      await service.enqueueScheduledOrderSyncs();
+
+      expect(queue.add).toHaveBeenCalledTimes(6);
+      expect(queue.jobs).toHaveLength(3);
+      expect(prisma.syncJobLog.delete).toHaveBeenCalledTimes(3);
+      expect(prisma.logs.map((log) => [log.channelConnectionId, log.jobType, log.status])).toEqual([
+        ['a1', 'SYNC_ORDERS', SyncJobStatus.QUEUED],
+        ['a2', 'SYNC_ORDERS', SyncJobStatus.QUEUED],
+        ['b1', 'SYNC_ORDERS', SyncJobStatus.QUEUED],
+      ]);
+      expect(queue.promotedIds()).toEqual([]);
+      expect([...queue.delayed].sort()).toEqual([prisma.logs[1].id, prisma.logs[2].id].sort());
+    });
+  });
+
+  describe('Sync orders while a scheduled sync is pending', () => {
+    it('starts the delayed pending sync once and returns its log', async () => {
+      const { service, prisma, queue } = build([connection('a0', 'org-a'), connection('a1', 'org-a')]);
+      await service.enqueueScheduledOrderSyncs();
+      const pendingId = prisma.logs[1].id;
+
+      const result = await service.enqueueOrderSync('org-a', 'a1');
+
+      expect(result?.id).toBe(pendingId);
+      expect(prisma.logs).toHaveLength(2);
+      expect(queue.jobs).toHaveLength(2);
+      expect(queue.promoteOf(pendingId)).toHaveBeenCalledTimes(1);
+      expect(queue.promotedIds()).toEqual([pendingId]);
+      expect(queue.delayed.has(pendingId)).toBe(false);
+    });
+
+    it('leaves a pending sync that is not delayed alone and returns its log', async () => {
+      const { service, prisma, queue } = build([connection('a1', 'org-a')]);
+      await service.enqueueScheduledOrderSyncs();
+      const pendingId = prisma.logs[0].id;
+
+      const result = await service.enqueueOrderSync('org-a', 'a1');
+
+      expect(result?.id).toBe(pendingId);
+      expect(prisma.logs).toHaveLength(1);
+      expect(queue.jobs).toHaveLength(1);
+      expect(queue.promotedIds()).toEqual([]);
+    });
+
+    it('returns the pending log and warns with the error name only when starting it fails', async () => {
+      const { service, prisma, queue } = build([connection('a0', 'org-a'), connection('a1', 'org-a')]);
+      await service.enqueueScheduledOrderSyncs();
+      const pendingId = prisma.logs[1].id;
+      const promote = queue.promoteOf(pendingId);
+      promote.mockRejectedValueOnce(new Error('Job sync-x is not in the delayed state 10.0.0.5'));
+
+      await expect(service.enqueueOrderSync('org-a', 'a1')).resolves.toEqual(
+        expect.objectContaining({ id: pendingId }),
+      );
+
+      expect(promote).toHaveBeenCalledTimes(1);
+      expect(prisma.logs).toHaveLength(2);
+      expect(queue.jobs).toHaveLength(2);
+      expect(Logger.prototype.warn).toHaveBeenCalledTimes(1);
+      expect(Logger.prototype.warn).toHaveBeenCalledWith(
+        'Pending order sync of connection a1 could not be started now: Error',
+      );
+      expect(Logger.prototype.error).not.toHaveBeenCalled();
+      expect(Logger.prototype.log).not.toHaveBeenCalled();
+      expect(loggerOutput()).not.toContain('10.0.0.5');
+    });
+
+    it('returns the pending log and warns with the error name only when reading the pending job fails', async () => {
+      const { service, prisma, queue } = build([connection('a0', 'org-a'), connection('a1', 'org-a')]);
+      await service.enqueueScheduledOrderSyncs();
+      const pendingId = prisma.logs[1].id;
+      queue.getJob.mockRejectedValueOnce(new Error('connect ECONNREFUSED 10.0.0.5:6379'));
+
+      await expect(service.enqueueOrderSync('org-a', 'a1')).resolves.toEqual(
+        expect.objectContaining({ id: pendingId }),
+      );
+
+      expect(prisma.logs).toHaveLength(2);
+      expect(queue.promotedIds()).toEqual([]);
+      expect(Logger.prototype.warn).toHaveBeenCalledTimes(1);
+      expect(Logger.prototype.warn).toHaveBeenCalledWith(
+        'Pending order sync of connection a1 could not be started now: Error',
+      );
+      expect(Logger.prototype.error).not.toHaveBeenCalled();
+      expect(loggerOutput()).not.toContain('10.0.0.5');
+    });
+
+    it('warns UnknownError when starting the pending sync fails with a value that is not an Error', async () => {
+      const { service, prisma, queue } = build([connection('a0', 'org-a'), connection('a1', 'org-a')]);
+      await service.enqueueScheduledOrderSyncs();
+      queue.promoteOf(prisma.logs[1].id).mockRejectedValueOnce('boom 10.0.0.5');
+
+      const result = await service.enqueueOrderSync('org-a', 'a1');
+
+      expect(result?.id).toBe(prisma.logs[1].id);
+      expect(Logger.prototype.warn).toHaveBeenCalledWith(
+        'Pending order sync of connection a1 could not be started now: UnknownError',
+      );
+      expect(loggerOutput()).not.toContain('10.0.0.5');
     });
   });
 

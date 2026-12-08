@@ -23,10 +23,22 @@ import { PrismaService } from '../prisma/prisma.module';
 import { AuthUser, CurrentUser, JwtAuthGuard } from '../auth/auth.decorators';
 import { FORBIDDEN_ROLE_MESSAGE, membershipRole, Roles, RolesGuard } from '../auth/roles.guard';
 import { CryptoService } from './crypto.service';
+import { shopeeId } from './adapters/shopee-values';
 import { ChannelSyncService, isUniqueConstraintError, SIMULATED_CONNECTION_KEY } from './channel-sync.service';
+import { tokenRefreshFailureOf } from './shopee-token-refresh.service';
 
 export const CHANNEL_MANAGER_ROLES: Role[] = [Role.OWNER, Role.MANAGER];
 export const SHOP_HELD_ELSEWHERE_MESSAGE = 'This shop is already connected by another organization';
+
+// Mutable string[] on purpose: Prisma's `notIn` rejects a readonly tuple.
+export const SYNC_LOG_JOB_TYPES: string[] = [
+  'SYNC_ORDERS',
+  'PUSH_INVENTORY',
+  'IMPORT_LISTINGS',
+  'PROCESS_WEBHOOK',
+  'REFRESH_TOKEN',
+];
+export const SYNC_LOGS_PER_JOB_TYPE = 30;
 
 export const CONNECTION_PUBLIC_SELECT = {
   id: true,
@@ -96,8 +108,8 @@ export class ChannelsController {
   ) {}
 
   @Get()
-  list(@CurrentUser() user: AuthUser) {
-    return this.prisma.channelConnection.findMany({
+  async list(@CurrentUser() user: AuthUser) {
+    const connections = await this.prisma.channelConnection.findMany({
       where: { organizationId: user.organizationId },
       select: {
         ...CONNECTION_PUBLIC_SELECT,
@@ -108,9 +120,19 @@ export class ChannelsController {
           },
           orderBy: { createdAt: 'desc' },
         },
+        syncJobLogs: {
+          where: { organizationId: user.organizationId, jobType: 'REFRESH_TOKEN' },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          take: 1,
+          select: { status: true, errorMessage: true, payload: true, createdAt: true },
+        },
       },
       orderBy: { createdAt: 'desc' },
     });
+    return connections.map(({ syncJobLogs, ...rest }) => ({
+      ...rest,
+      tokenRefreshFailure: tokenRefreshFailureOf(rest, syncJobLogs?.[0]),
+    }));
   }
 
   @Post('connect')
@@ -334,13 +356,19 @@ export class ChannelsController {
       select: { channel: true, shopId: true },
     });
 
-    const [syncLogs, webhookEvents] = await Promise.all([
+    const findLogs = (jobType: Prisma.SyncJobLogWhereInput['jobType']) =>
       this.prisma.syncJobLog.findMany({
-        where: { organizationId: user.organizationId },
+        where: { organizationId: user.organizationId, jobType },
         include: { channelConnection: { select: { shopName: true, channel: true } } },
         orderBy: { createdAt: 'desc' },
-        take: 30,
-      }),
+        take: SYNC_LOGS_PER_JOB_TYPE,
+      });
+
+    const [logGroups, webhookEvents] = await Promise.all([
+      Promise.all([
+        ...SYNC_LOG_JOB_TYPES.map((jobType) => findLogs(jobType)),
+        findLogs({ notIn: SYNC_LOG_JOB_TYPES }),
+      ]),
       connections.length === 0
         ? Promise.resolve([])
         : this.prisma.webhookEvent.findMany({
@@ -349,6 +377,12 @@ export class ChannelsController {
             take: 20,
           }),
     ]);
+
+    const syncLogs = logGroups.flat().sort((a, b) => {
+      const byTime = b.createdAt.getTime() - a.createdAt.getTime();
+      if (byTime !== 0) return byTime;
+      return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+    });
 
     return { syncLogs, webhookEvents };
   }
@@ -424,10 +458,14 @@ export class WebhooksController {
       throw new UnauthorizedException('Invalid webhook signature');
     }
 
-    const externalEventId = String(
-      body?.event_id || body?.msg_id || body?.data?.ordersn || body?.data?.order_id || Date.now(),
-    );
-    const shopId = body?.shop_id ? String(body.shop_id) : undefined;
+    const externalEventId =
+      shopeeId(body?.event_id) ||
+      shopeeId(body?.msg_id) ||
+      shopeeId(body?.data?.ordersn) ||
+      shopeeId(body?.data?.order_id) ||
+      String(Date.now());
+    const shopId = shopeeId(body?.shop_id) || undefined;
+    const eventType = shopeeId(body?.type) || shopeeId(body?.code) || 'ORDER_EVENT';
 
     // Idempotent deduplication via unique (provider, externalEventId)
     const existing = await this.prisma.webhookEvent.findUnique({
@@ -442,7 +480,7 @@ export class WebhooksController {
         provider,
         externalEventId,
         shopId,
-        eventType: String(body?.type || body?.code || 'ORDER_EVENT'),
+        eventType,
         payload: body,
         status: WebhookStatus.PENDING,
       },

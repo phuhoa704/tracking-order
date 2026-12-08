@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useTranslations } from 'next-intl';
 import {
   RefreshCw,
@@ -49,6 +49,14 @@ export function ChannelsView() {
   const [mapVariantId, setMapVariantId] = useState(variants[0]?.id || '');
   const [mapExternalItemId, setMapExternalItemId] = useState('');
   const [mapExternalSku, setMapExternalSku] = useState('');
+
+  const [jobTypeFilter, setJobTypeFilter] = useState('');
+  const logJobTypes = useMemo(
+    () => Array.from(new Set(syncLogs.map((log) => log.jobType))).sort(),
+    [syncLogs],
+  );
+  const activeJobType = logJobTypes.includes(jobTypeFilter) ? jobTypeFilter : '';
+  const shownLogs = activeJobType ? syncLogs.filter((log) => log.jobType === activeJobType) : syncLogs;
 
   useEffect(() => {
     if (!mapConnId && channels[0]) {
@@ -133,6 +141,14 @@ export function ChannelsView() {
                     {t('lastSynced')} {formatVNDateTime(conn.lastSyncedAt)}
                   </div>
                 )}
+                {conn.tokenRefreshFailure && (
+                  <p className="mt-1 text-xs text-error">
+                    {t('refreshFailedNotice', {
+                      error: conn.tokenRefreshFailure.errorMessage ?? 'UnknownError',
+                      time: formatVNDateTime(conn.tokenRefreshFailure.createdAt),
+                    })}
+                  </p>
+                )}
               </div>
               <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary-light text-primary">
                 <Store className="h-4 w-4" />
@@ -180,7 +196,7 @@ export function ChannelsView() {
                     <Webhook className="h-3.5 w-3.5 text-secondary" /> {t('simulateWebhook')}
                   </button>
                 )}
-                {canManageChannels && conn.channel === 'SHOPEE' && !conn.isSandbox && (
+                {canManageChannels && conn.channel === 'SHOPEE' && !conn.isSandbox && conn.status === 'CONNECTED' && (
                   <button
                     disabled={busy === `${conn.id}:import-listings`}
                     onClick={() => triggerChannelAction(conn.id, 'import-listings')}
@@ -352,11 +368,31 @@ export function ChannelsView() {
       <div className="card-surface overflow-hidden">
         <div className="flex items-center justify-between border-b border-border px-5 py-4">
           <span className="font-semibold text-[15px] text-foreground">
-            {t('logsTitle')} ({syncLogs.length})
+            {t('logsTitle')} ({shownLogs.length})
           </span>
           <span className="text-xs text-muted tabular-nums">
             {t('recentWebhooks')} {webhookEvents.length}
           </span>
+        </div>
+        <div className="border-b border-border px-5 py-3">
+          <div className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100/80 p-1">
+            {['', ...logJobTypes].map((jobType) => {
+              const active = activeJobType === jobType;
+              return (
+                <button
+                  key={jobType || 'ALL'}
+                  onClick={() => setJobTypeFilter(jobType)}
+                  className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition-all ${
+                    active
+                      ? 'bg-surface text-primary shadow-xs'
+                      : 'text-secondary hover:text-foreground'
+                  }`}
+                >
+                  {jobType || t('allJobTypes')}
+                </button>
+              );
+            })}
+          </div>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm">
@@ -371,7 +407,7 @@ export function ChannelsView() {
               </tr>
             </thead>
             <tbody className="divide-y divide-border/70">
-              {syncLogs.map((log) => (
+              {shownLogs.map((log) => (
                 <tr key={log.id} className="hover:bg-slate-50/70 transition-colors">
                   <td className="px-5 py-3 text-xs text-muted">{formatVNDateTime(log.createdAt)}</td>
                   <td className="px-5 py-3 font-mono text-xs font-medium text-foreground">{log.jobType}</td>

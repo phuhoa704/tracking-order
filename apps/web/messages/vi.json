@@ -38,7 +38,8 @@
     "password": "Mật khẩu",
     "signingIn": "Đang đăng nhập...",
     "signIn": "Đăng nhập",
-    "demoAccount": "Tài khoản demo:"
+    "demoAccount": "Tài khoản demo:",
+    "tooManyAttempts": "Quá nhiều lần thử đăng nhập. Vui lòng thử lại sau."
   },
   "kpi": {
     "activeOrders": "Đơn hàng hoạt động",
@@ -148,6 +149,7 @@
     "masterSku": "SKU kho chuẩn",
     "lastPushed": "Tồn đẩy gần nhất",
     "logsTitle": "Nhật ký BullMQ Sync & Webhook",
+    "allJobTypes": "Tất cả",
     "recentWebhooks": "Webhook gần đây:",
     "jobType": "Loại tác vụ",
     "summaryError": "Tóm tắt / Lỗi",
@@ -161,6 +163,7 @@
     "shopeeCallbackMissing": "Shopee không trả về mã ủy quyền và gian hàng. Hãy bắt đầu lại từ trang Kênh bán.",
     "backToChannels": "Quay lại Kênh bán",
     "expiredNotice": "Ủy quyền Shopee đã hết hạn. Chủ sở hữu (Owner) hoặc Quản lý (Manager) cần kết nối lại gian hàng.",
+    "refreshFailedNotice": "Làm mới token Shopee thất bại ({error}) lúc {time}. Lần kiểm tra tiếp theo sẽ thử lại.",
     "reconnect": "Kết nối lại"
   },
   "fulfillment": {

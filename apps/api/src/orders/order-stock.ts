@@ -23,8 +23,8 @@ const OUT_STATUSES = new Set<OrderStatus>([
   OrderStatus.RETURNING,
 ]);
 
-export async function lockOrder(tx: Prisma.TransactionClient, orderId: string): Promise<void> {
-  await tx.$queryRaw`SELECT "id" FROM "Order" WHERE "id" = ${orderId} FOR UPDATE`;
+export async function lockOrder(tx: Prisma.TransactionClient, orderId: string, organizationId: string): Promise<void> {
+  await tx.$queryRaw`SELECT "id" FROM "Order" WHERE "id" = ${orderId} AND "organizationId" = ${organizationId} FOR UPDATE`;
 }
 
 export function orderStockPhase(movements: { type: StockMovementType; quantity: number }[]): OrderStockPhase {
@@ -87,6 +87,30 @@ function stepEffect(step: OrderStockStep, quantity: number, orderCode: string): 
   }
 }
 
+async function refuseLockedShortage(
+  tx: Prisma.TransactionClient,
+  warehouseId: string,
+  sortedItems: StockOrder['items'],
+): Promise<void> {
+  const requested = new Map<string, { sku: string; quantity: number }>();
+  for (const item of sortedItems) {
+    const entry = requested.get(item.variantId);
+    if (entry) entry.quantity += item.quantity;
+    else requested.set(item.variantId, { sku: item.sku, quantity: item.quantity });
+  }
+
+  for (const [variantId, { sku, quantity }] of requested) {
+    const rows = await tx.$queryRaw<{ onHand: number; reserved: number }[]>`SELECT "onHand", "reserved" FROM "InventoryLevel" WHERE "warehouseId" = ${warehouseId} AND "variantId" = ${variantId} FOR UPDATE`;
+    const level = rows[0];
+    const available = level ? level.onHand - level.reserved : 0;
+    if (available < quantity) {
+      throw new BadRequestException(
+        `Insufficient available stock for SKU ${sku} (available: ${available}, requested: ${quantity})`,
+      );
+    }
+  }
+}
+
 export async function moveOrderStock(
   tx: Prisma.TransactionClient,
   order: StockOrder,
@@ -100,18 +124,15 @@ export async function moveOrderStock(
   const steps = plannedStockMoves(orderStockPhase(movements), toStatus);
   if (steps.length === 0) return steps;
 
-  for (const item of order.items) {
-    const key = { warehouseId_variantId: { warehouseId: order.warehouseId, variantId: item.variantId } };
-    if (options.refuseShortage && steps.includes('RESERVE')) {
-      const level = await tx.inventoryLevel.findUnique({ where: key });
-      const available = (level?.onHand ?? 0) - (level?.reserved ?? 0);
-      if (available < item.quantity) {
-        throw new BadRequestException(
-          `Insufficient available stock for SKU ${item.sku} (available: ${available}, requested: ${item.quantity})`,
-        );
-      }
-    }
+  // Every transaction locks and writes level rows in ascending variant id order, so two of them never deadlock.
+  const items = [...order.items].sort((a, b) => (a.variantId < b.variantId ? -1 : a.variantId > b.variantId ? 1 : 0));
 
+  if (options.refuseShortage && steps.includes('RESERVE')) {
+    await refuseLockedShortage(tx, order.warehouseId, items);
+  }
+
+  for (const item of items) {
+    const key = { warehouseId_variantId: { warehouseId: order.warehouseId, variantId: item.variantId } };
     for (const step of steps) {
       const effect = stepEffect(step, item.quantity, order.orderCode);
       // A marketplace order may sell a variant this warehouse has never stocked: start its level at 0.

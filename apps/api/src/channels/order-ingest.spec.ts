@@ -21,6 +21,8 @@ const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
 const TOKEN = 'plain-access-token-xyz';
 const BUYER = { name: 'Nguyen Buyer', phone: '0912345678', address: '12 Secret Street' };
+const ORDER_LOCK_SQL = 'SELECT "id" FROM "Order" WHERE "id" = ? AND "organizationId" = ? FOR UPDATE';
+const ORDER_CODE_CLASH = 'Could not assign a unique order code. Try again.';
 
 function makeStore() {
   return {
@@ -111,9 +113,8 @@ function createPrisma(db: Store) {
       update: jest.fn(async ({ where, data }: Row) => Object.assign(pick(db.events, where)!, data)),
     },
     order: {
-      findFirst: jest.fn(async ({ where }: Row) => pick(db.orders, where) ?? null),
-      findUnique: jest.fn(async ({ where }: Row) => {
-        db.trace.push('order.findUnique');
+      findFirst: jest.fn(async ({ where }: Row) => {
+        if (where.id !== undefined) db.trace.push('order.findFirst');
         return pick(db.orders, where) ?? null;
       }),
       create: jest.fn(async ({ data }: Row) => {
@@ -883,10 +884,14 @@ describe('order ingest: stock moves', () => {
 
       await h.sync([extOrder('SN-S', ['MASTER-1'], { status: OrderStatus.SHIPPING })]);
 
-      expect(h.db.locks).toEqual([{ sql: 'SELECT "id" FROM "Order" WHERE "id" = ? FOR UPDATE', values: [order.id] }]);
+      expect(h.db.locks).toEqual([{ sql: ORDER_LOCK_SQL, values: [order.id, ORG] }]);
+      expect(h.prisma.order.findFirst).toHaveBeenCalledWith({
+        where: { id: order.id, organizationId: ORG },
+        include: { items: true },
+      });
       expect(h.db.trace).toEqual([
         'lock',
-        'order.findUnique',
+        'order.findFirst',
         'history.findFirst',
         'movement.findMany',
         'level.upsert',
@@ -945,7 +950,7 @@ describe('order ingest: stock moves', () => {
         expect.objectContaining({ type: D, quantity: -Q, referenceId: order.id }),
       ]);
       expect(level(h)).toMatchObject({ onHand: 10 - Q, reserved: 4 - Q });
-      expect(h.db.locks).toEqual([{ sql: 'SELECT "id" FROM "Order" WHERE "id" = ? FOR UPDATE', values: [order.id] }]);
+      expect(h.db.locks).toEqual([{ sql: ORDER_LOCK_SQL, values: [order.id, ORG] }]);
       expect(h.prisma.order.create).toHaveBeenCalledTimes(1);
       expect(h.prisma.$transaction).toHaveBeenCalledTimes(2);
     });
@@ -987,6 +992,72 @@ describe('order ingest: stock moves', () => {
       for (const secret of [BUYER.name, BUYER.phone, BUYER.address]) {
         expect(loggerOutput.join(' ')).not.toContain(secret);
       }
+    });
+  });
+
+  describe('order code clash on create', () => {
+    const clash = () =>
+      new Prisma.PrismaClientKnownRequestError('Unique constraint failed on the fields: (`organizationId`,`orderCode`)', {
+        code: 'P2002',
+        clientVersion: 'test',
+        meta: { target: ['organizationId', 'orderCode'] },
+      });
+    const codesTried = (h: Harness) => h.prisma.order.create.mock.calls.map(([arg]: Row[]) => arg.data.orderCode);
+
+    it('imports the order once with a newly drawn code when the first code clashes', async () => {
+      const h = tracked();
+      withLevel(h, 10, 1);
+      jest.spyOn(Math, 'random').mockReturnValueOnce(0.1).mockReturnValueOnce(0.2);
+      h.prisma.order.create.mockRejectedValueOnce(clash());
+
+      const { id } = await h.sync([newOrder(OrderStatus.CONFIRMED)]);
+
+      const log = h.db.logs.find((l) => l.id === id)!;
+      expect(log.status).toBe(SyncJobStatus.COMPLETED);
+      expect(log.summary).toBe('Imported 1 order(s), updated 0, unchanged 0');
+      const [first, second] = codesTried(h);
+      expect(first).not.toBe(second);
+      expect(h.db.orders).toHaveLength(1);
+      const order = orderOf(h, 'SN-N');
+      expect(order.orderCode).toBe(second);
+      expect(order.orderCode).toMatch(ORDER_CODE);
+      expect(h.db.customers).toEqual([expect.objectContaining({ phone: BUYER.phone, totalOrders: 1 })]);
+      expect(movementsOf(h, order.id)).toEqual([
+        expect.objectContaining({ type: R, quantity: Q, note: `Reserved for ${second}` }),
+      ]);
+      expect(level(h)).toMatchObject({ onHand: 10, reserved: 1 + Q });
+      expect(h.prisma.$transaction).toHaveBeenCalledTimes(2);
+    });
+
+    it('fails the run after 5 clashes and writes nothing of that order', async () => {
+      const h = tracked();
+      withLevel(h, 10, 1);
+      for (let i = 0; i < 5; i++) h.prisma.order.create.mockRejectedValueOnce(clash());
+
+      const error = await h.sync([newOrder(OrderStatus.CONFIRMED)]).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).name).toBe('Error');
+      expect((error as Error).message).toBe(ORDER_CODE_CLASH);
+      expect(h.prisma.order.create).toHaveBeenCalledTimes(5);
+      expect(h.db.logs[0]).toMatchObject({ status: SyncJobStatus.FAILED, errorMessage: ORDER_CODE_CLASH });
+      expect(h.db.orders).toHaveLength(0);
+      expect(h.db.customers).toHaveLength(0);
+      expect(h.db.movements).toHaveLength(0);
+      expect(level(h)).toMatchObject({ onHand: 10, reserved: 1 });
+    });
+
+    it('fails the webhook event with the clash message after 5 clashes', async () => {
+      const h = tracked();
+      withLevel(h, 10, 1);
+      for (let i = 0; i < 5; i++) h.prisma.order.create.mockRejectedValueOnce(clash());
+
+      const error = await h.webhook(newOrder(OrderStatus.CONFIRMED)).catch((e: unknown) => e);
+
+      expect((error as Error).message).toBe(ORDER_CODE_CLASH);
+      expect(h.db.events[0]).toMatchObject({ status: WebhookStatus.FAILED, errorMessage: ORDER_CODE_CLASH });
+      expect(h.db.orders).toHaveLength(0);
+      expect(h.db.movements).toHaveLength(0);
     });
   });
 

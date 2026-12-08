@@ -11,6 +11,7 @@ import { PrismaService } from '../prisma/prisma.module';
 import { JwtAuthGuard } from '../auth/auth.decorators';
 import { AuthModule } from '../auth/auth.module';
 import { JwtStrategy, resolveJwtSecret } from '../auth/jwt.strategy';
+import { LoginThrottleService } from '../auth/login-throttle';
 import { RolesGuard } from '../auth/roles.guard';
 import { SHOPEE_LIVE_HOST, SHOPEE_TEST_HOST, ShopeeApiError, ShopeeClient } from './adapters/shopee-client';
 import { CryptoService } from './crypto.service';
@@ -201,9 +202,23 @@ describe('channel endpoints', () => {
 
   describe('answers without token fields', () => {
     it('lists connections through the public select with listing counts and mapped products', async () => {
+      const failedAt = new Date('2026-12-01T03:04:00.000Z');
+      const refreshLog = (tokenExpiresAt: string) => ({
+        status: SyncJobStatus.FAILED,
+        errorMessage: 'Error',
+        payload: { tokenExpiresAt },
+        createdAt: failedAt,
+      });
+      prisma.channelConnection.findMany.mockImplementationOnce(async (args: Row) => [
+        applySelect(connectionRow({ syncJobLogs: [refreshLog('2027-01-01T00:00:00.000Z')] }), args.select),
+        applySelect(
+          connectionRow({ id: 'conn-b', syncJobLogs: [refreshLog('2026-12-31T00:00:00.000Z')] }),
+          args.select,
+        ),
+      ]);
       const res = await call('GET', '/channels');
       expect(res.status).toBe(200);
-      const [conn] = await res.json();
+      const [conn, refreshed] = await res.json();
 
       const args = prisma.channelConnection.findMany.mock.calls[0][0];
       expect(args.include).toBeUndefined();
@@ -214,8 +229,19 @@ describe('channel endpoints', () => {
           include: { variant: { include: { product: { select: { name: true } } } } },
           orderBy: { createdAt: 'desc' },
         },
+        syncJobLogs: {
+          where: { organizationId: ORG, jobType: 'REFRESH_TOKEN' },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          take: 1,
+          select: { status: true, errorMessage: true, payload: true, createdAt: true },
+        },
       });
-      for (const key of TOKEN_KEYS) expect(conn).not.toHaveProperty(key);
+      expect(conn.tokenRefreshFailure).toEqual({ errorMessage: 'Error', createdAt: failedAt.toISOString() });
+      expect(refreshed.id).toBe('conn-b');
+      expect(refreshed.tokenRefreshFailure).toBeNull();
+      for (const item of [conn, refreshed]) {
+        for (const key of [...TOKEN_KEYS, 'syncJobLogs', 'payload']) expect(item).not.toHaveProperty(key);
+      }
       expect(conn).toMatchObject({
         id: 'conn-a',
         channel: SalesChannel.SHOPEE,
@@ -400,6 +426,12 @@ describe('Shopee callback', () => {
 });
 
 describe('JWT secret', () => {
+  const SECRET_16 = 'abcdefghijklmnop';
+  const SECRET_31 = 'abcdefghijklmnopqrstuvwxyz01234';
+  const SECRET_32 = 'abcdefghijklmnopqrstuvwxyz012345';
+  const LENGTH_MESSAGE = 'JWT_SECRET must be at least 32 characters when Shopee credentials are set';
+  const SHORT_LABEL = '31 characters with a Shopee partner id';
+  const PADDED_SHORT_LABEL = '31 characters padded with spaces to 40 and a Shopee partner key';
   const REFUSED: [string, Record<string, string | undefined>][] = [
     ['unset', {}],
     ['empty', { JWT_SECRET: '' }],
@@ -407,11 +439,38 @@ describe('JWT secret', () => {
     ['the former built-in default', { JWT_SECRET: FORMER_DEFAULT }],
     ['the example value with a Shopee partner id', { JWT_SECRET: EXAMPLE_SECRET, SHOPEE_PARTNER_ID: '123' }],
     ['the example value with a Shopee partner key', { JWT_SECRET: EXAMPLE_SECRET, SHOPEE_PARTNER_KEY: 'k' }],
+    ['the former built-in default with surrounding whitespace', { JWT_SECRET: `  ${FORMER_DEFAULT}	
+` }],
+    [
+      'the example value with surrounding spaces and a Shopee partner id',
+      { JWT_SECRET: `  ${EXAMPLE_SECRET}  `, SHOPEE_PARTNER_ID: '123' },
+    ],
+    [SHORT_LABEL, { JWT_SECRET: SECRET_31, SHOPEE_PARTNER_ID: '123' }],
+    [PADDED_SHORT_LABEL, { JWT_SECRET: `${' '.repeat(4)}${SECRET_31}${' '.repeat(5)}`, SHOPEE_PARTNER_KEY: 'k' }],
   ];
+  const TOO_SHORT = new Set([SHORT_LABEL, PADDED_SHORT_LABEL]);
   const ACCEPTED: [string, Record<string, string | undefined>, string][] = [
-    ['a real secret', { JWT_SECRET: ' a-real-secret-value ', SHOPEE_PARTNER_ID: '123' }, ' a-real-secret-value '],
+    [
+      'a 32-character secret with surrounding spaces and a Shopee partner id',
+      { JWT_SECRET: ` ${SECRET_32} `, SHOPEE_PARTNER_ID: '123' },
+      ` ${SECRET_32} `,
+    ],
+    ['exactly 32 characters with a Shopee partner key', { JWT_SECRET: SECRET_32, SHOPEE_PARTNER_KEY: 'k' }, SECRET_32],
+    ['a 16-character secret without Shopee credentials', { JWT_SECRET: SECRET_16 }, SECRET_16],
     ['the example value without Shopee credentials', { JWT_SECRET: EXAMPLE_SECRET, SHOPEE_PARTNER_ID: ' ' }, EXAMPLE_SECRET],
   ];
+
+  function expectSecretFreeMessage(error: unknown, values: Record<string, string | undefined>) {
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain('JWT_SECRET');
+    const trimmed = values.JWT_SECRET?.trim();
+    if (trimmed) {
+      expect(message).not.toContain(values.JWT_SECRET);
+      expect(message).not.toContain(trimmed);
+    }
+    return message;
+  }
 
   function expectRefused(build: () => unknown, values: Record<string, string | undefined>) {
     let error: unknown;
@@ -420,10 +479,7 @@ describe('JWT secret', () => {
     } catch (e) {
       error = e;
     }
-    expect(error).toBeInstanceOf(Error);
-    const message = (error as Error).message;
-    expect(message).toContain('JWT_SECRET');
-    if (values.JWT_SECRET?.trim()) expect(message).not.toContain(values.JWT_SECRET);
+    return expectSecretFreeMessage(error, values);
   }
 
   async function compileAuthModule(values: Record<string, string | undefined>) {
@@ -440,19 +496,23 @@ describe('JWT secret', () => {
     return Test.createTestingModule({ imports: [TestGlobals, AuthModule] })
       .overrideProvider(JwtStrategy)
       .useValue({})
+      .overrideProvider(LoginThrottleService)
+      .useValue({})
       .compile();
   }
 
-  it.each(REFUSED)('refuses a secret that is %s', (_label, values) => {
-    expectRefused(() => resolveJwtSecret(configOf(values)), values);
-    expectRefused(() => new JwtStrategy(configOf(values)), values);
+  it.each(REFUSED)('refuses a secret that is %s', (label, values) => {
+    const messages = [
+      expectRefused(() => resolveJwtSecret(configOf(values)), values),
+      expectRefused(() => new JwtStrategy(configOf(values)), values),
+    ];
+    if (TOO_SHORT.has(label)) for (const message of messages) expect(message).toBe(LENGTH_MESSAGE);
   });
 
-  it.each(REFUSED)('stops the JwtModule factory with a secret that is %s', async (_label, values) => {
+  it.each(REFUSED)('stops the JwtModule factory with a secret that is %s', async (label, values) => {
     const error = await compileAuthModule(values).catch((e: unknown) => e);
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toContain('JWT_SECRET');
-    if (values.JWT_SECRET?.trim()) expect((error as Error).message).not.toContain(values.JWT_SECRET);
+    const message = expectSecretFreeMessage(error, values);
+    if (TOO_SHORT.has(label)) expect(message).toContain(LENGTH_MESSAGE);
   });
 
   it.each(ACCEPTED)('uses %s exactly as given', async (_label, values, secret) => {

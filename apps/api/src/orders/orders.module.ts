@@ -33,6 +33,7 @@ import { canTransitionOrderStatus, OrderStatus } from '@oms/shared';
 import { PrismaService } from '../prisma/prisma.module';
 import { AuthUser, CurrentUser, JwtAuthGuard } from '../auth/auth.decorators';
 import { WarehousesService } from '../warehouses/warehouses.module';
+import { createWithOrderCode } from './order-code';
 import { lockOrder, moveOrderStock } from './order-stock';
 
 class CreateOrderItemDto {
@@ -284,79 +285,77 @@ export class OrdersController {
       : [];
     const locMap = new Map(locations.map((l) => [l.code, l.name]));
 
-    const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const suffix = Math.floor(1000 + Math.random() * 9000);
-    const orderCode = `OMS-${datePart}-${suffix}`;
-
-    return this.prisma.$transaction(async (tx) => {
-      const customer = await tx.customer.upsert({
-        where: {
-          organizationId_phone: {
+    return createWithOrderCode((orderCode) =>
+      this.prisma.$transaction(async (tx) => {
+        const customer = await tx.customer.upsert({
+          where: {
+            organizationId_phone: {
+              organizationId: user.organizationId,
+              phone: dto.recipientPhone.trim(),
+            },
+          },
+          update: {
+            fullName: dto.recipientName,
+            address: dto.shippingAddress,
+            provinceCode: dto.provinceCode,
+            districtCode: dto.districtCode,
+            wardCode: dto.wardCode,
+            totalOrders: { increment: 1 },
+          },
+          create: {
             organizationId: user.organizationId,
+            fullName: dto.recipientName,
             phone: dto.recipientPhone.trim(),
+            address: dto.shippingAddress,
+            provinceCode: dto.provinceCode,
+            districtCode: dto.districtCode,
+            wardCode: dto.wardCode,
+            totalOrders: 1,
           },
-        },
-        update: {
-          fullName: dto.recipientName,
-          address: dto.shippingAddress,
-          provinceCode: dto.provinceCode,
-          districtCode: dto.districtCode,
-          wardCode: dto.wardCode,
-          totalOrders: { increment: 1 },
-        },
-        create: {
-          organizationId: user.organizationId,
-          fullName: dto.recipientName,
-          phone: dto.recipientPhone.trim(),
-          address: dto.shippingAddress,
-          provinceCode: dto.provinceCode,
-          districtCode: dto.districtCode,
-          wardCode: dto.wardCode,
-          totalOrders: 1,
-        },
-      });
+        });
 
-      return tx.order.create({
-        data: {
-          organizationId: user.organizationId,
-          warehouseId: warehouse.id,
-          customerId: customer.id,
-          orderCode,
-          channel: dto.channel,
-          status: DbOrderStatus.NEW,
-          paymentMethod: dto.paymentMethod,
-          paymentStatus,
-          recipientName: dto.recipientName,
-          recipientPhone: dto.recipientPhone.trim(),
-          shippingAddress: dto.shippingAddress,
-          provinceCode: dto.provinceCode,
-          provinceName: dto.provinceCode ? locMap.get(dto.provinceCode) : undefined,
-          districtCode: dto.districtCode,
-          districtName: dto.districtCode ? locMap.get(dto.districtCode) : undefined,
-          wardCode: dto.wardCode,
-          wardName: dto.wardCode ? locMap.get(dto.wardCode) : undefined,
-          subtotalAmount,
-          shippingFee,
-          discountAmount,
-          totalAmount,
-          codAmount,
-          carrierCode: dto.carrierCode,
-          customerNote: dto.customerNote,
-          internalNote: dto.internalNote,
-          items: { create: itemCreates },
-          statusHistory: {
-            create: [
-              {
-                toState: DbOrderStatus.NEW,
-                note: `Created via ${dto.channel}`,
-                changedBy: user.email,
-              },
-            ],
+        return tx.order.create({
+          data: {
+            organizationId: user.organizationId,
+            warehouseId: warehouse.id,
+            customerId: customer.id,
+            orderCode,
+            channel: dto.channel,
+            status: DbOrderStatus.NEW,
+            paymentMethod: dto.paymentMethod,
+            paymentStatus,
+            recipientName: dto.recipientName,
+            recipientPhone: dto.recipientPhone.trim(),
+            shippingAddress: dto.shippingAddress,
+            provinceCode: dto.provinceCode,
+            provinceName: dto.provinceCode ? locMap.get(dto.provinceCode) : undefined,
+            districtCode: dto.districtCode,
+            districtName: dto.districtCode ? locMap.get(dto.districtCode) : undefined,
+            wardCode: dto.wardCode,
+            wardName: dto.wardCode ? locMap.get(dto.wardCode) : undefined,
+            subtotalAmount,
+            shippingFee,
+            discountAmount,
+            totalAmount,
+            codAmount,
+            carrierCode: dto.carrierCode,
+            customerNote: dto.customerNote,
+            internalNote: dto.internalNote,
+            items: { create: itemCreates },
+            statusHistory: {
+              create: [
+                {
+                  toState: DbOrderStatus.NEW,
+                  note: `Created via ${dto.channel}`,
+                  changedBy: user.email,
+                },
+              ],
+            },
           },
-        },
-        include: { items: true, customer: true },
-      });
-    });
+          include: { items: true, customer: true },
+        });
+      }),
+    );
   }
 
   @Patch(':id/status')
@@ -366,7 +365,7 @@ export class OrdersController {
     @Body() dto: TransitionOrderDto,
   ) {
     return this.prisma.$transaction(async (tx) => {
-      await lockOrder(tx, id);
+      await lockOrder(tx, id, user.organizationId);
       const order = await tx.order.findFirst({
         where: { id, organizationId: user.organizationId },
         include: { items: true },

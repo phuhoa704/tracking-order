@@ -14,13 +14,23 @@ Monorepo built with **Next.js 15** (App Router), **NestJS 11**, **Prisma + Postg
    pnpm install
    ```
 
-3. **Generate Prisma client, push schema, and seed Vietnam locations + demo data**
+3. **Generate Prisma client, apply migrations, and seed Vietnam locations + demo data**
    ```bash
    pnpm db:generate
-   pnpm db:push
+   pnpm db:deploy
    pnpm db:seed
    ```
-   `.env` must set `JWT_SECRET` (the API does not start without it, nor with the `.env.example` value once Shopee credentials are set). On an existing database, run `pnpm --filter @oms/database exec tsx prisma/check-unique-conflicts.ts` before `pnpm db:push` when the schema adds a unique key: it lists rows that would block it and changes nothing.
+   `.env` must set `JWT_SECRET` (the API does not start without it, nor, once Shopee credentials are set, with the `.env.example` value or a secret shorter than 32 characters).
+
+   **Existing database.** A database created earlier with `pnpm db:push` has no migration history. Mark it as being at the first migration once:
+   ```bash
+   pnpm db:diff       # continue only when it prints "No difference detected."
+   pnpm db:baseline   # once
+   pnpm db:status     # prints "Database schema is up to date!"
+   ```
+   The baseline only records `0_init` as applied in the `_prisma_migrations` table; it changes no table and no data. Read the text `pnpm db:diff` prints, not its exit code. When `pnpm db:diff` lists differences, first bring the database to the schema with `pnpm --filter @oms/database exec prisma db push`, run `pnpm db:diff` again, and baseline only once it prints "No difference detected.". If `prisma db push` warns "There might be data loss when applying the changes" and asks "Do you want to ignore the warning(s)?", answer no (it prints "Push cancelled." and changes nothing): resolve the differences it lists first, then run `pnpm db:diff` again. Never answer yes to that question on a database with data: the push then runs and the data is lost. Never use `--force-reset`, `--accept-data-loss` or `prisma migrate reset` on a database with data.
+
+   **Schema changes.** When a change adds a unique key, first run the unique-key check `pnpm --filter @oms/database exec tsx prisma/check-unique-conflicts.ts`: it lists rows that would block it and changes nothing. Then create the migration on the dev database with `pnpm --filter @oms/database exec prisma migrate dev --name <change>` (answer no if it offers to reset the database), commit `packages/database/prisma/migrations`, and update every other database with `pnpm db:deploy`.
    For a real organization without demo data, seed an empty database with `SEED_DEMO=false SEED_OWNER_EMAIL=you@example.com SEED_OWNER_PASSWORD='<at least 12 characters>' pnpm db:seed` (PowerShell: `$env:SEED_DEMO='false'; $env:SEED_OWNER_EMAIL='you@example.com'; $env:SEED_OWNER_PASSWORD='<at least 12 characters>'; pnpm db:seed`): only locations, the organization, your owner account and a default warehouse.
 
 4. **Run Frontend & Backend in dev mode**

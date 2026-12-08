@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { apiClient, getToken, setToken } from '@/lib/api';
 
+export const LOGIN_RATE_LIMITED = 'LOGIN_RATE_LIMITED';
+
 export function useAuth() {
   const [user, setUser] = useState<any>(null);
   const [organization, setOrganization] = useState<any>(null);
@@ -33,7 +35,15 @@ export function useAuth() {
     setAuthError('');
     setLoggingIn(true);
     try {
-      const { data } = await apiClient.post('/auth/login', { email, password });
+      const { data, status } = await apiClient.post(
+        '/auth/login',
+        { email, password },
+        { validateStatus: (s) => (s >= 200 && s < 300) || s === 429 },
+      );
+      if (status === 429) {
+        setAuthError(LOGIN_RATE_LIMITED);
+        return false;
+      }
       setToken(data.accessToken);
       setUser(data.user);
       setOrganization(data.organization);
