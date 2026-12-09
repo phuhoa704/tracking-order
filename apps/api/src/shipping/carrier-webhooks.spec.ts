@@ -281,3 +281,88 @@ describe('carrier webhooks naming no tracking number', () => {
     expectNotLogged(conn.secret);
   });
 });
+
+const statusFields: Record<string, (status: unknown) => Row> = {
+  ghn: (status) => ({ OrderCode: 'GHN-A1', Status: status }),
+  ghtk: (status) => ({ label_id: 'GHTK-A1', status_id: status }),
+  vtp: (status) => ({ DATA: { ORDER_NUMBER: 'VTP-A1', ORDER_STATUS: status } }),
+};
+
+const timeFields: Record<string, (time: unknown) => Row> = {
+  ghn: (time) => ({ OrderCode: 'GHN-A1', Status: 'picked', Time: time }),
+  ghtk: (time) => ({ label_id: 'GHTK-A1', status_id: 3, action_time: time }),
+  vtp: (time) => ({ DATA: { ORDER_NUMBER: 'VTP-A1', ORDER_STATUS: 105, ORDER_STATUSDATE: time } }),
+};
+
+describe('carrier webhooks with a status outside the carrier map', () => {
+  describe.each(routes)('on /webhooks/%s', (path, _carrier, conn) => {
+    it.each([
+      ['an unknown status', 'no-such-status'],
+      ['the constructor key', 'constructor'],
+      ['the __proto__ key', '__proto__'],
+      ['a status of the wrong type', { code: 1 }],
+    ])('answers ignored to %s and writes nothing', async (_label, status) => {
+      const res = await post(path, `?token=${conn.secret}`, statusFields[path](status));
+      expect(res.status).toBe(200);
+      expect(JSON.parse(res.text)).toEqual({ ok: true, ignored: true });
+      expectNothingApplied();
+    });
+
+    it('answers ignored to a missing status and writes nothing', async () => {
+      const res = await post(path, `?token=${conn.secret}`, statusFields[path](undefined));
+      expect(res.status).toBe(200);
+      expect(JSON.parse(res.text)).toEqual({ ok: true, ignored: true });
+      expectNothingApplied();
+    });
+
+    it('answers ignored to an unknown status of an unknown tracking number', async () => {
+      const body = JSON.parse(JSON.stringify(statusFields[path]('no-such-status')).replace(/-A1/g, '-UNKNOWN'));
+      const res = await post(path, `?token=${conn.secret}`, body);
+      expect(res.status).toBe(200);
+      expect(JSON.parse(res.text)).toEqual({ ok: true, ignored: true });
+      expectNothingApplied();
+    });
+  });
+});
+
+describe('carrier webhooks with a time that is no date', () => {
+  describe.each(routes)('on /webhooks/%s', (path, _carrier, conn) => {
+    it.each([
+      ['unparseable text', 'not a date'],
+      ['a date after 9999', '+010000-01-01T00:00:00.000Z'],
+      ['an object', { at: 1 }],
+    ])('applies the event at the receipt time when the time is %s', async (_label, time) => {
+      const before = Date.now();
+      const res = await post(path, `?token=${conn.secret}`, timeFields[path](time));
+      const after = Date.now();
+      expect(res.status).toBe(200);
+      expect(JSON.parse(res.text)).toEqual({ ok: true });
+      expect(db.tx.shipment.update).toHaveBeenCalledTimes(1);
+      const occurredAt = db.tx.shipment.update.mock.calls[0][0].data.events.create.occurredAt as Date;
+      expect(occurredAt).toBeInstanceOf(Date);
+      expect(occurredAt.getTime()).toBeGreaterThanOrEqual(before);
+      expect(occurredAt.getTime()).toBeLessThanOrEqual(after);
+    });
+  });
+});
+
+describe('carrier webhooks with control characters in the tracking number', () => {
+  it('answers 404 with a one-line message', async () => {
+    const res = await post('ghn', `?token=${GHN_A.secret}`, { OrderCode: 'GHN-\r\nX\u2028', Status: 'picked' });
+    expect(res.status).toBe(404);
+    const message = JSON.parse(res.text).message as string;
+    expect(message).toBe('Shipment GHN/GHN- X not found');
+    expect(message).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/);
+    expect(db.prisma.shipment.findUnique).toHaveBeenCalledWith({
+      where: { carrier_trackingNumber: { carrier: CarrierCode.GHN, trackingNumber: 'GHN- X' }, organizationId: ORG },
+    });
+    expect(db.tx.shipment.update).not.toHaveBeenCalled();
+  });
+
+  it('applies the event when the tracking number is the stored one wrapped in line breaks', async () => {
+    const res = await post('ghn', `?token=${GHN_A.secret}`, { OrderCode: '\nGHN-A1\r\n', Status: 'picked' });
+    expect(res.status).toBe(200);
+    expect(JSON.parse(res.text)).toEqual({ ok: true });
+    expect(db.tx.shipment.update.mock.calls[0][0].where).toEqual({ id: 'ship-ghn-a' });
+  });
+});
