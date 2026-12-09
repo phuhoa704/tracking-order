@@ -39,7 +39,8 @@
     "signingIn": "Signing in...",
     "signIn": "Sign In",
     "demoAccount": "Demo account:",
-    "tooManyAttempts": "Too many sign-in attempts. Try again later."
+    "tooManyAttempts": "Too many sign-in attempts. Try again later.",
+    "signInUnavailable": "Sign-in is temporarily unavailable. Try again later."
   },
   "kpi": {
     "activeOrders": "Active Orders",
