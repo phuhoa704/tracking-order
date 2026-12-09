@@ -193,7 +193,17 @@
     "delivered": "Delivered",
     "failed": "Failed",
     "restockReturn": "Restock Return",
-    "noShipments": "No shipments created yet. Select an order above and click \"Create Waybill(s)\"."
+    "noShipments": "No shipments created yet. Select an order above and click \"Create Waybill(s)\".",
+    "webhookUrlLabel": "Webhook URL",
+    "webhookNotSet": "Not set: this carrier cannot report tracking yet",
+    "webhookSetAt": "Set {time}",
+    "makeWebhookUrl": "Make webhook URL",
+    "replaceWebhookUrl": "Replace webhook URL",
+    "webhookUrlOnce": "Shown only once. Copy it now and register it in the {carrier} portal.",
+    "copy": "Copy",
+    "webhookUrlMade": "{carrier} webhook URL made. Copy it now: it is shown only once.",
+    "webhookUrlCopied": "Webhook URL copied",
+    "webhookCopyFailed": "Could not copy. Select the URL and copy it by hand."
   },
   "cod": {
     "pendingCod": "Pending COD",
@@ -286,6 +296,10 @@
     "settleCodTitle": "Confirm & Settle COD Batch?",
     "settleCodDesc": "Batch {ref} with actual COD of {amount} will be finalized and all matched orders will be marked as COD settled.",
     "removeItemTitle": "Remove Order Item?",
-    "removeItemDesc": "Are you sure you want to remove this product line from the draft order?"
+    "removeItemDesc": "Are you sure you want to remove this product line from the draft order?",
+    "makeWebhookTitle": "Make {carrier} webhook URL?",
+    "makeWebhookDesc": "OMS makes a secret webhook URL for {carrier} and shows it only once. Register it in the {carrier} portal so tracking updates reach OMS.",
+    "replaceWebhookTitle": "Replace {carrier} webhook URL?",
+    "replaceWebhookDesc": "The current {carrier} webhook URL stops working at once: {carrier} tracking updates are refused until you register the new URL in the {carrier} portal."
   }
 }
