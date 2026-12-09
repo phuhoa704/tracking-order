@@ -87,6 +87,30 @@ export function useShipping(onDataChanged: () => void, onToast: (msg: string) =>
     [loadShipping, onDataChanged, onToast],
   );
 
+  const makeWebhookUrl = useCallback(
+    async (connectionId: string): Promise<string | null> => {
+      setBusy(`${connectionId}:webhook`);
+      try {
+        const { data } = await apiClient.post<{
+          id: string;
+          carrier: string;
+          webhookPath: string;
+          webhookSecretSetAt: string;
+        }>(`/shipping/carriers/${connectionId}/webhook-secret`);
+        setCarriers((prev) =>
+          prev.map((c) => (c.id === connectionId ? { ...c, webhookSecretSetAt: data.webhookSecretSetAt } : c)),
+        );
+        return `${window.location.origin}${apiClient.defaults.baseURL ?? ''}${data.webhookPath}`;
+      } catch (err: any) {
+        onToast(err.message || 'Failed to make the webhook URL');
+        return null;
+      } finally {
+        setBusy(null);
+      }
+    },
+    [onToast],
+  );
+
   return {
     carriers,
     shipments,
@@ -97,5 +121,6 @@ export function useShipping(onDataChanged: () => void, onToast: (msg: string) =>
     estimateFee,
     createBulkWaybills,
     simulateTracking,
+    makeWebhookUrl,
   };
 }
