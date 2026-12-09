@@ -39,7 +39,8 @@
     "signingIn": "Đang đăng nhập...",
     "signIn": "Đăng nhập",
     "demoAccount": "Tài khoản demo:",
-    "tooManyAttempts": "Quá nhiều lần thử đăng nhập. Vui lòng thử lại sau."
+    "tooManyAttempts": "Quá nhiều lần thử đăng nhập. Vui lòng thử lại sau.",
+    "signInUnavailable": "Đăng nhập tạm thời không khả dụng. Vui lòng thử lại sau."
   },
   "kpi": {
     "activeOrders": "Đơn hàng hoạt động",

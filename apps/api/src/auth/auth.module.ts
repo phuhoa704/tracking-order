@@ -1,3 +1,4 @@
+import { randomBytes } from 'crypto';
 import {
   BadRequestException,
   Body,
@@ -22,6 +23,9 @@ import { PrismaService } from '../prisma/prisma.module';
 import { AuthUser, CurrentUser, JwtAuthGuard } from './auth.decorators';
 import { JwtStrategy, resolveJwtSecret } from './jwt.strategy';
 import { LoginThrottleService } from './login-throttle';
+
+export const PASSWORD_HASH_COST = 10;
+export const DUMMY_PASSWORD_HASH = bcrypt.hashSync(randomBytes(32).toString('base64url'), PASSWORD_HASH_COST);
 
 class LoginDto {
   @IsEmail()
@@ -108,7 +112,7 @@ export class AuthController {
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/(^-|-$)/g, '');
     const slug = `${slugBase || 'shop'}-${Date.now().toString(36)}`;
-    const passwordHash = await bcrypt.hash(dto.password, 10);
+    const passwordHash = await bcrypt.hash(dto.password, PASSWORD_HASH_COST);
 
     const result = await this.prisma.$transaction(async (tx) => {
       const org = await tx.organization.create({
@@ -160,7 +164,7 @@ export class AuthController {
   }
 
   @Post('login')
-  async login(@Body() dto: LoginDto, @Ip() ip: string) {
+  async login(@Body() dto: LoginDto, @Ip() ip: string | undefined) {
     await this.loginThrottle.checkIp(ip);
     await this.loginThrottle.checkEmail(dto.email);
 
@@ -169,12 +173,8 @@ export class AuthController {
       include: { memberships: { include: { organization: true }, take: 1 } },
     });
 
-    if (!user || !user.isActive) {
-      throw new UnauthorizedException('Invalid email or password');
-    }
-
-    const valid = await bcrypt.compare(dto.password, user.passwordHash);
-    if (!valid) {
+    const valid = await bcrypt.compare(dto.password, user?.isActive ? user.passwordHash : DUMMY_PASSWORD_HASH);
+    if (!user || !user.isActive || !valid) {
       throw new UnauthorizedException('Invalid email or password');
     }
 
@@ -250,7 +250,7 @@ export class AuthController {
       throw new BadRequestException('Current password is incorrect');
     }
 
-    const passwordHash = await bcrypt.hash(dto.newPassword, 10);
+    const passwordHash = await bcrypt.hash(dto.newPassword, PASSWORD_HASH_COST);
     await this.prisma.user.update({
       where: { id: currentUser.userId },
       data: { passwordHash },

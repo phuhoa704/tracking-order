@@ -1,10 +1,12 @@
 import { createHash } from 'crypto';
-import { HttpException, HttpStatus, Injectable } from '@nestjs/common';
+import { HttpException, HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 import { CHANNEL_SYNC_QUEUE } from '../channels/channel-sync.service';
 
 export const LOGIN_THROTTLED_MESSAGE = 'Too many sign-in attempts. Try again later.';
+export const LOGIN_UNAVAILABLE_MESSAGE = 'Sign-in is temporarily unavailable. Try again later.';
+export const LOGIN_THROTTLE_REDIS_TIME_LIMIT_MS = 2000;
 
 const IP_KEY_PREFIX = 'auth:login:ip:';
 const EMAIL_KEY_PREFIX = 'auth:login:email:';
@@ -37,11 +39,22 @@ function emailKey(email: string): string {
   return `${EMAIL_KEY_PREFIX}${digest}`;
 }
 
+class StoreTimedOut extends Error {}
+
+function failureReason(err: unknown): string {
+  if (err instanceof StoreTimedOut) return 'timed out';
+  if (err instanceof Error) return err.name || 'Error';
+  return 'UnknownError';
+}
+
 @Injectable()
 export class LoginThrottleService {
+  private readonly logger = new Logger(LoginThrottleService.name);
+
   constructor(@InjectQueue(CHANNEL_SYNC_QUEUE) private readonly queue: Queue) {}
 
-  async checkIp(ip: string): Promise<void> {
+  async checkIp(ip: string | undefined): Promise<void> {
+    if (!ip) throw this.throttled();
     const count = await this.count(`${IP_KEY_PREFIX}${ip}`, IP_WINDOW_SECONDS, 1);
     if (count > IP_MAX_REQUESTS) throw this.throttled();
   }
@@ -52,12 +65,28 @@ export class LoginThrottleService {
   }
 
   async clearEmail(email: string): Promise<void> {
-    await (await this.store()).del(emailKey(email));
+    await this.withStore((store) => store.del(emailKey(email)));
   }
 
   private async count(key: string, ttlSeconds: number, extendAt: number): Promise<number> {
-    const result = await (await this.store()).eval(COUNT_SCRIPT, 1, key, ttlSeconds, extendAt);
+    const result = await this.withStore((store) => store.eval(COUNT_SCRIPT, 1, key, ttlSeconds, extendAt));
     return Number(result);
+  }
+
+  // BullMQ sets maxRetriesPerRequest: null, so with Redis down both queue.client and every command wait forever.
+  private async withStore<T>(use: (store: ThrottleStore) => Promise<T>): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    const timeLimit = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new StoreTimedOut()), LOGIN_THROTTLE_REDIS_TIME_LIMIT_MS);
+    });
+    try {
+      return await Promise.race([(async () => use(await this.store()))(), timeLimit]);
+    } catch (err) {
+      this.logger.warn(`Sign-in throttle store unavailable: ${failureReason(err)}`);
+      throw new HttpException(LOGIN_UNAVAILABLE_MESSAGE, HttpStatus.SERVICE_UNAVAILABLE);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private throttled(): HttpException {
