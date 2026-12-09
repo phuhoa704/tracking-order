@@ -74,7 +74,7 @@ function connectionRow(overrides: Row = {}): Row {
       {
         id: 'listing-a',
         externalSku: 'TEE-1',
-        variant: { id: 'v-own', sku: 'TEE-1', name: 'Tee', product: { name: 'Shirt' } },
+        variant: { id: 'v-own', sku: 'TEE-1', name: 'Tee', product: { name: 'Shirt', organizationId: ORG } },
       },
     ],
     ...overrides,
@@ -226,7 +226,7 @@ describe('channel endpoints', () => {
         ...CONNECTION_PUBLIC_SELECT,
         _count: { select: { listings: true } },
         listings: {
-          include: { variant: { include: { product: { select: { name: true } } } } },
+          include: { variant: { include: { product: { select: { name: true, organizationId: true } } } } },
           orderBy: { createdAt: 'desc' },
         },
         syncJobLogs: {
@@ -254,6 +254,54 @@ describe('channel endpoints', () => {
         _count: { listings: 1 },
         listings: [expect.objectContaining({ variant: expect.objectContaining({ product: { name: 'Shirt' } }) })],
       });
+      for (const item of [conn, refreshed]) {
+        for (const listing of item.listings) expect(listing.variant.product).not.toHaveProperty('organizationId');
+      }
+    });
+
+    it('answers a listing whose variant belongs to another organization without that variant or product', async () => {
+      prisma.channelConnection.findMany.mockImplementationOnce(async (args: Row) => [
+        applySelect(
+          connectionRow({
+            _count: { listings: 2 },
+            listings: [
+              {
+                id: 'listing-own',
+                externalSku: 'TEE-1',
+                externalItemId: 'item-own',
+                variant: { id: 'v-own', sku: 'TEE-1', name: 'Tee', costPrice: 1000, product: { name: 'Shirt', organizationId: ORG } },
+              },
+              {
+                id: 'listing-foreign',
+                externalSku: 'STALE-1',
+                externalItemId: 'item-foreign',
+                variant: {
+                  id: 'v-foreign',
+                  sku: 'OTHER-1',
+                  name: 'Other',
+                  costPrice: 50000,
+                  product: { name: 'Foreign Product', organizationId: OTHER_ORG },
+                },
+              },
+            ],
+          }),
+          args.select,
+        ),
+      ]);
+      const res = await call('GET', '/channels');
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      const [conn] = JSON.parse(text);
+
+      expect(conn._count).toEqual({ listings: 2 });
+      expect(conn.listings).toHaveLength(2);
+      const [own, foreign] = conn.listings;
+      expect(own.id).toBe('listing-own');
+      expect(own.variant.product).toEqual({ name: 'Shirt' });
+      expect(own.variant.sku).toBe('TEE-1');
+      expect(foreign).toEqual({ id: 'listing-foreign', externalSku: 'STALE-1', externalItemId: 'item-foreign', variant: null });
+      for (const leaked of ['Foreign Product', 'OTHER-1', '50000', OTHER_ORG]) expect(text).not.toContain(leaked);
+      for (const key of [...TOKEN_KEYS, 'syncJobLogs', 'payload']) expect(conn).not.toHaveProperty(key);
     });
 
     it('connects a shop and answers the public fields only', async () => {

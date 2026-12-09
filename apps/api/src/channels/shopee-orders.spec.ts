@@ -252,11 +252,19 @@ describe('Shopee order fetch', () => {
     expect(JSON.stringify(result)).not.toMatch(/TEE-BLK-M|289000|SPX|Nguyễn|Phường/);
   });
 
+  it.each(['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf'])(
+    'does not map the object key %s as an order status',
+    (key) => {
+      expect(normalizeShopeeOrder(detailOf('S', { order_status: key }))).toEqual({ skip: 'order status not mapped' });
+    },
+  );
+
   it.each([
-    ['no order number', { order_sn: '' }],
-    ['an unmapped status', { order_status: 'MYSTERY' }],
-    ['no item rows', { item_list: [] }],
-  ])('leaves out an order with %s and warns without buyer data', async (_label, extra) => {
+    ['no order number', { order_sn: '' }, 'no order number'],
+    ['an unmapped status', { order_status: 'MYSTERY' }, 'order status not mapped'],
+    ['an object key as status', { order_status: 'constructor' }, 'order status not mapped'],
+    ['no item rows', { item_list: [] }, 'no item rows'],
+  ])('leaves out an order with %s and warns without buyer data', async (_label, extra, reason) => {
     pages[`${NOW_S - 15 * DAY}|`] = { sns: ['GOOD', 'BAD', 'GONE'] };
     details = (sns) =>
       sns.filter((sn) => sn !== 'GONE').map((sn) => (sn === 'BAD' ? detailOf(sn, extra) : detailOf(sn)));
@@ -266,6 +274,7 @@ describe('Shopee order fetch', () => {
     const warnings = warn.mock.calls.map((c) => String(c[0]));
     expect(warnings.length).toBeGreaterThanOrEqual(2);
     expect(warnings.some((w) => w.includes('GONE'))).toBe(true);
+    expect(warnings.some((w) => w.endsWith(`: ${reason}`))).toBe(true);
     const logged = [...warnings, ...log.mock.calls.map((c) => String(c[0]))].join('\n');
     for (const secret of [TOKEN, PARTNER_KEY, BUYER.name, BUYER.phone, BUYER.full_address]) {
       expect(logged).not.toContain(secret);
