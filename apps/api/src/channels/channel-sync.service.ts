@@ -21,6 +21,7 @@ import {
   StockPushFailure,
 } from './adapters/channel-adapter.interface';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
+import { oneLine } from './adapters/shopee-values';
 import { TikTokShopAdapter } from './adapters/tiktok.adapter';
 import { LazadaAdapter } from './adapters/lazada.adapter';
 
@@ -59,14 +60,16 @@ const MESSAGE_SAFE_ERRORS = new Set(['Error', 'ShopeeApiError', 'UnrecoverableEr
 export function safeErrorText(err: unknown): string {
   if (!(err instanceof Error)) return 'Unknown error';
   if (MESSAGE_SAFE_ERRORS.has(err.name)) {
-    const message = err.message.replace(/[\r\n]+/g, ' ').trim();
+    const message = oneLine(err.message);
     return message ? message.slice(0, ERROR_TEXT_MAX) : 'Unknown error';
   }
   if (err.name.startsWith('PrismaClient')) {
-    const code = (err as { code?: unknown }).code;
-    return typeof code === 'string' && code ? `Database error ${err.name} ${code}` : `Database error ${err.name}`;
+    const name = oneLine(err.name);
+    const rawCode = (err as { code?: unknown }).code;
+    const code = typeof rawCode === 'string' ? oneLine(rawCode) : '';
+    return code ? `Database error ${name} ${code}` : `Database error ${name}`;
   }
-  return err.name || 'Unknown error';
+  return oneLine(err.name) || 'Unknown error';
 }
 
 // BullMQ keeps a thrown error's message and stack in Redis, so jobs hand it only the safe text.

@@ -174,7 +174,8 @@ export function normalizeShopeeOrder(
 ): { order: NormalizedExternalOrder } | { skip: string } {
   const orderSn = text(detail?.order_sn);
   if (!orderSn) return { skip: 'no order number' };
-  const status = SHOPEE_ORDER_STATUS[text(detail.order_status)];
+  const code = text(detail.order_status);
+  const status = Object.hasOwn(SHOPEE_ORDER_STATUS, code) ? SHOPEE_ORDER_STATUS[code] : undefined;
   if (!status) return { skip: 'order status not mapped' };
   const rows = Array.isArray(detail.item_list) ? detail.item_list : [];
   if (rows.length === 0) return { skip: 'no item rows' };
