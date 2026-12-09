@@ -45,11 +45,18 @@ const VN_LOCATIONS = [
   { code: '20263', name: 'Phường An Hải Bắc', type: 'WARD', parentCode: '493', ghnId: null, ghtkName: 'Phường An Hải Bắc' },
 ];
 
+export class SeedRefusal extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SeedRefusal';
+  }
+}
+
 export function parseSeedDemo(value: string | undefined): boolean {
   const normalized = (value ?? '').trim().toLowerCase();
   if (normalized === '' || normalized === 'true') return true;
   if (normalized === 'false') return false;
-  throw new Error('SEED_DEMO must be true or false');
+  throw new SeedRefusal('SEED_DEMO must be true or false');
 }
 
 export type SeedOwner = { email: string; password: string };
@@ -63,7 +70,7 @@ export function parseSeedOwner(env: { SEED_OWNER_EMAIL?: string; SEED_OWNER_PASS
   const rawEmail = env.SEED_OWNER_EMAIL ?? '';
   const password = env.SEED_OWNER_PASSWORD ?? '';
   if (rawEmail.trim() === '' || password.trim() === '') {
-    throw new Error('SEED_OWNER_EMAIL and SEED_OWNER_PASSWORD are required when SEED_DEMO=false');
+    throw new SeedRefusal('SEED_OWNER_EMAIL and SEED_OWNER_PASSWORD are required when SEED_DEMO=false');
   }
 
   const email = rawEmail.trim().toLowerCase();
@@ -77,12 +84,12 @@ export function parseSeedOwner(env: { SEED_OWNER_EMAIL?: string; SEED_OWNER_PASS
     !domain.startsWith('.') &&
     !domain.endsWith('.');
   if (!validEmail || email === DEMO_EMAIL) {
-    throw new Error('SEED_OWNER_EMAIL must be an email address other than admin@oms.vn');
+    throw new SeedRefusal('SEED_OWNER_EMAIL must be an email address other than admin@oms.vn');
   }
 
   const lowered = password.toLowerCase();
   if (password.length < 12 || lowered === DEMO_PASSWORD.toLowerCase() || lowered === email) {
-    throw new Error(
+    throw new SeedRefusal(
       'SEED_OWNER_PASSWORD must be at least 12 characters and differ from the demo password and the owner email',
     );
   }
@@ -146,11 +153,11 @@ function upsertDefaultWarehouse(prisma: PrismaClient, organizationId: string) {
 async function seedClean(prisma: PrismaClient, owner: SeedOwner): Promise<void> {
   const existingUser = await prisma.user.findUnique({ where: { email: owner.email } });
   if (existingUser) {
-    throw new Error('SEED_OWNER_EMAIL already belongs to an account; the clean seed never changes an existing account');
+    throw new SeedRefusal('SEED_OWNER_EMAIL already belongs to an account; the clean seed never changes an existing account');
   }
   const existingOrg = await prisma.organization.findUnique({ where: { slug: ORG_SLUG } });
   if (existingOrg) {
-    throw new Error('Organization saigon-commerce already exists; the clean seed needs an empty database');
+    throw new SeedRefusal('Organization saigon-commerce already exists; the clean seed needs an empty database');
   }
 
   await seedLocations(prisma);
@@ -553,10 +560,11 @@ export async function seed(prisma: PrismaClient, opts: SeedOptions): Promise<voi
   console.log('Seed completed! Demo login: admin@oms.vn / Admin123!');
 }
 
-// Prisma messages quote query arguments and the connection target, so only the error name and code are printed.
+// Only the seed's own refusals print their message: database, driver and library messages quote query
+// arguments and the connection target, so for those only the error name and code are printed.
 export function seedFailureText(err: unknown): string {
+  if (err instanceof SeedRefusal) return err.message;
   if (!(err instanceof Error)) return 'Seed failed';
-  if (err.name === 'Error') return err.message;
   if (err.name.startsWith('PrismaClient')) {
     const code = (err as { code?: unknown }).code;
     return typeof code === 'string' && code !== '' ? `Seed failed: ${err.name} ${code}` : `Seed failed: ${err.name}`;
@@ -570,7 +578,7 @@ async function main(): Promise<void> {
     const demo = parseSeedDemo(process.env.SEED_DEMO);
     opts = demo ? { demo: true } : { demo: false, owner: parseSeedOwner(process.env) };
   } catch (e) {
-    console.error((e as Error).message);
+    console.error(seedFailureText(e));
     process.exit(1);
   }
 

@@ -1,10 +1,18 @@
 import 'reflect-metadata';
 import { createHash } from 'crypto';
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
 import { ConfigService } from '@nestjs/config';
 import { Logger } from '@nestjs/common';
 import { Queue, UnrecoverableError } from 'bullmq';
 import { ConnectionStatus, OrderStatus, PaymentMethod, Prisma, SalesChannel } from '@oms/database';
-import { seedFailureText } from '../../../../packages/database/prisma/seed';
+import {
+  SeedRefusal,
+  parseSeedDemo,
+  parseSeedOwner,
+  seed,
+  seedFailureText,
+} from '../../../../packages/database/prisma/seed';
 import { PrismaService } from '../prisma/prisma.module';
 import { ShopeeApiError, ShopeeClient } from './adapters/shopee-client';
 import { ShopeeOrderDetail, fetchShopeeOrders, normalizeShopeeOrder } from './adapters/shopee-orders';
@@ -593,9 +601,96 @@ describe('seed failure output', () => {
     expect(seedFailureText(err)).toBe('Seed failed: PrismaClientInitializationError');
   });
 
-  it('prints other error types by name, plain errors unchanged and non-errors generically', () => {
+  it('prints other error types, plain errors included, by name and non-errors generically', () => {
     expect(seedFailureText(new TypeError('secret detail'))).toBe('Seed failed: TypeError');
-    expect(seedFailureText(new Error('SEED_OWNER_EMAIL is required'))).toBe('SEED_OWNER_EMAIL is required');
+    expect(seedFailureText(new Error('SEED_OWNER_EMAIL is required'))).toBe('Seed failed: Error');
     expect(seedFailureText('owner@example.com')).toBe('Seed failed');
+  });
+
+  it('never prints the message of a plain error it did not write', () => {
+    const line = seedFailureText(new Error('connect ECONNREFUSED db.internal:5432 owner@example.com'));
+
+    expect(line).toBe('Seed failed: Error');
+    expect(line).not.toContain('db.internal');
+    expect(line).not.toContain('owner@example.com');
+  });
+
+  it('prints by name an error that only carries the refusal name', () => {
+    const err = Object.assign(new Error('owner@example.com'), { name: 'SeedRefusal' });
+
+    expect(seedFailureText(err)).toBe('Seed failed: SeedRefusal');
+  });
+
+  const OWNER = { email: 'owner@example.com', password: 'a-long-owner-password' };
+
+  function refusalOf(fn: () => unknown): unknown {
+    try {
+      fn();
+    } catch (err) {
+      return err;
+    }
+    throw new Error('expected a refusal');
+  }
+
+  it.each<[string, () => unknown, string]>([
+    ['an unknown SEED_DEMO', () => parseSeedDemo('flase'), 'SEED_DEMO must be true or false'],
+    [
+      'missing owner options',
+      () => parseSeedOwner({}),
+      'SEED_OWNER_EMAIL and SEED_OWNER_PASSWORD are required when SEED_DEMO=false',
+    ],
+    [
+      'the demo email as owner',
+      () => parseSeedOwner({ SEED_OWNER_EMAIL: 'admin@oms.vn', SEED_OWNER_PASSWORD: OWNER.password }),
+      'SEED_OWNER_EMAIL must be an email address other than admin@oms.vn',
+    ],
+    [
+      'a short owner password',
+      () => parseSeedOwner({ SEED_OWNER_EMAIL: OWNER.email, SEED_OWNER_PASSWORD: 'elevenchars' }),
+      'SEED_OWNER_PASSWORD must be at least 12 characters and differ from the demo password and the owner email',
+    ],
+  ])('refuses %s with its own message and prints it unchanged', (_name, fn, message) => {
+    const err = refusalOf(fn);
+
+    expect(err).toBeInstanceOf(SeedRefusal);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe(message);
+    expect(seedFailureText(err)).toBe(message);
+  });
+
+  it.each<[string, Row | null, Row | null, string]>([
+    [
+      'an existing account with the owner email',
+      { id: 'user-1' },
+      null,
+      'SEED_OWNER_EMAIL already belongs to an account; the clean seed never changes an existing account',
+    ],
+    [
+      'an existing organization',
+      null,
+      { id: 'org-1' },
+      'Organization saigon-commerce already exists; the clean seed needs an empty database',
+    ],
+  ])('refuses a clean seed over %s with its own message before any write', async (_name, user, org, message) => {
+    const prisma = {
+      user: { findUnique: jest.fn(async () => user) },
+      organization: { findUnique: jest.fn(async () => org) },
+    };
+
+    const err = await seed(prisma as any, { demo: false, owner: OWNER }).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(SeedRefusal);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe(message);
+    expect(seedFailureText(err)).toBe(message);
+  });
+
+  it('throws only its own refusals and prints every failure through the failure text', () => {
+    const source = readFileSync(resolve(__dirname, '../../../../packages/database/prisma/seed.ts'), 'utf8');
+    const errorCalls = source.match(/console\.error\([^\n]*/g) ?? [];
+
+    expect(source).not.toContain('new Error(');
+    expect(errorCalls.length).toBeGreaterThan(0);
+    for (const call of errorCalls) expect(call.startsWith('console.error(seedFailureText(')).toBe(true);
   });
 });

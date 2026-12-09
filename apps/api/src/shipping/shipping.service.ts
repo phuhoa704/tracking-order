@@ -1,6 +1,8 @@
 import {
   BadRequestException,
+  HttpException,
   Injectable,
+  Logger,
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -16,8 +18,26 @@ import { hashWebhookSecret, isWebhookSecret } from './carrier-webhook-secret';
 
 const WAYBILL_STATUSES = new Set<OrderStatus>([OrderStatus.NEW, OrderStatus.CONFIRMED, OrderStatus.PACKING]);
 
+// Prisma messages quote query arguments such as the recipient phone and address, and a carrier error may quote
+// a token or the carrier's answer, so only OMS's own refusals reach the waybill result.
+export function waybillErrorText(err: unknown): string {
+  return err instanceof HttpException ? err.message : 'Failed to create waybill';
+}
+
+export function waybillFailureName(err: unknown): string {
+  if (!(err instanceof Error)) return 'UnknownError';
+  const name = err.name || 'Error';
+  if (name.startsWith('PrismaClient')) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === 'string' && code !== '') return `${name} ${code}`;
+  }
+  return name;
+}
+
 @Injectable()
 export class ShippingService {
+  private readonly logger = new Logger(ShippingService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly crypto: CryptoService,
@@ -94,6 +114,7 @@ export class ShippingService {
     const results: { orderId: string; orderCode: string; trackingNumber?: string; error?: string }[] = [];
 
     for (const orderId of orderIds) {
+      let orderCode = 'N/A';
       try {
         const order = await this.prisma.order.findFirst({
           where: { id: orderId, organizationId },
@@ -103,6 +124,7 @@ export class ShippingService {
           results.push({ orderId, orderCode: 'N/A', error: 'Order not found' });
           continue;
         }
+        orderCode = order.orderCode;
         if (order.trackingNumber) {
           results.push({
             orderId: order.id,
@@ -218,8 +240,11 @@ export class ShippingService {
           orderCode: order.orderCode,
           trackingNumber: waybill.trackingNumber,
         });
-      } catch (err: any) {
-        results.push({ orderId, orderCode: orderId, error: err.message || 'Failed to create waybill' });
+      } catch (err: unknown) {
+        if (!(err instanceof HttpException)) {
+          this.logger.warn(`Waybill for ${orderCode} failed: ${waybillFailureName(err)}`);
+        }
+        results.push({ orderId, orderCode, error: waybillErrorText(err) });
       }
     }
 
