@@ -10,11 +10,27 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { IsArray, IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
-import { CarrierCode, ConnectionStatus, ShipmentStatus } from '@oms/database';
+import { CarrierCode, ConnectionStatus, Prisma, Role, ShipmentStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { AuthUser, CurrentUser, JwtAuthGuard } from '../auth/auth.decorators';
+import { Roles, RolesGuard } from '../auth/roles.guard';
 import { CryptoService } from '../channels/crypto.service';
 import { ShippingService } from './shipping.service';
+import { createWebhookSecret, webhookPath } from './carrier-webhook-secret';
+
+export const CARRIER_MANAGER_ROLES: Role[] = [Role.OWNER, Role.MANAGER];
+
+export const CARRIER_PUBLIC_SELECT = {
+  id: true,
+  carrier: true,
+  accountName: true,
+  shopId: true,
+  isSandbox: true,
+  status: true,
+  webhookSecretSetAt: true,
+  createdAt: true,
+  updatedAt: true,
+} satisfies Prisma.CarrierConnectionSelect;
 
 class ConnectCarrierDto {
   @IsEnum(CarrierCode)
@@ -53,7 +69,7 @@ class SimulateTrackingDto {
 
 @ApiTags('Shipping & 3PL Fulfillment')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('shipping')
 export class ShippingController {
   constructor(
@@ -66,11 +82,13 @@ export class ShippingController {
   listCarriers(@CurrentUser() user: AuthUser) {
     return this.prisma.carrierConnection.findMany({
       where: { organizationId: user.organizationId },
+      select: CARRIER_PUBLIC_SELECT,
       orderBy: { carrier: 'asc' },
     });
   }
 
   @Post('carriers/connect')
+  @Roles(CARRIER_MANAGER_ROLES)
   connectCarrier(@CurrentUser() user: AuthUser, @Body() dto: ConnectCarrierDto) {
     return this.prisma.carrierConnection.upsert({
       where: {
@@ -91,7 +109,31 @@ export class ShippingController {
         isSandbox: !dto.apiToken,
         status: ConnectionStatus.CONNECTED,
       },
+      select: CARRIER_PUBLIC_SELECT,
     });
+  }
+
+  @Post('carriers/:id/webhook-secret')
+  @Roles(CARRIER_MANAGER_ROLES)
+  async createCarrierWebhookSecret(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    const connection = await this.prisma.carrierConnection.findFirst({
+      where: { id, organizationId: user.organizationId },
+      select: { id: true },
+    });
+    if (!connection) throw new BadRequestException('Carrier connection not found');
+
+    const { secret, hash } = createWebhookSecret();
+    const updated = await this.prisma.carrierConnection.update({
+      where: { id: connection.id },
+      data: { webhookSecretHash: hash, webhookSecretSetAt: new Date() },
+      select: { id: true, carrier: true, webhookSecretSetAt: true },
+    });
+    return {
+      id: updated.id,
+      carrier: updated.carrier,
+      webhookPath: webhookPath(updated.carrier, secret),
+      webhookSecretSetAt: updated.webhookSecretSetAt,
+    };
   }
 
   @Get('estimate/:orderId')
