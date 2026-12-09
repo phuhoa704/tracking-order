@@ -20,7 +20,7 @@ Monorepo built with **Next.js 15** (App Router), **NestJS 11**, **Prisma + Postg
    pnpm db:deploy
    pnpm db:seed
    ```
-   `.env` must set `JWT_SECRET` (the API does not start without it, nor, once Shopee credentials are set, with the `.env.example` value or a secret shorter than 32 characters).
+   `.env` must set `JWT_SECRET` (the API does not start without it, nor, with `NODE_ENV=production` or once Shopee credentials are set, with the `.env.example` value or a secret shorter than 32 characters).
 
    **Existing database.** A database created earlier with `pnpm db:push` has no migration history. Mark it as being at the first migration once:
    ```bash
