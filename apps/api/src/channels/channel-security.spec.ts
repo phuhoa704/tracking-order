@@ -480,6 +480,11 @@ describe('JWT secret', () => {
   const LENGTH_MESSAGE = 'JWT_SECRET must be at least 32 characters when Shopee credentials are set';
   const SHORT_LABEL = '31 characters with a Shopee partner id';
   const PADDED_SHORT_LABEL = '31 characters padded with spaces to 40 and a Shopee partner key';
+  const PRODUCTION_SHOPEE_SHORT_LABEL = '31 characters in production with a Shopee partner id';
+  const PRODUCTION_LENGTH_MESSAGE = 'JWT_SECRET must be at least 32 characters when NODE_ENV=production';
+  const PRODUCTION_SHORT_LABEL = '16 characters in production without Shopee credentials';
+  const PRODUCTION_PADDED_SHORT_LABEL = '31 characters padded with spaces to 40 in production without Shopee credentials';
+  const PRODUCTION_SPACED_SHORT_LABEL = '16 characters with NODE_ENV " Production " without Shopee credentials';
   const REFUSED: [string, Record<string, string | undefined>][] = [
     ['unset', {}],
     ['empty', { JWT_SECRET: '' }],
@@ -495,8 +500,27 @@ describe('JWT secret', () => {
     ],
     [SHORT_LABEL, { JWT_SECRET: SECRET_31, SHOPEE_PARTNER_ID: '123' }],
     [PADDED_SHORT_LABEL, { JWT_SECRET: `${' '.repeat(4)}${SECRET_31}${' '.repeat(5)}`, SHOPEE_PARTNER_KEY: 'k' }],
+    [PRODUCTION_SHOPEE_SHORT_LABEL, { JWT_SECRET: SECRET_31, SHOPEE_PARTNER_ID: '123', NODE_ENV: 'production' }],
+    [PRODUCTION_SHORT_LABEL, { JWT_SECRET: SECRET_16, NODE_ENV: 'production' }],
+    [
+      PRODUCTION_PADDED_SHORT_LABEL,
+      { JWT_SECRET: `${' '.repeat(4)}${SECRET_31}${' '.repeat(5)}`, NODE_ENV: 'production', SHOPEE_PARTNER_ID: ' ' },
+    ],
+    [PRODUCTION_SPACED_SHORT_LABEL, { JWT_SECRET: SECRET_16, NODE_ENV: ' Production ' }],
+    ['the example value in production without Shopee credentials', { JWT_SECRET: EXAMPLE_SECRET, NODE_ENV: 'production' }],
+    [
+      'the example value with surrounding spaces in production without Shopee credentials',
+      { JWT_SECRET: `  ${EXAMPLE_SECRET}  `, NODE_ENV: 'production' },
+    ],
+    ['blank in production', { JWT_SECRET: '   ', NODE_ENV: 'production' }],
+    ['the former built-in default in production', { JWT_SECRET: FORMER_DEFAULT, NODE_ENV: 'production' }],
   ];
-  const TOO_SHORT = new Set([SHORT_LABEL, PADDED_SHORT_LABEL]);
+  const TOO_SHORT = new Set([SHORT_LABEL, PADDED_SHORT_LABEL, PRODUCTION_SHOPEE_SHORT_LABEL]);
+  const TOO_SHORT_IN_PRODUCTION = new Set([
+    PRODUCTION_SHORT_LABEL,
+    PRODUCTION_PADDED_SHORT_LABEL,
+    PRODUCTION_SPACED_SHORT_LABEL,
+  ]);
   const ACCEPTED: [string, Record<string, string | undefined>, string][] = [
     [
       'a 32-character secret with surrounding spaces and a Shopee partner id',
@@ -506,6 +530,20 @@ describe('JWT secret', () => {
     ['exactly 32 characters with a Shopee partner key', { JWT_SECRET: SECRET_32, SHOPEE_PARTNER_KEY: 'k' }, SECRET_32],
     ['a 16-character secret without Shopee credentials', { JWT_SECRET: SECRET_16 }, SECRET_16],
     ['the example value without Shopee credentials', { JWT_SECRET: EXAMPLE_SECRET, SHOPEE_PARTNER_ID: ' ' }, EXAMPLE_SECRET],
+    ['exactly 32 characters in production', { JWT_SECRET: SECRET_32, NODE_ENV: 'production' }, SECRET_32],
+    [
+      'a 32-character secret with surrounding spaces in production',
+      { JWT_SECRET: ` ${SECRET_32} `, NODE_ENV: 'production' },
+      ` ${SECRET_32} `,
+    ],
+    ['a 16-character secret in development', { JWT_SECRET: SECRET_16, NODE_ENV: 'development' }, SECRET_16],
+    ['a 16-character secret in test', { JWT_SECRET: SECRET_16, NODE_ENV: 'test' }, SECRET_16],
+    ['the example value in development', { JWT_SECRET: EXAMPLE_SECRET, NODE_ENV: 'development' }, EXAMPLE_SECRET],
+    [
+      'the example value in test with a blank Shopee partner key',
+      { JWT_SECRET: EXAMPLE_SECRET, NODE_ENV: 'test', SHOPEE_PARTNER_KEY: '' },
+      EXAMPLE_SECRET,
+    ],
   ];
 
   function expectSecretFreeMessage(error: unknown, values: Record<string, string | undefined>) {
@@ -555,12 +593,14 @@ describe('JWT secret', () => {
       expectRefused(() => new JwtStrategy(configOf(values)), values),
     ];
     if (TOO_SHORT.has(label)) for (const message of messages) expect(message).toBe(LENGTH_MESSAGE);
+    if (TOO_SHORT_IN_PRODUCTION.has(label)) for (const message of messages) expect(message).toBe(PRODUCTION_LENGTH_MESSAGE);
   });
 
   it.each(REFUSED)('stops the JwtModule factory with a secret that is %s', async (label, values) => {
     const error = await compileAuthModule(values).catch((e: unknown) => e);
     const message = expectSecretFreeMessage(error, values);
     if (TOO_SHORT.has(label)) expect(message).toContain(LENGTH_MESSAGE);
+    if (TOO_SHORT_IN_PRODUCTION.has(label)) expect(message).toContain(PRODUCTION_LENGTH_MESSAGE);
   });
 
   it.each(ACCEPTED)('uses %s exactly as given', async (_label, values, secret) => {

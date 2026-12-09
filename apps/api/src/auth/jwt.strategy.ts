@@ -15,16 +15,22 @@ export function resolveJwtSecret(config: ConfigService): string {
   const shopeeConfigured =
     (config.get<string>('SHOPEE_PARTNER_ID', '') ?? '').trim() !== '' ||
     (config.get<string>('SHOPEE_PARTNER_KEY', '') ?? '').trim() !== '';
+  const production = (config.get<string>('NODE_ENV', '') ?? '').trim().toLowerCase() === 'production';
+  const strict = shopeeConfigured || production;
   const trimmed = secret.trim();
   if (
     trimmed === '' ||
     trimmed === FORMER_DEFAULT_JWT_SECRET ||
-    (shopeeConfigured && trimmed === EXAMPLE_JWT_SECRET)
+    (strict && trimmed === EXAMPLE_JWT_SECRET)
   ) {
     throw new Error('JWT_SECRET must be set to a secret value');
   }
-  if (shopeeConfigured && trimmed.length < MIN_JWT_SECRET_LENGTH) {
-    throw new Error('JWT_SECRET must be at least 32 characters when Shopee credentials are set');
+  if (strict && trimmed.length < MIN_JWT_SECRET_LENGTH) {
+    throw new Error(
+      shopeeConfigured
+        ? 'JWT_SECRET must be at least 32 characters when Shopee credentials are set'
+        : 'JWT_SECRET must be at least 32 characters when NODE_ENV=production',
+    );
   }
   return secret;
 }
