@@ -8,8 +8,9 @@ import {
   ICarrierAdapter,
   NormalizedTrackingEvent,
 } from './carrier-adapter.interface';
+import { carrierStatus, carrierText, carrierTime, firstCarrierText, isPlainObject } from './carrier-payload';
 
-const VTP_STATUS_MAP: Record<string, ShipmentStatus> = {
+const VTP_STATUS_MAP: Readonly<Record<string, ShipmentStatus>> = {
   '100': ShipmentStatus.CREATED,
   '102': ShipmentStatus.PICKING,
   '105': ShipmentStatus.PICKED,
@@ -75,19 +76,23 @@ export class ViettelPostAdapter implements ICarrierAdapter {
     };
   }
 
-  normalizeTrackingWebhook(payload: any): NormalizedTrackingEvent | null {
-    const data = payload?.DATA ?? payload;
-    const trackingNumber = data?.ORDER_NUMBER || data?.trackingNumber;
+  normalizeTrackingWebhook(payload: unknown): NormalizedTrackingEvent | null {
+    if (!isPlainObject(payload)) return null;
+    const data = isPlainObject(payload.DATA) ? payload.DATA : payload;
+    const trackingNumber = firstCarrierText(data.ORDER_NUMBER, data.trackingNumber);
     if (!trackingNumber) return null;
 
-    const status = VTP_STATUS_MAP[String(data?.ORDER_STATUS ?? '')] ?? ShipmentStatus.IN_TRANSIT;
+    const statusCode = carrierText(data.ORDER_STATUS);
+    const status = carrierStatus(VTP_STATUS_MAP, statusCode);
+    if (!status) return null;
+
     return {
       carrier: CarrierCode.VTP,
-      trackingNumber: String(trackingNumber),
+      trackingNumber,
       status,
-      description: data?.NOTE || `Viettel Post status ${data?.ORDER_STATUS || status}`,
-      location: data?.LOCALION_CURRENTLY || 'Bưu cục Viettel Post',
-      occurredAt: data?.ORDER_STATUSDATE ? new Date(data.ORDER_STATUSDATE) : new Date(),
+      description: carrierText(data.NOTE) || `Viettel Post status ${statusCode}`,
+      location: carrierText(data.LOCALION_CURRENTLY) || 'Bưu cục Viettel Post',
+      occurredAt: carrierTime(data.ORDER_STATUSDATE, new Date()),
     };
   }
 }

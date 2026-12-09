@@ -59,5 +59,6 @@ export interface ICarrierAdapter {
     shopId?: string | null,
     isSandbox?: boolean,
   ): Promise<CreateWaybillResult>;
-  normalizeTrackingWebhook(payload: any): NormalizedTrackingEvent | null;
+  /** Returns null when the payload names no tracking number or its status is not in the carrier's map. */
+  normalizeTrackingWebhook(payload: unknown): NormalizedTrackingEvent | null;
 }

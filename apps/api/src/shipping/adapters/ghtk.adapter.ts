@@ -8,8 +8,9 @@ import {
   ICarrierAdapter,
   NormalizedTrackingEvent,
 } from './carrier-adapter.interface';
+import { carrierStatus, carrierText, carrierTime, firstCarrierText, isPlainObject } from './carrier-payload';
 
-const GHTK_STATUS_MAP: Record<string, ShipmentStatus> = {
+const GHTK_STATUS_MAP: Readonly<Record<string, ShipmentStatus>> = {
   '1': ShipmentStatus.CREATED,
   '2': ShipmentStatus.PICKING,
   '3': ShipmentStatus.PICKED,
@@ -80,20 +81,22 @@ export class GhtkAdapter implements ICarrierAdapter {
     };
   }
 
-  normalizeTrackingWebhook(payload: any): NormalizedTrackingEvent | null {
-    const trackingNumber = payload?.label_id || payload?.trackingNumber;
+  normalizeTrackingWebhook(payload: unknown): NormalizedTrackingEvent | null {
+    if (!isPlainObject(payload)) return null;
+    const trackingNumber = firstCarrierText(payload.label_id, payload.trackingNumber);
     if (!trackingNumber) return null;
 
-    const statusId = String(payload?.status_id ?? '');
-    const status = GHTK_STATUS_MAP[statusId] ?? ShipmentStatus.IN_TRANSIT;
+    const statusId = carrierText(payload.status_id);
+    const status = carrierStatus(GHTK_STATUS_MAP, statusId);
+    if (!status) return null;
 
     return {
       carrier: CarrierCode.GHTK,
-      trackingNumber: String(trackingNumber),
+      trackingNumber,
       status,
-      description: payload?.reason || payload?.status_text || `GHTK status #${statusId}`,
-      location: payload?.location || 'Kho GHTK',
-      occurredAt: payload?.action_time ? new Date(payload.action_time) : new Date(),
+      description: firstCarrierText(payload.reason, payload.status_text) || `GHTK status #${statusId}`,
+      location: carrierText(payload.location) || 'Kho GHTK',
+      occurredAt: carrierTime(payload.action_time, new Date()),
     };
   }
 }
