@@ -337,6 +337,7 @@ describe('carrier routes open to every role', () => {
     expect(res.status).toBe(201);
     expect(shippingService.applyTrackingEvent).toHaveBeenCalledWith(
       expect.objectContaining({ carrier: CarrierCode.GHN, trackingNumber: 'GHN123', status: ShipmentStatus.PICKED }),
+      ORG,
     );
   });
 });

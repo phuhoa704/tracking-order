@@ -40,3 +40,13 @@ Monorepo built with **Next.js 15** (App Router), **NestJS 11**, **Prisma + Postg
    - **Web Dashboard:** http://localhost:3000 (Demo login: `admin@oms.vn` / `Admin123!`)
    - **NestJS API:** http://localhost:4000/api
    - **Swagger Docs:** http://localhost:4000/api/docs
+
+## Carrier webhooks
+
+GHN, GHTK and Viettel Post report tracking events to `POST /api/webhooks/ghn`, `/api/webhooks/ghtk` and `/api/webhooks/vtp`. Every call must carry the secret webhook token of a connection of that same carrier; a call without a valid token answers 401 `Invalid webhook token` and changes nothing. A connection without a webhook URL accepts no call (use Simulate tracking on /fulfillment for demos).
+
+1. An Owner or Manager makes the webhook URL of a carrier connection with `POST /api/shipping/carriers/:id/webhook-secret`. The answer holds `webhookPath`, e.g. `/webhooks/ghn?token=<43 characters>`.
+2. The URL to register is the web's public origin + `/api` + `webhookPath`: `<web origin>/api/webhooks/<ghn|ghtk|vtp>?token=…`.
+3. Register that URL in the carrier's portal. The URL is shown once: OMS stores only a hash of the token and cannot show it again.
+
+Making the URL again replaces the token: the old URL stops working at once, and the new URL must be registered again in that carrier's portal. The token travels in the URL, so it can land in the access logs of proxies in front of OMS; if the URL leaked, make it again and register the new one. How each carrier portal registers a webhook URL is unverified and not described here.
