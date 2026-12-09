@@ -1,4 +1,9 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { CarrierCode, OrderStatus, ShipmentStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { CryptoService } from '../channels/crypto.service';
@@ -7,6 +12,7 @@ import { ICarrierAdapter, NormalizedTrackingEvent } from './adapters/carrier-ada
 import { GhnAdapter } from './adapters/ghn.adapter';
 import { GhtkAdapter } from './adapters/ghtk.adapter';
 import { ViettelPostAdapter } from './adapters/vtp.adapter';
+import { hashWebhookSecret, isWebhookSecret } from './carrier-webhook-secret';
 
 const WAYBILL_STATUSES = new Set<OrderStatus>([OrderStatus.NEW, OrderStatus.CONFIRMED, OrderStatus.PACKING]);
 
@@ -259,13 +265,26 @@ export class ShippingService {
     };
   }
 
-  async applyTrackingEvent(event: NormalizedTrackingEvent) {
+  async authenticateWebhook(carrier: CarrierCode, token: unknown): Promise<string> {
+    if (!isWebhookSecret(token)) throw new UnauthorizedException('Invalid webhook token');
+    const connection = await this.prisma.carrierConnection.findUnique({
+      where: { webhookSecretHash: hashWebhookSecret(token) },
+      select: { carrier: true, organizationId: true },
+    });
+    if (!connection || connection.carrier !== carrier) {
+      throw new UnauthorizedException('Invalid webhook token');
+    }
+    return connection.organizationId;
+  }
+
+  async applyTrackingEvent(event: NormalizedTrackingEvent, organizationId: string) {
     const shipment = await this.prisma.shipment.findUnique({
       where: {
         carrier_trackingNumber: {
           carrier: event.carrier,
           trackingNumber: event.trackingNumber,
         },
+        organizationId,
       },
     });
 

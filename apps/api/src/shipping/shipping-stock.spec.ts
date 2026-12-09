@@ -101,7 +101,9 @@ function setup(opts: SeedOptions) {
       findUnique: jest.fn(async ({ where, include }: Row) => {
         if (where.carrier_trackingNumber) {
           const { carrier, trackingNumber } = where.carrier_trackingNumber;
-          const row = db.shipments.find((s) => s.carrier === carrier && s.trackingNumber === trackingNumber);
+          const row = db.shipments.find(
+            (s) => s.carrier === carrier && s.trackingNumber === trackingNumber && s.organizationId === where.organizationId,
+          );
           const read = row ? withOrder(row, include) : null;
           hooks.onShipmentRead?.();
           return read;
@@ -185,7 +187,7 @@ function setup(opts: SeedOptions) {
     db, trace, locks, orgFilters, hooks, adapter, addMovement,
     waybill: (orderIds = ['order-1']) => service.createBulkWaybills(ORG, 'owner@example.test', CarrierCode.GHN, orderIds),
     event: (status: ShipmentStatus) =>
-      service.applyTrackingEvent({ carrier: CarrierCode.GHN, trackingNumber: opts.trackingNumber!, status, description: 'event', occurredAt: new Date() }),
+      service.applyTrackingEvent({ carrier: CarrierCode.GHN, trackingNumber: opts.trackingNumber!, status, description: 'event', occurredAt: new Date() }, ORG),
     newMoves: () => db.movements.slice(seeded).map((m) => [m.type, m.quantity, m.note]),
     level: () => db.levels.find((l) => l.variantId === 'v-1'),
     txTrace: () => trace.slice(trace.lastIndexOf('transaction') + 1),
@@ -346,6 +348,17 @@ describe('carrier tracking events move stock through the locked order', () => {
     expect(h.level()).toMatchObject({ onHand: 10, reserved: 4 });
     expect(h.db.history).toEqual([]);
     expect(h.db.shipments[0]).toMatchObject({ status: ShipmentStatus.PICKED, events: [expect.objectContaining({ status: ShipmentStatus.PICKED })] });
+  });
+
+  it('answers an event for a tracking number of another organization like an unknown one and changes nothing', async () => {
+    const h = setup({ status: OrderStatus.READY_TO_SHIP, movements: [StockMovementType.RESERVE], trackingNumber: 'GHN-1', customer: { returnedOrders: 1, riskFlag: false } });
+    h.db.orders[0].organizationId = 'org-b';
+    h.db.shipments[0].organizationId = 'org-b';
+    const before = structuredClone(h.db);
+    await expect(h.event(ShipmentStatus.DELIVERED)).rejects.toThrow('Shipment GHN/GHN-1 not found');
+    expect(h.trace).not.toContain('transaction');
+    expect(h.locks).toEqual([]);
+    expect(h.db).toEqual(before);
   });
 
   it('rolls back the shipment, customer and stock writes when a write fails', async () => {

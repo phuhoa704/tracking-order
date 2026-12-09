@@ -13,3 +13,9 @@ export function createWebhookSecret(): { secret: string; hash: string } {
 export function webhookPath(carrier: CarrierCode, secret: string): string {
   return `/webhooks/${carrier.toLowerCase()}?token=${secret}`;
 }
+
+const WEBHOOK_SECRET_SHAPE = /^[A-Za-z0-9_-]{43}$/;
+
+export function isWebhookSecret(value: unknown): value is string {
+  return typeof value === 'string' && WEBHOOK_SECRET_SHAPE.test(value);
+}

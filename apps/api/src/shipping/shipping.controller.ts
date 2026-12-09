@@ -6,6 +6,7 @@ import {
   HttpCode,
   Param,
   Post,
+  Query,
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
@@ -190,14 +191,17 @@ export class ShippingController {
       RETURNED: 'Đã trả hàng hoàn về kho thành công',
     };
 
-    return this.shippingService.applyTrackingEvent({
-      carrier: shipment.carrier,
-      trackingNumber: shipment.trackingNumber,
-      status: dto.status,
-      description: dto.description || descriptions[dto.status] || `Carrier status: ${dto.status}`,
-      location: shipment.carrier === CarrierCode.GHN ? 'Bưu cục GHN HCM' : 'Kho GHTK Miền Nam',
-      occurredAt: new Date(),
-    });
+    return this.shippingService.applyTrackingEvent(
+      {
+        carrier: shipment.carrier,
+        trackingNumber: shipment.trackingNumber,
+        status: dto.status,
+        description: dto.description || descriptions[dto.status] || `Carrier status: ${dto.status}`,
+        location: shipment.carrier === CarrierCode.GHN ? 'Bưu cục GHN HCM' : 'Kho GHTK Miền Nam',
+        occurredAt: new Date(),
+      },
+      user.organizationId,
+    );
   }
 }
 
@@ -208,31 +212,27 @@ export class CarrierWebhooksController {
 
   @Post('ghn')
   @HttpCode(200)
-  async ghnWebhook(@Body() body: any) {
-    const adapter = this.shippingService.getAdapter(CarrierCode.GHN);
-    const event = adapter.normalizeTrackingWebhook(body);
-    if (!event) return { ok: true, ignored: true };
-    await this.shippingService.applyTrackingEvent(event);
-    return { ok: true };
+  ghnWebhook(@Query('token') token: unknown, @Body() body: any) {
+    return this.receive(CarrierCode.GHN, token, body);
   }
 
   @Post('ghtk')
   @HttpCode(200)
-  async ghtkWebhook(@Body() body: any) {
-    const adapter = this.shippingService.getAdapter(CarrierCode.GHTK);
-    const event = adapter.normalizeTrackingWebhook(body);
-    if (!event) return { ok: true, ignored: true };
-    await this.shippingService.applyTrackingEvent(event);
-    return { ok: true };
+  ghtkWebhook(@Query('token') token: unknown, @Body() body: any) {
+    return this.receive(CarrierCode.GHTK, token, body);
   }
 
   @Post('vtp')
   @HttpCode(200)
-  async vtpWebhook(@Body() body: any) {
-    const adapter = this.shippingService.getAdapter(CarrierCode.VTP);
-    const event = adapter.normalizeTrackingWebhook(body);
+  vtpWebhook(@Query('token') token: unknown, @Body() body: any) {
+    return this.receive(CarrierCode.VTP, token, body);
+  }
+
+  private async receive(carrier: CarrierCode, token: unknown, body: any) {
+    const organizationId = await this.shippingService.authenticateWebhook(carrier, token);
+    const event = this.shippingService.getAdapter(carrier).normalizeTrackingWebhook(body);
     if (!event) return { ok: true, ignored: true };
-    await this.shippingService.applyTrackingEvent(event);
+    await this.shippingService.applyTrackingEvent(event, organizationId);
     return { ok: true };
   }
 }
