@@ -1,14 +1,17 @@
 import 'reflect-metadata';
 import { createHash } from 'crypto';
-import { ExecutionContext, INestApplication } from '@nestjs/common';
+import { ExecutionContext, INestApplication, Logger } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import { getQueueToken } from '@nestjs/bullmq';
 import { CarrierCode, ConnectionStatus, Role, ShipmentStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { JwtAuthGuard } from '../auth/auth.decorators';
 import { RolesGuard } from '../auth/roles.guard';
+import { CHANNEL_SYNC_QUEUE } from '../channels/channel-sync.service';
 import { CryptoService } from '../channels/crypto.service';
+import { RATE_LIMITED_MESSAGE } from '../auth/request-rate-limit';
 import { ShippingService } from './shipping.service';
-import { ShippingController } from './shipping.controller';
+import { ShippingController, WEBHOOK_URL_RATE_LIMIT, WEBHOOK_URL_RATE_LIMIT_KEY_PREFIX } from './shipping.controller';
 
 type Row = Record<string, any>;
 
@@ -89,10 +92,11 @@ function createPrisma() {
         );
         return row ? project(row, args.select) : null;
       }),
-      update: jest.fn(async (args: Row) => {
-        const row = CONNECTIONS.find((c) => c.id === args.where.id)!;
-        return project({ ...row, ...args.data }, args.select);
-      }),
+      updateMany: jest.fn(async (args: Row) => ({
+        count: CONNECTIONS.filter(
+          (c) => c.id === args.where.id && c.organizationId === args.where.organizationId,
+        ).length,
+      })),
       upsert: jest.fn(async (args: Row) =>
         project(
           {
@@ -113,9 +117,42 @@ function createPrisma() {
   };
 }
 
+function createStore() {
+  const counters = new Map<string, { count: number; expiresAt?: number }>();
+  const live = (key: string) => {
+    const entry = counters.get(key);
+    if (entry?.expiresAt !== undefined && entry.expiresAt <= Date.now()) counters.delete(key);
+    return counters.get(key);
+  };
+  return {
+    status: 'ready',
+    counters,
+    seed(key: string, count: number, msLeft = 60000) {
+      counters.set(key, { count, expiresAt: Date.now() + msLeft });
+    },
+    eval: jest.fn(async (_script: string, _numKeys: number, key: string, windowMs: string | number) => {
+      const entry = live(key) ?? { count: 0 };
+      entry.count += 1;
+      counters.set(key, entry);
+      let ttl = entry.expiresAt === undefined ? -1 : entry.expiresAt - Date.now();
+      if (ttl < 0) {
+        entry.expiresAt = Date.now() + Number(windowMs);
+        ttl = Number(windowMs);
+      }
+      return [entry.count, ttl];
+    }),
+  };
+}
+
 let app: INestApplication;
 let baseUrl: string;
 let prisma: ReturnType<typeof createPrisma>;
+const store = createStore();
+const queue = {
+  get client() {
+    return Promise.resolve(store);
+  },
+};
 const shippingService = {
   applyTrackingEvent: jest.fn(async () => ({ ok: true })),
 };
@@ -130,6 +167,7 @@ beforeAll(async () => {
       { provide: PrismaService, useValue: prisma },
       { provide: CryptoService, useValue: { encrypt: (v: string) => `enc:${v}`, decrypt: (v: string) => v } },
       { provide: ShippingService, useValue: shippingService },
+      { provide: getQueueToken(CHANNEL_SYNC_QUEUE), useValue: queue },
     ],
   })
     .overrideGuard(JwtAuthGuard)
@@ -159,6 +197,8 @@ afterAll(async () => {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  store.counters.clear();
+  store.status = 'ready';
 });
 
 function call(user: string, method: string, path: string, body?: Row) {
@@ -198,12 +238,13 @@ describe('making a carrier webhook secret', () => {
         expect(Number.isNaN(Date.parse(body.webhookSecretSetAt))).toBe(false);
 
         const secret = tokenOf(body.webhookPath);
-        expect(prisma.carrierConnection.findFirst).toHaveBeenCalledWith(
-          expect.objectContaining({ where: { id, organizationId: ORG } }),
-        );
-        expect(prisma.carrierConnection.update).toHaveBeenCalledTimes(1);
-        const { where, data } = prisma.carrierConnection.update.mock.calls[0][0];
-        expect(where).toEqual({ id });
+        expect(prisma.carrierConnection.findFirst).toHaveBeenCalledWith({
+          where: { id, organizationId: ORG },
+          select: { id: true, carrier: true },
+        });
+        expect(prisma.carrierConnection.updateMany).toHaveBeenCalledTimes(1);
+        const { where, data } = prisma.carrierConnection.updateMany.mock.calls[0][0];
+        expect(where).toEqual({ id, organizationId: ORG });
         expect(Object.keys(data).sort()).toEqual(['webhookSecretHash', 'webhookSecretSetAt']);
         expect(data.webhookSecretHash).toBe(sha256Hex(secret));
         expect(data.webhookSecretSetAt).toBeInstanceOf(Date);
@@ -217,8 +258,8 @@ describe('making a carrier webhook secret', () => {
     const firstSecret = tokenOf(first.webhookPath);
     const secondSecret = tokenOf(second.webhookPath);
     expect(secondSecret).not.toBe(firstSecret);
-    expect(prisma.carrierConnection.update).toHaveBeenCalledTimes(2);
-    expect(prisma.carrierConnection.update.mock.calls[1][0].data.webhookSecretHash).toBe(
+    expect(prisma.carrierConnection.updateMany).toHaveBeenCalledTimes(2);
+    expect(prisma.carrierConnection.updateMany.mock.calls[1][0].data.webhookSecretHash).toBe(
       sha256Hex(secondSecret),
     );
   });
@@ -232,7 +273,7 @@ describe('making a carrier webhook secret', () => {
     const body = await res.json();
     expect(body.message).toBe('Carrier connection not found');
     expect(JSON.stringify(body)).not.toContain('token');
-    expect(prisma.carrierConnection.update).not.toHaveBeenCalled();
+    expect(prisma.carrierConnection.updateMany).not.toHaveBeenCalled();
   });
 
   it.each(STAFF)('answers 403 to %s and writes nothing', async (user) => {
@@ -240,13 +281,149 @@ describe('making a carrier webhook secret', () => {
     expect(res.status).toBe(403);
     expect((await res.json()).message).toBe(FORBIDDEN_MESSAGE);
     expect(prisma.carrierConnection.findFirst).not.toHaveBeenCalled();
-    expect(prisma.carrierConnection.update).not.toHaveBeenCalled();
+    expect(prisma.carrierConnection.updateMany).not.toHaveBeenCalled();
   });
 
   it('answers 403 to a user without membership in the organization', async () => {
     const res = await call('no-member', 'POST', '/shipping/carriers/carrier-ghn/webhook-secret');
     expect(res.status).toBe(403);
-    expect(prisma.carrierConnection.update).not.toHaveBeenCalled();
+    expect(prisma.carrierConnection.updateMany).not.toHaveBeenCalled();
+  });
+});
+
+describe('webhook URL limit per user', () => {
+  const OWNER_KEY = `${WEBHOOK_URL_RATE_LIMIT_KEY_PREFIX}owner`;
+  const secretUrl = (id = 'carrier-ghn') => `/shipping/carriers/${id}/webhook-secret`;
+
+  it('answers 429 with Retry-After above 10 calls a minute, counting 400 answers, and reads nothing', async () => {
+    expect(WEBHOOK_URL_RATE_LIMIT).toBe(10);
+    const ids = ['carrier-ghn', 'carrier-ghtk', 'carrier-vtp', 'carrier-missing', 'carrier-other'];
+    for (let i = 0; i < WEBHOOK_URL_RATE_LIMIT; i += 1) {
+      const res = await call('owner', 'POST', secretUrl(ids[i % ids.length]));
+      expect([201, 400]).toContain(res.status);
+    }
+    jest.clearAllMocks();
+
+    const res = await call('owner', 'POST', secretUrl('carrier-ghtk'));
+    expect(res.status).toBe(429);
+    expect(await res.json()).toEqual({ statusCode: 429, message: RATE_LIMITED_MESSAGE });
+    const retryAfter = Number(res.headers.get('retry-after'));
+    expect(Number.isInteger(retryAfter)).toBe(true);
+    expect(retryAfter).toBeGreaterThanOrEqual(1);
+    expect(retryAfter).toBeLessThanOrEqual(60);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(prisma.carrierConnection.findFirst).not.toHaveBeenCalled();
+    expect(prisma.carrierConnection.updateMany).not.toHaveBeenCalled();
+    expect([...store.counters.keys()]).toEqual(['ratelimit:webhook-url:owner']);
+    expect(store.counters.get(OWNER_KEY)?.count).toBe(WEBHOOK_URL_RATE_LIMIT + 1);
+  });
+
+  it('still answers another manager of the organization while one user is over the limit', async () => {
+    store.seed(OWNER_KEY, WEBHOOK_URL_RATE_LIMIT);
+    expect((await call('owner', 'POST', secretUrl())).status).toBe(429);
+    expect((await call('manager', 'POST', secretUrl())).status).toBe(201);
+  });
+
+  it('answers the user again once their minute has ended', async () => {
+    store.seed(OWNER_KEY, WEBHOOK_URL_RATE_LIMIT);
+    expect((await call('owner', 'POST', secretUrl())).status).toBe(429);
+    store.counters.get(OWNER_KEY)!.expiresAt = Date.now() - 1;
+
+    const res = await call('owner', 'POST', secretUrl());
+    expect(res.status).toBe(201);
+    expect(res.headers.get('retry-after')).toBeNull();
+  });
+
+  it.each([...STAFF, 'no-member'])('answers 403 to %s without counting the call', async (user) => {
+    const res = await call(user, 'POST', secretUrl());
+    expect(res.status).toBe(403);
+    expect(store.eval).not.toHaveBeenCalled();
+    expect(store.counters.size).toBe(0);
+  });
+});
+
+describe('webhook URL answer', () => {
+  const secretUrl = (id = 'carrier-ghn') => `/shipping/carriers/${id}/webhook-secret`;
+  let logged: unknown[][];
+  let warn: jest.SpyInstance;
+
+  beforeEach(() => {
+    logged = [];
+    for (const level of ['log', 'error', 'debug', 'verbose', 'fatal'] as const) {
+      jest.spyOn(Logger.prototype, level).mockImplementation((...args: unknown[]) => void logged.push(args));
+    }
+    warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation((...args: unknown[]) => void logged.push(args));
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  async function answeredWithoutLimit() {
+    const res = await call('owner', 'POST', secretUrl());
+    expect(res.status).toBe(201);
+    expect(res.headers.get('retry-after')).toBeNull();
+    const body = await res.json();
+    expect(body.webhookPath).toMatch(/^\/webhooks\/ghn\?token=[A-Za-z0-9_-]{43}$/);
+    return tokenOf(body.webhookPath);
+  }
+
+  function expectCleanLogs(token: string) {
+    const text = JSON.stringify(logged);
+    for (const secret of ['ECONNREFUSED', '10.1.2.3', 'owner', token]) expect(text).not.toContain(secret);
+  }
+
+  it('lets the call through and warns once when the counter store is not ready', async () => {
+    store.status = 'connecting';
+    const token = await answeredWithoutLimit();
+    expect(store.eval).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith('Rate limit store unavailable: not ready');
+    expectCleanLogs(token);
+  });
+
+  it('lets the call through and warns once with the error name when the store command fails', async () => {
+    store.eval.mockRejectedValueOnce(new Error('connect ECONNREFUSED 10.1.2.3:6379'));
+    const token = await answeredWithoutLimit();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith('Rate limit store unavailable: Error');
+    expectCleanLogs(token);
+  });
+
+  it.each([
+    ['a webhook path', 'carrier-ghn', 201],
+    ['an unknown connection', 'carrier-missing', 400],
+  ])('marks the answer with %s as not to be stored', async (_label, id, status) => {
+    const res = await call('owner', 'POST', secretUrl(id));
+    expect(res.status).toBe(status);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('answers 400 without a token when the connection is deleted before the secret is written', async () => {
+    prisma.carrierConnection.updateMany.mockResolvedValueOnce({ count: 0 });
+    const res = await call('owner', 'POST', secretUrl('carrier-vtp'));
+    expect(res.status).toBe(400);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    const body = await res.json();
+    expect(body.message).toBe('Carrier connection not found');
+    expect(JSON.stringify(body)).not.toContain('token');
+    expect(prisma.carrierConnection.updateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('writes only the secret hash and time, filtered by id and organization, and answers the time written', async () => {
+    const res = await call('owner', 'POST', secretUrl('carrier-ghtk'));
+    expect(res.status).toBe(201);
+    const body = await res.json();
+    expect(Object.keys(body).sort()).toEqual(['carrier', 'id', 'webhookPath', 'webhookSecretSetAt']);
+    expect(body).toMatchObject({ id: 'carrier-ghtk', carrier: CarrierCode.GHTK });
+
+    expect(prisma.carrierConnection.updateMany).toHaveBeenCalledTimes(1);
+    const args = prisma.carrierConnection.updateMany.mock.calls[0][0];
+    expect(Object.keys(args).sort()).toEqual(['data', 'where']);
+    expect(args.where).toEqual({ id: 'carrier-ghtk', organizationId: ORG });
+    expect(Object.keys(args.data).sort()).toEqual(['webhookSecretHash', 'webhookSecretSetAt']);
+    expect(args.data.webhookSecretHash).toBe(sha256Hex(tokenOf(body.webhookPath)));
+    expect(body.webhookSecretSetAt).toBe(args.data.webhookSecretSetAt.toISOString());
   });
 });
 

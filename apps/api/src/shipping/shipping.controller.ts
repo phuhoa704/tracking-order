@@ -4,23 +4,38 @@ import {
   Controller,
   Get,
   HttpCode,
+  HttpException,
+  HttpStatus,
+  Logger,
   Param,
   Post,
   Query,
+  Res,
   UseGuards,
 } from '@nestjs/common';
+import { InjectQueue } from '@nestjs/bullmq';
+import { Queue } from 'bullmq';
+import type { Response } from 'express';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { IsArray, IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
 import { CarrierCode, ConnectionStatus, Prisma, Role, ShipmentStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { AuthUser, CurrentUser, JwtAuthGuard } from '../auth/auth.decorators';
 import { Roles, RolesGuard } from '../auth/roles.guard';
-import { WebhookRateLimitGuard } from '../auth/request-rate-limit';
+import {
+  RATE_LIMIT_WINDOW_SECONDS,
+  RATE_LIMITED_MESSAGE,
+  RequestRateLimiter,
+  WebhookRateLimitGuard,
+} from '../auth/request-rate-limit';
+import { CHANNEL_SYNC_QUEUE } from '../channels/channel-sync.service';
 import { CryptoService } from '../channels/crypto.service';
 import { ShippingService } from './shipping.service';
 import { createWebhookSecret, webhookPath } from './carrier-webhook-secret';
 
 export const CARRIER_MANAGER_ROLES: Role[] = [Role.OWNER, Role.MANAGER];
+export const WEBHOOK_URL_RATE_LIMIT = 10;
+export const WEBHOOK_URL_RATE_LIMIT_KEY_PREFIX = 'ratelimit:webhook-url:';
 
 export const CARRIER_PUBLIC_SELECT = {
   id: true,
@@ -74,11 +89,16 @@ class SimulateTrackingDto {
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('shipping')
 export class ShippingController {
+  private readonly webhookUrlLimiter: RequestRateLimiter;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly crypto: CryptoService,
     private readonly shippingService: ShippingService,
-  ) {}
+    @InjectQueue(CHANNEL_SYNC_QUEUE) queue: Queue,
+  ) {
+    this.webhookUrlLimiter = new RequestRateLimiter(queue, new Logger(ShippingController.name));
+  }
 
   @Get('carriers')
   listCarriers(@CurrentUser() user: AuthUser) {
@@ -117,24 +137,41 @@ export class ShippingController {
 
   @Post('carriers/:id/webhook-secret')
   @Roles(CARRIER_MANAGER_ROLES)
-  async createCarrierWebhookSecret(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+  async createCarrierWebhookSecret(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    res.setHeader('Cache-Control', 'no-store');
+    const limit = await this.webhookUrlLimiter.consume(
+      `${WEBHOOK_URL_RATE_LIMIT_KEY_PREFIX}${user.userId}`,
+      WEBHOOK_URL_RATE_LIMIT,
+      RATE_LIMIT_WINDOW_SECONDS,
+    );
+    if (limit.limited) {
+      res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+      throw new HttpException(RATE_LIMITED_MESSAGE, HttpStatus.TOO_MANY_REQUESTS);
+    }
+
     const connection = await this.prisma.carrierConnection.findFirst({
       where: { id, organizationId: user.organizationId },
-      select: { id: true },
+      select: { id: true, carrier: true },
     });
     if (!connection) throw new BadRequestException('Carrier connection not found');
 
     const { secret, hash } = createWebhookSecret();
-    const updated = await this.prisma.carrierConnection.update({
-      where: { id: connection.id },
-      data: { webhookSecretHash: hash, webhookSecretSetAt: new Date() },
-      select: { id: true, carrier: true, webhookSecretSetAt: true },
+    const webhookSecretSetAt = new Date();
+    const { count } = await this.prisma.carrierConnection.updateMany({
+      where: { id: connection.id, organizationId: user.organizationId },
+      data: { webhookSecretHash: hash, webhookSecretSetAt },
     });
+    if (count === 0) throw new BadRequestException('Carrier connection not found');
+
     return {
-      id: updated.id,
-      carrier: updated.carrier,
-      webhookPath: webhookPath(updated.carrier, secret),
-      webhookSecretSetAt: updated.webhookSecretSetAt,
+      id: connection.id,
+      carrier: connection.carrier,
+      webhookPath: webhookPath(connection.carrier, secret),
+      webhookSecretSetAt,
     };
   }
 
