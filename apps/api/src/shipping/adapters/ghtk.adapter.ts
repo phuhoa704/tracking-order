@@ -15,6 +15,7 @@ import {
   carrierStatus,
   carrierText,
   carrierTime,
+  firstCarrierCode,
   firstCarrierText,
   isPlainObject,
 } from './carrier-payload';
@@ -95,7 +96,7 @@ export class GhtkAdapter implements ICarrierAdapter {
     const trackingNumber = firstCarrierText(CARRIER_CODE_MAX_LENGTH, payload.label_id, payload.trackingNumber);
     if (!trackingNumber) return null;
 
-    const statusId = carrierText(payload.status_id, CARRIER_CODE_MAX_LENGTH);
+    const statusId = firstCarrierCode(payload.status_id);
     const status = carrierStatus(GHTK_STATUS_MAP, statusId);
     if (!status) return null;
 

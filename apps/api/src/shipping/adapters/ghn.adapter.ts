@@ -14,6 +14,7 @@ import {
   CarrierStatusMap,
   carrierStatus,
   carrierTime,
+  firstCarrierCode,
   firstCarrierText,
   isPlainObject,
 } from './carrier-payload';
@@ -100,7 +101,7 @@ export class GhnAdapter implements ICarrierAdapter {
     );
     if (!trackingNumber) return null;
 
-    const rawStatus = firstCarrierText(CARRIER_CODE_MAX_LENGTH, payload.Status, payload.status).toLowerCase();
+    const rawStatus = firstCarrierCode(payload.Status, payload.status).toLowerCase();
     const status = carrierStatus(GHN_STATUS_MAP, rawStatus);
     if (!status) return null;
 

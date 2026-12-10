@@ -18,10 +18,14 @@ function cut(text: string, maxLength: number): string {
   return Array.from(text).slice(0, maxLength).join('').trim();
 }
 
-export function carrierText(value: unknown, maxLength: number): string {
-  if (typeof value === 'string') return cut(oneLine(value.trim()), maxLength);
-  if (typeof value === 'number' && Number.isFinite(value)) return cut(String(value), maxLength);
+function lineText(value: unknown): string {
+  if (typeof value === 'string') return oneLine(value.trim());
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
   return '';
+}
+
+export function carrierText(value: unknown, maxLength: number): string {
+  return cut(lineText(value), maxLength);
 }
 
 export function firstCarrierText(maxLength: number, ...values: unknown[]): string {
@@ -32,8 +36,18 @@ export function firstCarrierText(maxLength: number, ...values: unknown[]): strin
   return '';
 }
 
+// Never cut: a long status cut to 64 and trimmed could turn into a known code.
+export function firstCarrierCode(...values: unknown[]): string {
+  for (const value of values) {
+    const code = lineText(value);
+    if (code) return code;
+  }
+  return '';
+}
+
 export function carrierStatus(map: CarrierStatusMap, code: string): ShipmentStatus | null {
-  return code && Object.hasOwn(map, code) ? map[code] : null;
+  if (!code || Array.from(code).length > CARRIER_CODE_MAX_LENGTH) return null;
+  return Object.hasOwn(map, code) ? map[code] : null;
 }
 
 export function carrierTime(value: unknown, receivedAt: Date): Date {

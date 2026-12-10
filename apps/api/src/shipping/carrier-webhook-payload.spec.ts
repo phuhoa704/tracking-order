@@ -1,5 +1,6 @@
 import { CarrierCode, ShipmentStatus } from '@oms/database';
 import { ICarrierAdapter, NormalizedTrackingEvent } from './adapters/carrier-adapter.interface';
+import { CARRIER_CODE_MAX_LENGTH, CarrierStatusMap, carrierStatus } from './adapters/carrier-payload';
 import { GhnAdapter } from './adapters/ghn.adapter';
 import { GhtkAdapter } from './adapters/ghtk.adapter';
 import { ViettelPostAdapter } from './adapters/vtp.adapter';
@@ -208,6 +209,12 @@ describe('field types', () => {
     expect(result).toMatchObject({ trackingNumber: 'G-3', status: ShipmentStatus.DELIVERED });
   });
 
+  it('GHN ignores a Status longer than 64 characters instead of reading status', () => {
+    const Status = `picked${' '.repeat(58)}x`;
+    expect(Status).toHaveLength(65);
+    expect(ghn.normalizeTrackingWebhook({ OrderCode: 'G1', Status, status: 'delivered' })).toBeNull();
+  });
+
   it.each(WRONG_TYPES)('GHN falls to Reason and location when Description and Warehouse are %s', (_label, value) => {
     const result = ghn.normalizeTrackingWebhook({
       OrderCode: 'G1',
@@ -334,6 +341,11 @@ describe.each(CARRIERS)('$name one-line values', (c) => {
     expect(result?.status).toBe(ShipmentStatus.PICKED);
   });
 
+  it('maps a known code followed by 70 spaces', () => {
+    const result = normalize(c, { [c.tracking]: 'TN-1', [c.status]: `${String(c.known)}${' '.repeat(70)}` });
+    expect(result?.status).toBe(ShipmentStatus.PICKED);
+  });
+
   it('ignores a tracking number made only of control characters', () => {
     expect(normalize(c, { [c.tracking]: '\r\n\t', [c.status]: c.known })).toBeNull();
   });
@@ -355,6 +367,15 @@ describe.each(CARRIERS)('$name text caps', (c) => {
     const status = `${known}${'x'.repeat(65 - known.length)}`;
     expect(status).toHaveLength(65);
     expect(normalize(c, { [c.tracking]: 'TN-1', [c.status]: status })).toBeNull();
+  });
+
+  it('ignores a known code followed by spaces past 64 characters', () => {
+    const codes = c.name === 'GHN' ? ['picked', 'PICKED'] : [String(c.known)];
+    for (const known of codes) {
+      const status = `${known}${' '.repeat(64 - known.length)}x`;
+      expect(status).toHaveLength(65);
+      expect(normalize(c, { [c.tracking]: 'TN-1', [c.status]: status })).toBeNull();
+    }
   });
 
   it('cuts a description and location longer than 500 characters to their first 500', () => {
@@ -387,5 +408,28 @@ describe.each(CARRIERS)('$name text caps', (c) => {
     const raw = 'abcdefghi\r\n'.repeat(60);
     expect(raw.length).toBeGreaterThanOrEqual(600);
     expect(event(c, { [c.description]: raw }).description).toBe('abcdefghi '.repeat(50).trimEnd());
+  });
+});
+
+describe('carrierStatus', () => {
+  const exact = 'k'.repeat(CARRIER_CODE_MAX_LENGTH);
+  const withEmoji = `${'e'.repeat(CARRIER_CODE_MAX_LENGTH - 1)}😀`;
+  const map: CarrierStatusMap = {
+    [exact]: ShipmentStatus.PICKED,
+    [withEmoji]: ShipmentStatus.DELIVERED,
+  };
+
+  it('returns the status of a key of exactly 64 code points', () => {
+    expect(carrierStatus(map, exact)).toBe(ShipmentStatus.PICKED);
+  });
+
+  it('returns the status of a 64-code-point key holding a character made of two UTF-16 units', () => {
+    expect(withEmoji).toHaveLength(CARRIER_CODE_MAX_LENGTH + 1);
+    expect(carrierStatus(map, withEmoji)).toBe(ShipmentStatus.DELIVERED);
+  });
+
+  it('returns null for 65 code points whose first 64 are a key', () => {
+    expect(carrierStatus(map, `${exact}x`)).toBeNull();
+    expect(carrierStatus(map, `${withEmoji}x`)).toBeNull();
   });
 });
