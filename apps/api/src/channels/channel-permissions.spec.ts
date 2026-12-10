@@ -100,6 +100,7 @@ function createSyncService() {
     enqueueInventoryPush: jest.fn(async () => ({ queued: true, jobType: 'PUSH_INVENTORY' })),
     enqueueListingImport: jest.fn(async () => ({ id: 'log-import', jobType: 'IMPORT_LISTINGS' })),
     enqueueWebhookProcessing: jest.fn(async () => ({ queued: true })),
+    enqueueSimulatedWebhook: jest.fn(async () => undefined),
   };
 }
 
@@ -229,6 +230,7 @@ function expectNothingWrittenOrQueued() {
   expect(sync.enqueueInventoryPush).not.toHaveBeenCalled();
   expect(sync.enqueueListingImport).not.toHaveBeenCalled();
   expect(sync.enqueueWebhookProcessing).not.toHaveBeenCalled();
+  expect(sync.enqueueSimulatedWebhook).not.toHaveBeenCalled();
 }
 
 describe('channel management endpoints', () => {
@@ -251,7 +253,7 @@ describe('channel management endpoints', () => {
     await call('manager', 'POST', '/channels/conn-a/push-inventory');
     expect(sync.enqueueInventoryPush).toHaveBeenCalledWith(ORG, 'conn-a');
     await call('manager', 'POST', '/channels/conn-a/simulate-webhook');
-    expect(sync.enqueueWebhookProcessing).toHaveBeenCalledWith('evt-new');
+    expect(sync.enqueueSimulatedWebhook).toHaveBeenCalledWith('evt-new');
   });
 
   it('answers 400 to a manager importing listings of a connection outside the organization', async () => {

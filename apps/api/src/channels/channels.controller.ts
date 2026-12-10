@@ -409,7 +409,7 @@ export class ChannelsController {
       },
     });
 
-    await this.syncService.enqueueWebhookProcessing(event.id);
+    await this.syncService.enqueueSimulatedWebhook(event.id);
     return { queued: true, webhookEventId: event.id, externalEventId };
   }
 
