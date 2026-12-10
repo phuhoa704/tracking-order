@@ -9,6 +9,7 @@ import {
   Headers,
   HttpCode,
   Param,
+  Patch,
   Post,
   RawBodyRequest,
   Req,
@@ -23,6 +24,7 @@ import { ConnectionStatus, Prisma, Role, SalesChannel, WebhookStatus } from '@om
 import { PrismaService } from '../prisma/prisma.module';
 import { AuthUser, CurrentUser, JwtAuthGuard } from '../auth/auth.decorators';
 import { FORBIDDEN_ROLE_MESSAGE, membershipRole, Roles, RolesGuard } from '../auth/roles.guard';
+import { WebhookRateLimitGuard } from '../auth/request-rate-limit';
 import { CryptoService } from './crypto.service';
 import { shopeeId } from './adapters/shopee-values';
 import { ChannelSyncService, isUniqueConstraintError, SIMULATED_CONNECTION_KEY } from './channel-sync.service';
@@ -54,6 +56,7 @@ export const CONNECTION_PUBLIC_SELECT = {
   isSandbox: true,
   tokenExpiresAt: true,
   lastSyncedAt: true,
+  autoPushStock: true,
   createdAt: true,
   updatedAt: true,
 } satisfies Prisma.ChannelConnectionSelect;
@@ -77,6 +80,11 @@ class ConnectChannelDto {
   @IsOptional()
   @IsBoolean()
   isSandbox?: boolean;
+}
+
+class AutoPushStockDto {
+  @IsBoolean()
+  enabled!: boolean;
 }
 
 class CreateListingMappingDto {
@@ -119,12 +127,7 @@ export class ChannelsController {
       select: {
         ...CONNECTION_PUBLIC_SELECT,
         _count: { select: { listings: true } },
-        listings: {
-          include: {
-            variant: { include: { product: { select: { name: true, organizationId: true } } } },
-          },
-          orderBy: { createdAt: 'desc' },
-        },
+        listings: { orderBy: { createdAt: 'desc' } },
         syncJobLogs: {
           where: { organizationId: user.organizationId, jobType: 'REFRESH_TOKEN' },
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
@@ -134,15 +137,21 @@ export class ChannelsController {
       },
       orderBy: { createdAt: 'desc' },
     });
+    const variantIds = [...new Set(connections.flatMap((c) => c.listings.map((l) => l.variantId)))];
+    const variants =
+      variantIds.length === 0
+        ? []
+        : await this.prisma.productVariant.findMany({
+            where: { id: { in: variantIds }, product: { organizationId: user.organizationId } },
+            include: { product: { select: { name: true } } },
+          });
+    const variantById = new Map(variants.map((v) => [v.id, v]));
     return connections.map(({ syncJobLogs, listings, ...rest }) => ({
       ...rest,
-      listings: listings.map(({ variant, ...listing }) => ({
-        ...listing,
-        variant:
-          variant.product.organizationId === user.organizationId
-            ? { ...variant, product: { name: variant.product.name } }
-            : null,
-      })),
+      listings: listings.map((listing) => {
+        const variant = variantById.get(listing.variantId);
+        return variant ? { ...listing, variant } : { ...listing, variantId: null, variant: null };
+      }),
       tokenRefreshFailure: tokenRefreshFailureOf(rest, syncJobLogs?.[0]),
     }));
   }
@@ -165,6 +174,7 @@ export class ChannelsController {
     const adapter = this.syncService.getAdapter(dto.channel);
     const tokenResult = await adapter.exchangeAuthCode(dto.authCode || 'sandbox_code', dto.shopId);
 
+    const isSandbox = dto.isSandbox ?? true;
     try {
       return await this.prisma.channelConnection.upsert({
         where: {
@@ -176,7 +186,8 @@ export class ChannelsController {
         },
         update: {
           shopName: dto.shopName,
-          isSandbox: dto.isSandbox ?? true,
+          isSandbox,
+          ...(isSandbox ? { autoPushStock: false } : {}),
           status: ConnectionStatus.CONNECTED,
           accessTokenEnc: this.crypto.encrypt(tokenResult.accessToken),
           refreshTokenEnc: this.crypto.encrypt(tokenResult.refreshToken),
@@ -187,7 +198,7 @@ export class ChannelsController {
           channel: dto.channel,
           shopId: dto.shopId,
           shopName: dto.shopName,
-          isSandbox: dto.isSandbox ?? true,
+          isSandbox,
           status: ConnectionStatus.CONNECTED,
           accessTokenEnc: this.crypto.encrypt(tokenResult.accessToken),
           refreshTokenEnc: this.crypto.encrypt(tokenResult.refreshToken),
@@ -199,6 +210,38 @@ export class ChannelsController {
       if (isUniqueConstraintError(err)) throw new ConflictException(SHOP_HELD_ELSEWHERE_MESSAGE);
       throw err;
     }
+  }
+
+  @Patch(':id/auto-push-stock')
+  @Roles(CHANNEL_MANAGER_ROLES)
+  async setAutoPushStock(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Body() dto: AutoPushStockDto,
+  ) {
+    const where = { id, organizationId: user.organizationId };
+    const conn = await this.prisma.channelConnection.findFirst({
+      where,
+      select: { id: true, channel: true, isSandbox: true },
+    });
+    if (!conn) throw new BadRequestException('Channel connection not found');
+    if (dto.enabled && (conn.channel !== SalesChannel.SHOPEE || conn.isSandbox)) {
+      throw new BadRequestException('Auto push stock needs a live Shopee shop');
+    }
+
+    const { count } = await this.prisma.channelConnection.updateMany({
+      where,
+      data: { autoPushStock: dto.enabled },
+    });
+    if (count === 0) throw new BadRequestException('Channel connection not found');
+
+    const updated = await this.prisma.channelConnection.findFirst({
+      where,
+      select: CONNECTION_PUBLIC_SELECT,
+    });
+    if (!updated) throw new BadRequestException('Channel connection not found');
+    if (dto.enabled) await this.syncService.scheduleShopAutomaticStockPush(user.organizationId, updated.id);
+    return updated;
   }
 
   @Post(':id/listings')
@@ -421,6 +464,7 @@ export class ChannelsController {
 }
 
 @ApiTags('Webhooks (Public)')
+@UseGuards(WebhookRateLimitGuard)
 @Controller('webhooks')
 export class WebhooksController {
   constructor(

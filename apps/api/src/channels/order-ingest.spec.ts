@@ -99,6 +99,7 @@ function createPrisma(db: Store) {
       }),
       findFirst: jest.fn(async ({ where }: Row) => pick(db.connections, where) ?? null),
       update: jest.fn(async ({ where, data }: Row) => Object.assign(pick(db.connections, where)!, data)),
+      findMany: jest.fn(async () => [] as Row[]),
     },
     syncJobLog: {
       update: jest.fn(async ({ where, data }: Row) => Object.assign(pick(db.logs, where)!, data)),
@@ -1095,5 +1096,247 @@ describe('order ingest: stock moves', () => {
       expect(level(h)).toMatchObject({ onHand: 10, reserved: 0 });
       expect(level(h, 'v-listing')).toMatchObject({ onHand: 5, reserved: 0 });
     });
+  });
+});
+
+describe('order ingest: automatic stock push', () => {
+  const REDIS_ERROR = 'connect ECONNREFUSED 10.1.2.3:6379';
+  const SCHEDULE_WARNING = 'Automatic stock push could not be scheduled';
+  const TRACKED = { lastSyncedAt: new Date(NOW.getTime() - 60 * MINUTE) };
+  const synced = (toState: OrderStatus) => ({ toState, note: 'Synced from SHOPEE' });
+
+  function harness(conn: Row = TRACKED) {
+    const h = setup(conn);
+    for (const key of ['a', 'b', 'c', 'd', 'e']) {
+      h.db.variants.push(variant(`v-${key}`, `SKU-${key.toUpperCase()}`));
+      h.db.levels.push({ warehouseId: 'wh-1', variantId: `v-${key}`, onHand: 10, reserved: 1 });
+    }
+    const events: string[] = [];
+    const transaction = h.prisma.$transaction;
+    h.prisma.$transaction = jest.fn(async (cb: (tx: Row) => unknown) => {
+      const result = await transaction(cb);
+      events.push('commit');
+      return result;
+    });
+    return { ...h, events };
+  }
+  type Harness = ReturnType<typeof harness>;
+
+  function spySchedule(h: Harness) {
+    return jest.spyOn(h.service, 'scheduleAutomaticStockPush').mockImplementation(async () => {
+      h.events.push('schedule');
+    });
+  }
+
+  function seedWith(h: Harness, sn: string, status: OrderStatus, variantId: string, moves: StockMovementType[] = []) {
+    const order = seedOrder(h.db, sn, status, [synced(status)]);
+    const sku = h.db.variants.find((v) => v.id === variantId)!.sku;
+    order.items = [{ variantId, sku, quantity: 1 }];
+    for (const type of moves) {
+      h.db.movements.push({ id: `seed-${sn}-${type}`, warehouseId: 'wh-1', variantId, type, quantity: 1, referenceId: order.id });
+    }
+    return order;
+  }
+
+  const scheduledAfterLastCommit = (events: string[]) =>
+    events.includes('schedule') && events.lastIndexOf('commit') < events.indexOf('schedule');
+
+  it('schedules once per sync run with the variants of the orders whose stock moved, after the last commit', async () => {
+    const h = harness();
+    const schedule = spySchedule(h);
+    seedWith(h, 'SN-2', OrderStatus.NEW, 'v-c');
+    seedWith(h, 'SN-3', OrderStatus.CONFIRMED, 'v-d', [StockMovementType.RESERVE]);
+    seedWith(h, 'SN-4', OrderStatus.SHIPPING, 'v-e', [StockMovementType.RESERVE, StockMovementType.DEDUCT]);
+    const lastSyncedAt = h.db.connections[0].lastSyncedAt;
+
+    const log = await h.sync([
+      extOrder('SN-1', ['SKU-A', 'SKU-B']),
+      extOrder('SN-2', ['SKU-C'], { status: OrderStatus.CONFIRMED }),
+      extOrder('SN-3', ['SKU-D'], { status: OrderStatus.PACKING }),
+      extOrder('SN-4', ['SKU-E'], { status: OrderStatus.SHIPPING }),
+      extOrder('SN-5', ['NOT-MAPPED']),
+    ]);
+
+    expect(schedule).toHaveBeenCalledTimes(1);
+    const [organizationId, variantIds] = schedule.mock.calls[0];
+    expect(organizationId).toBe(ORG);
+    expect([...new Set(variantIds)].sort()).toEqual(['v-a', 'v-b', 'v-c']);
+    expect(h.events.filter((e) => e === 'commit')).toHaveLength(4);
+    expect(scheduledAfterLastCommit(h.events)).toBe(true);
+    expect(log).toMatchObject({
+      status: SyncJobStatus.FAILED,
+      summary: 'Imported 1 order(s), updated 2, unchanged 1, not imported 1',
+    });
+    expect(h.db.connections[0].lastSyncedAt).toBe(lastSyncedAt);
+  });
+
+  it.each<[string, (h: Harness) => NormalizedExternalOrder[], Row]>([
+    ["the shop's first sync, whose orders are imported untracked", () => [extOrder('SN-1', ['SKU-A'])], { lastSyncedAt: null }],
+    [
+      'only unchanged orders',
+      (h) => {
+        seedWith(h, 'SN-4', OrderStatus.CONFIRMED, 'v-e', [StockMovementType.RESERVE]);
+        return [extOrder('SN-4', ['SKU-E'])];
+      },
+      TRACKED,
+    ],
+    ['an empty order list', () => [], TRACKED],
+    ['only held-back orders', () => [extOrder('SN-5', ['NOT-MAPPED'])], TRACKED],
+  ])('makes no call for a run with %s', async (_label, orders, conn) => {
+    const h = harness(conn);
+    const schedule = spySchedule(h);
+    await h.sync(orders(h));
+    expect(schedule).not.toHaveBeenCalled();
+  });
+
+  it('schedules the orders saved before a run fails part way, and the run still fails as before', async () => {
+    const h = harness();
+    const schedule = spySchedule(h);
+    const create = h.prisma.order.create.getMockImplementation()!;
+    h.prisma.order.create.mockImplementationOnce(create).mockRejectedValueOnce(new Error('write failed'));
+
+    const error = await h.sync([extOrder('SN-1', ['SKU-A']), extOrder('SN-2', ['SKU-B'])]).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe('write failed');
+    expect(h.db.logs[0]).toMatchObject({ status: SyncJobStatus.FAILED, errorMessage: 'write failed' });
+    expect(schedule).toHaveBeenCalledTimes(1);
+    expect(schedule).toHaveBeenCalledWith(ORG, ['v-a']);
+  });
+
+  it('makes no call when the connection read fails', async () => {
+    const h = harness();
+    const schedule = spySchedule(h);
+    h.prisma.channelConnection.findUniqueOrThrow.mockRejectedValueOnce(new Error('read failed'));
+    await expect(h.sync([extOrder('SN-1', ['SKU-A'])])).rejects.toThrow('read failed');
+    expect(schedule).not.toHaveBeenCalled();
+  });
+
+  describe('webhook event', () => {
+    it('schedules once for an order imported arriving confirmed, after the commit', async () => {
+      const h = harness();
+      const schedule = spySchedule(h);
+      const event = await h.webhook(extOrder('SN-1', ['SKU-A', 'SKU-B']));
+      expect(schedule).toHaveBeenCalledTimes(1);
+      const [organizationId, variantIds] = schedule.mock.calls[0];
+      expect(organizationId).toBe(ORG);
+      expect([...new Set(variantIds)].sort()).toEqual(['v-a', 'v-b']);
+      expect(scheduledAfterLastCommit(h.events)).toBe(true);
+      expect(event.status).toBe(WebhookStatus.PROCESSED);
+      expect(h.db.logs).toEqual([
+        expect.objectContaining({
+          jobType: 'PROCESS_WEBHOOK',
+          status: SyncJobStatus.COMPLETED,
+          summary: 'Webhook E-1: imported order SN-1',
+        }),
+      ]);
+    });
+
+    it('schedules once for a status change that moves stock', async () => {
+      const h = harness();
+      const schedule = spySchedule(h);
+      seedWith(h, 'SN-2', OrderStatus.NEW, 'v-c');
+      const event = await h.webhook(extOrder('SN-2', ['SKU-C'], { status: OrderStatus.CONFIRMED }));
+      expect(schedule).toHaveBeenCalledTimes(1);
+      expect(schedule).toHaveBeenCalledWith(ORG, ['v-c']);
+      expect(scheduledAfterLastCommit(h.events)).toBe(true);
+      expect(event.status).toBe(WebhookStatus.PROCESSED);
+      expect(h.db.logs).toEqual([
+        expect.objectContaining({ status: SyncJobStatus.COMPLETED, summary: 'Webhook E-1: updated status of order SN-2' }),
+      ]);
+    });
+
+    it('makes no call for an unchanged order', async () => {
+      const h = harness();
+      const schedule = spySchedule(h);
+      seedWith(h, 'SN-4', OrderStatus.CONFIRMED, 'v-e', [StockMovementType.RESERVE]);
+      const event = await h.webhook(extOrder('SN-4', ['SKU-E']));
+      expect(event.status).toBe(WebhookStatus.PROCESSED);
+      expect(schedule).not.toHaveBeenCalled();
+    });
+
+    it('makes no call for a status change without a stock move', async () => {
+      const h = harness();
+      const schedule = spySchedule(h);
+      seedWith(h, 'SN-3', OrderStatus.CONFIRMED, 'v-d', [StockMovementType.RESERVE]);
+      const event = await h.webhook(extOrder('SN-3', ['SKU-D'], { status: OrderStatus.PACKING }));
+      expect(event.status).toBe(WebhookStatus.PROCESSED);
+      expect(h.db.orders.find((o) => o.externalOrderId === 'SN-3')!.status).toBe(OrderStatus.PACKING);
+      expect(schedule).not.toHaveBeenCalled();
+    });
+
+    it('makes no call for a held-back order', async () => {
+      const h = harness();
+      const schedule = spySchedule(h);
+      const event = await h.webhook(extOrder('SN-5', ['NOT-MAPPED']));
+      expect(event.status).toBe(WebhookStatus.FAILED);
+      expect(schedule).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['an event without an order', { shopId: 'shop-1', payload: {} }],
+      ['an event without a matching shop', { shopId: 'shop-unknown', payload: { order: extOrder('SN-1', ['SKU-A']) } }],
+    ])('makes no call for %s', async (_label, fields) => {
+      const h = harness();
+      const schedule = spySchedule(h);
+      const event = { id: 'evt-x', provider: SalesChannel.SHOPEE, externalEventId: 'E-X', status: WebhookStatus.PENDING, ...fields };
+      h.db.events.push(event);
+      await h.service.executeWebhookEvent(event.id);
+      expect(h.db.events[0].status).toBe(WebhookStatus.IGNORED);
+      expect(schedule).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('scheduling trouble', () => {
+    const run = (h: Harness, kind: 'sync' | 'webhook') =>
+      kind === 'sync' ? h.sync([extOrder('SN-1', ['SKU-A'])]) : h.webhook(extOrder('SN-1', ['SKU-A']));
+
+    function expectFinished(h: Harness, kind: 'sync' | 'webhook') {
+      if (kind === 'sync') {
+        expect(h.db.logs[0]).toMatchObject({
+          status: SyncJobStatus.COMPLETED,
+          summary: 'Imported 1 order(s), updated 0, unchanged 0',
+        });
+        expect(h.db.connections[0].lastSyncedAt).toEqual(NOW);
+      } else {
+        expect(h.db.events[0].status).toBe(WebhookStatus.PROCESSED);
+        expect(h.db.logs).toEqual([
+          expect.objectContaining({ jobType: 'PROCESS_WEBHOOK', status: SyncJobStatus.COMPLETED }),
+        ]);
+      }
+    }
+
+    it.each(['sync', 'webhook'] as const)(
+      'a %s that moved stock ends as before with one warning naming only the type when the shop query throws',
+      async (kind) => {
+        const h = harness();
+        h.prisma.channelConnection.findMany.mockRejectedValueOnce(new Error(REDIS_ERROR));
+        await run(h, kind);
+        expect(h.prisma.channelConnection.findMany).toHaveBeenCalledTimes(1);
+        expectFinished(h, kind);
+        expect(loggerOutput).toEqual([`${SCHEDULE_WARNING}: Error`]);
+        expect(loggerOutput.join('\n')).not.toMatch(/ECONNREFUSED|10\.1\.2\.3/);
+      },
+    );
+
+    it.each(['sync', 'webhook'] as const)(
+      'a %s that moved stock ends as before after 2000 ms when the shop query never settles',
+      async (kind) => {
+        const h = harness();
+        h.prisma.channelConnection.findMany.mockImplementationOnce(() => new Promise(() => undefined));
+        let finished = false;
+        const pending = run(h, kind).then(() => {
+          finished = true;
+        });
+        for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+        expect(h.prisma.channelConnection.findMany).toHaveBeenCalledTimes(1);
+        await jest.advanceTimersByTimeAsync(1999);
+        expect(finished).toBe(false);
+        await jest.advanceTimersByTimeAsync(1);
+        await pending;
+        expectFinished(h, kind);
+        expect(loggerOutput).toEqual([`${SCHEDULE_WARNING}: timed out`]);
+      },
+    );
   });
 });

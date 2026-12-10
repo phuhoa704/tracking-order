@@ -111,6 +111,28 @@ export function useChannels(onDataChanged: () => void, onToast: (msg: string) =>
     [loadChannels, onDataChanged, onToast],
   );
 
+  const setAutoPushStock = useCallback(
+    async (connId: string, enabled: boolean): Promise<boolean> => {
+      setBusy(`${connId}:auto-push-stock`);
+      try {
+        const { data } = await apiClient.patch<{ id: string; autoPushStock: boolean }>(
+          `/channels/${connId}/auto-push-stock`,
+          { enabled },
+        );
+        setChannels((prev) =>
+          prev.map((c) => (c.id === connId ? { ...c, autoPushStock: data.autoPushStock } : c)),
+        );
+        return true;
+      } catch (err: any) {
+        onToast(err.message || 'Failed to change Auto push stock');
+        return false;
+      } finally {
+        setBusy(null);
+      }
+    },
+    [onToast],
+  );
+
   const mapSku = useCallback(
     async (connId: string, variantId: string, externalItemId: string, externalSku: string) => {
       setBusy('map-sku');
@@ -175,6 +197,7 @@ export function useChannels(onDataChanged: () => void, onToast: (msg: string) =>
     startShopeeConnect,
     completeShopeeConnect,
     triggerChannelAction,
+    setAutoPushStock,
     mapSku,
     deleteMapping,
     retrySyncLog,

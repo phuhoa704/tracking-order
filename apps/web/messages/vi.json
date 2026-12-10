@@ -165,7 +165,12 @@
     "backToChannels": "Quay lại Kênh bán",
     "expiredNotice": "Ủy quyền Shopee đã hết hạn. Chủ sở hữu (Owner) hoặc Quản lý (Manager) cần kết nối lại gian hàng.",
     "refreshFailedNotice": "Làm mới token Shopee thất bại ({error}) lúc {time}. Lần kiểm tra tiếp theo sẽ thử lại.",
-    "reconnect": "Kết nối lại"
+    "reconnect": "Kết nối lại",
+    "autoPushStock": "Tự động đẩy tồn kho",
+    "autoPushStockOn": "Tự động đẩy tồn kho: Bật",
+    "autoPushStockOff": "Tự động đẩy tồn kho: Tắt",
+    "autoPushStockTurnedOn": "Đã bật tự động đẩy tồn kho cho {shop}",
+    "autoPushStockTurnedOff": "Đã tắt tự động đẩy tồn kho cho {shop}"
   },
   "fulfillment": {
     "pendingTitle": "Đơn chờ tạo vận đơn",

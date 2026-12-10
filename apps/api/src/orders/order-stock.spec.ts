@@ -1,6 +1,7 @@
 import 'reflect-metadata';
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Logger, NotFoundException } from '@nestjs/common';
 import { OrderStatus, StockMovementType } from '@oms/database';
+import { ChannelSyncService } from '../channels/channel-sync.service';
 import { OrdersController } from './orders.module';
 import { OrderStockPhase, OrderStockStep, orderStockPhase, plannedStockMoves } from './order-stock';
 
@@ -100,7 +101,7 @@ function makeDb() {
 }
 type Db = ReturnType<typeof makeDb>;
 
-function createPrisma(db: Db) {
+function createPrisma(db: Db, onCommit: () => void = () => undefined) {
   let seq = 0;
   const levelOf = (key: Row) =>
     db.levels.find((l) => l.warehouseId === key.warehouseId && l.variantId === key.variantId);
@@ -174,7 +175,9 @@ function createPrisma(db: Db) {
       const { trace, locks, ...data } = db;
       const snapshot = structuredClone(data);
       try {
-        return await cb(tx);
+        const result = await cb(tx);
+        onCommit();
+        return result;
       } catch (err) {
         for (const key of Object.keys(snapshot) as (keyof typeof snapshot)[]) {
           db[key].splice(0, db[key].length, ...snapshot[key]);
@@ -192,6 +195,7 @@ interface SeedOptions {
   items?: { variantId: string; sku: string; quantity: number }[];
   levels?: { variantId: string; onHand: number; reserved: number }[];
   customer?: { returnedOrders: number; riskFlag: boolean };
+  channelSync?: ChannelSyncService;
 }
 
 const MOVE_QUANTITY: Record<StockMovementType, (q: number) => number> = {
@@ -233,13 +237,19 @@ function setup(opts: SeedOptions) {
       });
     }
   }
-  const prisma = createPrisma(db);
-  const controller = new OrdersController(prisma as any, {} as any);
+  let commits = 0;
+  const commitsAtSchedule: number[] = [];
+  const prisma = createPrisma(db, () => commits++);
+  const schedule = jest.fn(async (_organizationId: string, _variantIds: string[]) => {
+    commitsAtSchedule.push(commits);
+  });
+  const channelSync = opts.channelSync ?? ({ scheduleAutomaticStockPush: schedule } as unknown as ChannelSyncService);
+  const controller = new OrdersController(prisma as any, {} as any, channelSync);
   const seededMovements = db.movements.length;
   const transition = (status: OrderStatus) => controller.transitionStatus(USER, order.id, { status } as any);
   const newMovements = () => db.movements.slice(seededMovements);
   const level = (variantId = 'v-1') => db.levels.find((l) => l.variantId === variantId);
-  return { db, prisma, transition, newMovements, level };
+  return { db, prisma, controller, schedule, commitsAtSchedule, transition, newMovements, level };
 }
 
 describe('staff status change: stock results', () => {
@@ -552,5 +562,158 @@ describe('staff status change: lock and errors', () => {
     await expect(h.transition(OrderStatus.SHIPPING)).rejects.toThrow('Cannot transition order from NEW to SHIPPING');
     expect(h.db.movements).toEqual([]);
     expect(h.level()).toMatchObject({ onHand: 10, reserved: 4 });
+  });
+});
+
+const SCHEDULE_WARNING = 'Automatic stock push could not be scheduled';
+const REDIS_ERROR = 'connect ECONNREFUSED 10.1.2.3:6379';
+const TWO_VARIANTS = [
+  { variantId: 'v-1', sku: 'SKU-1', quantity: 2 },
+  { variantId: 'v-2', sku: 'SKU-2', quantity: 1 },
+];
+const TWO_LEVELS = [
+  { variantId: 'v-1', onHand: 10, reserved: 4 },
+  { variantId: 'v-2', onHand: 10, reserved: 4 },
+];
+
+function realChannelSync(findMany: jest.Mock) {
+  const queue = { add: jest.fn(async () => ({ id: 'auto-job' })) };
+  const service = new ChannelSyncService(
+    { channelConnection: { findMany } } as any,
+    {} as any,
+    {} as any,
+    {} as any,
+    {} as any,
+    queue as any,
+  );
+  return { service, queue };
+}
+
+describe('staff status change: automatic stock push', () => {
+  const R = StockMovementType.RESERVE;
+  const D = StockMovementType.DEDUCT;
+  let loggerOutput: string[];
+
+  beforeEach(() => {
+    loggerOutput = [];
+    for (const level of ['log', 'warn', 'error', 'debug', 'verbose'] as const) {
+      jest.spyOn(Logger.prototype, level).mockImplementation((...args: unknown[]) => {
+        loggerOutput.push(args.map(String).join(' '));
+      });
+    }
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  it.each<[OrderStatus, OrderStatus, StockMovementType[], Row, Row]>([
+    [OrderStatus.NEW, OrderStatus.CONFIRMED, [], { onHand: 10, reserved: 6 }, { onHand: 10, reserved: 5 }],
+    [OrderStatus.CONFIRMED, OrderStatus.CANCELLED, [R], { onHand: 10, reserved: 2 }, { onHand: 10, reserved: 3 }],
+    [OrderStatus.RETURNING, OrderStatus.RETURNED, [R, D], { onHand: 12, reserved: 4 }, { onHand: 11, reserved: 4 }],
+    [OrderStatus.READY_TO_SHIP, OrderStatus.SHIPPING, [R], { onHand: 8, reserved: 2 }, { onHand: 9, reserved: 3 }],
+  ])('schedules the push once after the save on %s -> %s', async (from, to, movements, level1, level2) => {
+    const h = setup({ status: from, movements, items: TWO_VARIANTS, levels: TWO_LEVELS });
+
+    const answer = await h.transition(to);
+
+    expect(h.schedule).toHaveBeenCalledTimes(1);
+    expect(h.schedule).toHaveBeenCalledWith(ORG, ['v-1', 'v-2']);
+    expect(h.commitsAtSchedule).toEqual([1]);
+    expect(answer).toEqual(h.db.orders[0]);
+    expect(answer).not.toHaveProperty('movedVariantIds');
+    expect(answer).toMatchObject({ id: 'order-1', status: to });
+    expect(h.level('v-1')).toMatchObject(level1);
+    expect(h.level('v-2')).toMatchObject(level2);
+    expect(h.newMovements()).toHaveLength(2);
+    expect(h.db.history).toEqual([expect.objectContaining({ fromState: from, toState: to, changedBy: USER.email })]);
+  });
+
+  it.each<[string, OrderStatus, OrderStatus, StockMovementType[]]>([
+    ['a change without stock move', OrderStatus.CONFIRMED, OrderStatus.PACKING, [R]],
+    ['a delivery of a deducted order', OrderStatus.SHIPPING, OrderStatus.DELIVERED, [R, D]],
+    ['a cancel of an order the first sync marked untracked', OrderStatus.CONFIRMED, OrderStatus.CANCELLED, [StockMovementType.ADJUSTMENT]],
+  ])('schedules nothing for %s (%s -> %s)', async (_name, from, to, movements) => {
+    const h = setup({ status: from, movements, items: TWO_VARIANTS, levels: TWO_LEVELS });
+    const answer = await h.transition(to);
+    expect(answer).toMatchObject({ status: to });
+    expect(h.newMovements()).toEqual([]);
+    expect(h.schedule).not.toHaveBeenCalled();
+  });
+
+  it('schedules nothing for a transition the status flow refuses', async () => {
+    const h = setup({ status: OrderStatus.NEW });
+    await expect(h.transition(OrderStatus.SHIPPING)).rejects.toThrow('Cannot transition order from NEW to SHIPPING');
+    expect(h.schedule).not.toHaveBeenCalled();
+  });
+
+  it('schedules nothing when a shortage refuses the change and nothing is saved', async () => {
+    const h = setup({ status: OrderStatus.NEW, levels: [{ variantId: 'v-1', onHand: 10, reserved: 9 }] });
+    await expect(h.transition(OrderStatus.CONFIRMED)).rejects.toThrow(
+      'Insufficient available stock for SKU SKU-1 (available: 1, requested: 2)',
+    );
+    expect(h.db.movements).toEqual([]);
+    expect(h.db.orders[0].status).toBe(OrderStatus.NEW);
+    expect(h.schedule).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, (h: ReturnType<typeof setup>) => Promise<unknown>]>([
+    ['an unknown order', (h) => h.controller.transitionStatus(USER, 'order-unknown', { status: OrderStatus.CONFIRMED } as any)],
+    [
+      'an order of another organization',
+      (h) => {
+        h.db.orders[0].organizationId = 'org-b';
+        return h.transition(OrderStatus.CONFIRMED);
+      },
+    ],
+  ])('schedules nothing for %s (404)', async (_name, run) => {
+    const h = setup({ status: OrderStatus.NEW });
+    const error = await run(h).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(NotFoundException);
+    expect((error as Error).message).toBe('Order not found');
+    expect(h.schedule).not.toHaveBeenCalled();
+  });
+
+  it('answers the same when the shop query fails and logs only the error name', async () => {
+    const baseline = await setup({ status: OrderStatus.NEW }).transition(OrderStatus.CONFIRMED);
+    const findMany = jest.fn(async () => {
+      throw new Error(REDIS_ERROR);
+    });
+    const { service, queue } = realChannelSync(findMany);
+    const h = setup({ status: OrderStatus.NEW, channelSync: service });
+
+    const answer = await h.transition(OrderStatus.CONFIRMED);
+
+    expect(answer).toEqual(baseline);
+    expect(findMany).toHaveBeenCalledTimes(1);
+    expect(queue.add).not.toHaveBeenCalled();
+    expect(loggerOutput).toEqual([`${SCHEDULE_WARNING}: Error`]);
+    for (const line of loggerOutput) {
+      expect(line).not.toContain('ECONNREFUSED');
+      expect(line).not.toContain('10.1.2.3');
+    }
+  });
+
+  it('answers 2 000 ms after the save when the shop query never settles', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate'] });
+    const findMany = jest.fn(() => new Promise<never>(() => undefined));
+    const { service } = realChannelSync(findMany);
+    const h = setup({ status: OrderStatus.NEW, channelSync: service });
+
+    let answer: unknown;
+    const pending = h.transition(OrderStatus.CONFIRMED).then((a) => (answer = a));
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+    expect(findMany).toHaveBeenCalledTimes(1);
+    expect(h.db.orders[0].status).toBe(OrderStatus.CONFIRMED);
+
+    await jest.advanceTimersByTimeAsync(1999);
+    expect(answer).toBeUndefined();
+    expect(loggerOutput).toEqual([]);
+
+    await jest.advanceTimersByTimeAsync(1);
+    await pending;
+    expect(answer).toMatchObject({ id: 'order-1', status: OrderStatus.CONFIRMED });
+    expect(loggerOutput).toEqual([`${SCHEDULE_WARNING}: timed out`]);
   });
 });

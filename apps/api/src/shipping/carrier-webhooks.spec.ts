@@ -1,9 +1,11 @@
 import 'reflect-metadata';
 import { INestApplication, Logger, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import { getQueueToken } from '@nestjs/bullmq';
 import { CarrierCode, OrderStatus, ShipmentStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { CryptoService } from '../channels/crypto.service';
+import { CHANNEL_SYNC_QUEUE, ChannelSyncService } from '../channels/channel-sync.service';
 import { GhnAdapter } from './adapters/ghn.adapter';
 import { GhtkAdapter } from './adapters/ghtk.adapter';
 import { ViettelPostAdapter } from './adapters/vtp.adapter';
@@ -88,6 +90,7 @@ let baseUrl: string;
 let db: ReturnType<typeof createPrisma>;
 let logged: unknown[][];
 let normalized: jest.SpyInstance[];
+const channelSync = { scheduleAutomaticStockPush: jest.fn(async () => undefined) };
 
 beforeAll(async () => {
   db = createPrisma();
@@ -100,6 +103,11 @@ beforeAll(async () => {
       ViettelPostAdapter,
       { provide: PrismaService, useValue: db.prisma },
       { provide: CryptoService, useValue: { encrypt: (v: string) => v, decrypt: (v: string) => v } },
+      { provide: ChannelSyncService, useValue: channelSync },
+      {
+        provide: getQueueToken(CHANNEL_SYNC_QUEUE),
+        useValue: { client: Promise.resolve({ status: 'ready', eval: async () => [1, 60000] }) },
+      },
     ],
   }).compile();
 
@@ -183,6 +191,7 @@ describe('carrier webhooks with the token of a connection of that carrier', () =
         data: { status: ShipmentStatus.PICKED },
       });
       expect(JSON.stringify(db.prisma.carrierConnection.findUnique.mock.calls)).not.toContain(conn.secret);
+      expect(channelSync.scheduleAutomaticStockPush).not.toHaveBeenCalled();
       expectNotLogged(conn.secret);
     },
   );

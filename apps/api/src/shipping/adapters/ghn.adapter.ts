@@ -8,9 +8,17 @@ import {
   ICarrierAdapter,
   NormalizedTrackingEvent,
 } from './carrier-adapter.interface';
-import { carrierStatus, carrierText, carrierTime, firstCarrierText, isPlainObject } from './carrier-payload';
+import {
+  CARRIER_CODE_MAX_LENGTH,
+  CARRIER_TEXT_MAX_LENGTH,
+  CarrierStatusMap,
+  carrierStatus,
+  carrierTime,
+  firstCarrierText,
+  isPlainObject,
+} from './carrier-payload';
 
-const GHN_STATUS_MAP: Readonly<Record<string, ShipmentStatus>> = {
+const GHN_STATUS_MAP: CarrierStatusMap = {
   ready_to_pick: ShipmentStatus.CREATED,
   picking: ShipmentStatus.PICKING,
   picked: ShipmentStatus.PICKED,
@@ -84,10 +92,15 @@ export class GhnAdapter implements ICarrierAdapter {
 
   normalizeTrackingWebhook(payload: unknown): NormalizedTrackingEvent | null {
     if (!isPlainObject(payload)) return null;
-    const trackingNumber = firstCarrierText(payload.OrderCode, payload.order_code, payload.trackingNumber);
+    const trackingNumber = firstCarrierText(
+      CARRIER_CODE_MAX_LENGTH,
+      payload.OrderCode,
+      payload.order_code,
+      payload.trackingNumber,
+    );
     if (!trackingNumber) return null;
 
-    const rawStatus = firstCarrierText(payload.Status, payload.status).toLowerCase();
+    const rawStatus = firstCarrierText(CARRIER_CODE_MAX_LENGTH, payload.Status, payload.status).toLowerCase();
     const status = carrierStatus(GHN_STATUS_MAP, rawStatus);
     if (!status) return null;
 
@@ -95,8 +108,9 @@ export class GhnAdapter implements ICarrierAdapter {
       carrier: CarrierCode.GHN,
       trackingNumber,
       status,
-      description: firstCarrierText(payload.Description, payload.Reason) || `GHN status: ${rawStatus}`,
-      location: firstCarrierText(payload.Warehouse, payload.location) || 'Bưu cục GHN',
+      description:
+        firstCarrierText(CARRIER_TEXT_MAX_LENGTH, payload.Description, payload.Reason) || `GHN status: ${rawStatus}`,
+      location: firstCarrierText(CARRIER_TEXT_MAX_LENGTH, payload.Warehouse, payload.location) || 'Bưu cục GHN',
       occurredAt: carrierTime(payload.Time, new Date()),
     };
   }

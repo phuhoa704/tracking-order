@@ -4,21 +4,29 @@ import { oneLine } from '../../channels/adapters/shopee-values';
 const MIN_YEAR = 1970;
 const MAX_YEAR = 9999;
 
+export const CARRIER_CODE_MAX_LENGTH = 64;
+export const CARRIER_TEXT_MAX_LENGTH = 500;
+
 export type CarrierStatusMap = Readonly<Record<string, ShipmentStatus>>;
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-export function carrierText(value: unknown): string {
-  if (typeof value === 'string') return oneLine(value.trim());
-  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+function cut(text: string, maxLength: number): string {
+  // Code points, so a character made of two UTF-16 units is never split.
+  return Array.from(text).slice(0, maxLength).join('').trim();
+}
+
+export function carrierText(value: unknown, maxLength: number): string {
+  if (typeof value === 'string') return cut(oneLine(value.trim()), maxLength);
+  if (typeof value === 'number' && Number.isFinite(value)) return cut(String(value), maxLength);
   return '';
 }
 
-export function firstCarrierText(...values: unknown[]): string {
+export function firstCarrierText(maxLength: number, ...values: unknown[]): string {
   for (const value of values) {
-    const text = carrierText(value);
+    const text = carrierText(value, maxLength);
     if (text) return text;
   }
   return '';

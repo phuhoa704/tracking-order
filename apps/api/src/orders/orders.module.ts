@@ -32,6 +32,7 @@ import {
 import { canTransitionOrderStatus, OrderStatus } from '@oms/shared';
 import { PrismaService } from '../prisma/prisma.module';
 import { AuthUser, CurrentUser, JwtAuthGuard } from '../auth/auth.decorators';
+import { ChannelSyncService } from '../channels/channel-sync.service';
 import { WarehousesService } from '../warehouses/warehouses.module';
 import { createWithOrderCode } from './order-code';
 import { lockOrder, moveOrderStock } from './order-stock';
@@ -135,6 +136,7 @@ export class OrdersController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly warehousesService: WarehousesService,
+    private readonly channelSync: ChannelSyncService,
   ) {}
 
   @Get('summary')
@@ -364,7 +366,7 @@ export class OrdersController {
     @Param('id') id: string,
     @Body() dto: TransitionOrderDto,
   ) {
-    return this.prisma.$transaction(async (tx) => {
+    const { updated, movedVariantIds } = await this.prisma.$transaction(async (tx) => {
       await lockOrder(tx, id, user.organizationId);
       const order = await tx.order.findFirst({
         where: { id, organizationId: user.organizationId },
@@ -378,7 +380,7 @@ export class OrdersController {
         throw new BadRequestException(`Cannot transition order from ${order.status} to ${dto.status}`);
       }
 
-      await moveOrderStock(tx, order, dto.status, { refuseShortage: order.status === DbOrderStatus.NEW });
+      const steps = await moveOrderStock(tx, order, dto.status, { refuseShortage: order.status === DbOrderStatus.NEW });
 
       if (order.status === DbOrderStatus.RETURNING && dto.status === DbOrderStatus.RETURNED) {
         if (order.customerId) {
@@ -413,8 +415,13 @@ export class OrdersController {
         include: { items: true, statusHistory: { orderBy: { createdAt: 'desc' } } },
       });
 
-      return updated;
+      return { updated, movedVariantIds: steps.length ? order.items.map((i) => i.variantId) : [] };
     });
+
+    if (movedVariantIds.length > 0) {
+      await this.channelSync.scheduleAutomaticStockPush(user.organizationId, movedVariantIds);
+    }
+    return updated;
   }
 }
 

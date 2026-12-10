@@ -135,7 +135,8 @@ describe('POST /orders with a clashing order code', () => {
       }),
     };
     const warehouses = { resolveOptimalWarehouse: jest.fn(async () => ({ warehouse: { id: 'wh-1' } })) };
-    const controller = new OrdersController(prisma as any, warehouses as any);
+    const channelSync = { scheduleAutomaticStockPush: jest.fn(async () => undefined) };
+    const controller = new OrdersController(prisma as any, warehouses as any, channelSync as any);
     db.customers.push({ id: 'cust-0', organizationId: ORG, phone: '0912345678', totalOrders: 2 });
     const create = () =>
       controller.create(USER, {
@@ -146,8 +147,15 @@ describe('POST /orders with a clashing order code', () => {
         shippingAddress: '1 Street',
         items: [{ variantId: 'v-1', quantity: 1 }],
       } as any);
-    return { db, tx, prisma, create };
+    return { db, tx, prisma, channelSync, create };
   }
+
+  it('creates a New order without scheduling an automatic stock push', async () => {
+    const h = setup();
+    const order = await h.create();
+    expect(order).toMatchObject({ status: OrderStatus.NEW });
+    expect(h.channelSync.scheduleAutomaticStockPush).not.toHaveBeenCalled();
+  });
 
   it('creates one order with a newly drawn code and counts the customer order once', async () => {
     jest.spyOn(Math, 'random').mockReturnValueOnce(0.1).mockReturnValueOnce(0.2);
