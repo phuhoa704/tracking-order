@@ -15,6 +15,7 @@ import {
   UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
+import { createHash } from 'crypto';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import type { Request } from 'express';
 import { IsBoolean, IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
@@ -39,6 +40,10 @@ export const SYNC_LOG_JOB_TYPES: string[] = [
   'REFRESH_TOKEN',
 ];
 export const SYNC_LOGS_PER_JOB_TYPE = 30;
+
+export function webhookBodyEventId(rawBody: Buffer | undefined): string {
+  return `sha256:${createHash('sha256').update(rawBody ?? Buffer.alloc(0)).digest('hex')}`;
+}
 
 export const CONNECTION_PUBLIC_SELECT = {
   id: true,
@@ -116,7 +121,7 @@ export class ChannelsController {
         _count: { select: { listings: true } },
         listings: {
           include: {
-            variant: { include: { product: { select: { name: true } } } },
+            variant: { include: { product: { select: { name: true, organizationId: true } } } },
           },
           orderBy: { createdAt: 'desc' },
         },
@@ -129,8 +134,15 @@ export class ChannelsController {
       },
       orderBy: { createdAt: 'desc' },
     });
-    return connections.map(({ syncJobLogs, ...rest }) => ({
+    return connections.map(({ syncJobLogs, listings, ...rest }) => ({
       ...rest,
+      listings: listings.map(({ variant, ...listing }) => ({
+        ...listing,
+        variant:
+          variant.product.organizationId === user.organizationId
+            ? { ...variant, product: { name: variant.product.name } }
+            : null,
+      })),
       tokenRefreshFailure: tokenRefreshFailureOf(rest, syncJobLogs?.[0]),
     }));
   }
@@ -463,7 +475,7 @@ export class WebhooksController {
       shopeeId(body?.msg_id) ||
       shopeeId(body?.data?.ordersn) ||
       shopeeId(body?.data?.order_id) ||
-      String(Date.now());
+      webhookBodyEventId(req.rawBody);
     const shopId = shopeeId(body?.shop_id) || undefined;
     const eventType = shopeeId(body?.type) || shopeeId(body?.code) || 'ORDER_EVENT';
 
@@ -475,16 +487,26 @@ export class WebhooksController {
       return { ok: true, deduplicated: true, webhookEventId: existing.id };
     }
 
-    const event = await this.prisma.webhookEvent.create({
-      data: {
-        provider,
-        externalEventId,
-        shopId,
-        eventType,
-        payload: body,
-        status: WebhookStatus.PENDING,
-      },
-    });
+    let event: { id: string };
+    try {
+      event = await this.prisma.webhookEvent.create({
+        data: {
+          provider,
+          externalEventId,
+          shopId,
+          eventType,
+          payload: body,
+          status: WebhookStatus.PENDING,
+        },
+      });
+    } catch (err) {
+      if (!isUniqueConstraintError(err)) throw err;
+      const stored = await this.prisma.webhookEvent.findUnique({
+        where: { provider_externalEventId: { provider, externalEventId } },
+      });
+      if (!stored) throw err;
+      return { ok: true, deduplicated: true, webhookEventId: stored.id };
+    }
 
     await this.syncService.enqueueWebhookProcessing(event.id);
     return { ok: true, deduplicated: false, webhookEventId: event.id };

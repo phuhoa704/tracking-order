@@ -437,16 +437,18 @@ enum ShipmentStatus {
 }
 
 model CarrierConnection {
-  id             String           @id @default(cuid())
-  organizationId String
-  carrier        CarrierCode
-  accountName    String
-  shopId         String?
-  apiTokenEnc    String?
-  isSandbox      Boolean          @default(true)
-  status         ConnectionStatus @default(CONNECTED)
-  createdAt      DateTime         @default(now())
-  updatedAt      DateTime         @updatedAt
+  id                 String           @id @default(cuid())
+  organizationId     String
+  carrier            CarrierCode
+  accountName        String
+  shopId             String?
+  apiTokenEnc        String?
+  webhookSecretHash  String?          @unique
+  webhookSecretSetAt DateTime?
+  isSandbox          Boolean          @default(true)
+  status             ConnectionStatus @default(CONNECTED)
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 

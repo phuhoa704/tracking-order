@@ -1,15 +1,24 @@
 import 'reflect-metadata';
+import { createHash } from 'crypto';
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
 import { ConfigService } from '@nestjs/config';
 import { Logger } from '@nestjs/common';
-import { Queue } from 'bullmq';
-import { ConnectionStatus, OrderStatus, PaymentMethod, SalesChannel } from '@oms/database';
-import { seedFailureText } from '../../../../packages/database/prisma/seed';
+import { Queue, UnrecoverableError } from 'bullmq';
+import { ConnectionStatus, OrderStatus, PaymentMethod, Prisma, SalesChannel } from '@oms/database';
+import {
+  SeedRefusal,
+  parseSeedDemo,
+  parseSeedOwner,
+  seed,
+  seedFailureText,
+} from '../../../../packages/database/prisma/seed';
 import { PrismaService } from '../prisma/prisma.module';
 import { ShopeeApiError, ShopeeClient } from './adapters/shopee-client';
 import { ShopeeOrderDetail, fetchShopeeOrders, normalizeShopeeOrder } from './adapters/shopee-orders';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
-import { ChannelSyncService } from './channel-sync.service';
-import { WebhooksController } from './channels.controller';
+import { ChannelSyncService, safeErrorText, safeJobError } from './channel-sync.service';
+import { WebhooksController, webhookBodyEventId } from './channels.controller';
 import { CryptoService } from './crypto.service';
 import { ShopeeTokenRefreshService } from './shopee-token-refresh.service';
 
@@ -21,6 +30,7 @@ const SHOP_ID = '88201944';
 const REFRESH_PATH = '/api/v2/auth/access_token/get';
 const DETAIL_PATH = '/api/v2/order/get_order_detail';
 const LINE_BREAK = /[\r\n]/;
+const EMPTY_OBJECT_BODY_ID = 'sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a';
 
 function configOf(values: Record<string, string | undefined>): ConfigService {
   return {
@@ -203,15 +213,66 @@ describe('Shopee order fetch warn lines', () => {
   });
 });
 
+describe('channel job error text on one line', () => {
+  const RAW = 'first\tsecond\u2028third\u001b[31mfourth\u0085fifth';
+  const FLAT = 'first second third [31mfourth fifth';
+
+  function withMessage<T extends Error>(err: T, message: string): T {
+    return Object.assign(err, { message });
+  }
+
+  it.each([
+    ['Error', new Error(RAW)],
+    ['ShopeeApiError', withMessage(new ShopeeApiError('/p', 'code', 'm'), RAW)],
+    ['UnrecoverableError', new UnrecoverableError(RAW)],
+  ])('turns every run of control characters in a kept %s message into one space', (_name, err) => {
+    expect(safeErrorText(err)).toBe(FLAT);
+  });
+
+  it('gives the job the same one-line text', () => {
+    expect(safeJobError(new Error(RAW)).message).toBe(FLAT);
+  });
+
+  it('answers Unknown error for a message of only control characters', () => {
+    expect(safeErrorText(new Error('\n\t\u2029'))).toBe('Unknown error');
+  });
+
+  it('flattens a long message before cutting it to 300 characters', () => {
+    const message = 'x'.repeat(150) + '\t\t' + 'y'.repeat(248);
+
+    expect(message).toHaveLength(400);
+    expect(safeErrorText(new Error(message))).toBe('x'.repeat(150) + ' ' + 'y'.repeat(149));
+  });
+
+  it('flattens the name of another error type and the name and code of a Prisma error', () => {
+    const typeError = Object.assign(new TypeError('secret detail'), { name: 'Bad\nName' });
+    const prismaError = Object.assign(new Error('query args'), {
+      name: 'PrismaClientKnownRequestError',
+      code: 'P2\r\n002',
+    });
+    const controlOnlyName = Object.assign(new TypeError('secret detail'), { name: '\u0000\t' });
+
+    expect(safeErrorText(typeError)).toBe('Bad Name');
+    expect(safeErrorText(prismaError)).toBe('Database error PrismaClientKnownRequestError P2 002');
+    expect(safeErrorText(controlOnlyName)).toBe('Unknown error');
+  });
+});
+
 describe('webhook receive field coercion', () => {
   function build() {
     const created: Row[] = [];
     const prisma = {
       webhookEvent: {
-        findUnique: jest.fn(async () => null),
+        findUnique: jest.fn(async (args: Row): Promise<Row | null> => {
+          const key = args.where.provider_externalEventId;
+          return (
+            created.find((row) => row.provider === key.provider && row.externalEventId === key.externalEventId) ?? null
+          );
+        }),
         create: jest.fn(async (args: Row) => {
-          created.push(args.data);
-          return { id: `evt-${created.length}`, ...args.data };
+          const row = { id: `evt-${created.length + 1}`, ...args.data };
+          created.push(row);
+          return row;
         }),
       },
     };
@@ -224,8 +285,11 @@ describe('webhook receive field coercion', () => {
       sync as unknown as ChannelSyncService,
     );
     const req = { rawBody: Buffer.from('{}') } as any;
-    return { controller, created, req };
+    return { controller, created, req, prisma, sync };
   }
+
+  const rawOf = (text: string) => ({ rawBody: Buffer.from(text) }) as any;
+  const bodyId = (text: string) => `sha256:${createHash('sha256').update(Buffer.from(text)).digest('hex')}`;
 
   beforeEach(() => {
     jest.spyOn(Date, 'now').mockReturnValue(1_760_000_000_123);
@@ -243,7 +307,7 @@ describe('webhook receive field coercion', () => {
 
     expect(created[0]).toMatchObject({
       provider: SalesChannel.SHOPEE,
-      externalEventId: '1760000000123',
+      externalEventId: EMPTY_OBJECT_BODY_ID,
       eventType: 'ORDER_EVENT',
       payload: body,
     });
@@ -268,6 +332,101 @@ describe('webhook receive field coercion', () => {
 
     expect(created[0]).toMatchObject({ externalEventId: '123', shopId: '456', eventType: '3', payload: body });
     expect(created[1]).toMatchObject({ externalEventId: 'E-1 X', shopId: '7 8', eventType: 'ORDER STATUS' });
+  });
+
+  it('ids a body without an event id by the SHA-256 of its raw bytes, never the time', async () => {
+    const { controller, created } = build();
+    const shopee = '{"shop_id":1,"data":{"ordersn":""}}';
+    const tiktok = '{"event_id":"","data":{"order_id":{"x":1}}}';
+    const lazada = '{"msg_id":false,"data":[1]}';
+
+    await controller.receiveShopee(rawOf(shopee), JSON.parse(shopee));
+    await controller.receiveTikTok(rawOf(tiktok), JSON.parse(tiktok));
+    await controller.receiveLazada(rawOf(lazada), JSON.parse(lazada));
+
+    expect(created.map((row) => [row.provider, row.externalEventId])).toEqual([
+      [SalesChannel.SHOPEE, bodyId(shopee)],
+      [SalesChannel.TIKTOK_SHOP, bodyId(tiktok)],
+      [SalesChannel.LAZADA, bodyId(lazada)],
+    ]);
+    for (const row of created) {
+      expect(row.externalEventId).toMatch(/^sha256:[0-9a-f]{64}$/);
+      expect(row.externalEventId).not.toContain('1760000000123');
+    }
+  });
+
+  it('hashes the raw body bytes, and no body as empty bytes', () => {
+    expect(webhookBodyEventId(Buffer.from('{}'))).toBe(EMPTY_OBJECT_BODY_ID);
+    expect(webhookBodyEventId(undefined)).toBe(
+      'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    );
+  });
+
+  it('stores the same raw body without an event id once and queues it once', async () => {
+    const { controller, created, sync } = build();
+    const raw = '{"shop_id":"7","data":{"status":"READY_TO_SHIP"}}';
+
+    const first = await controller.receiveShopee(rawOf(raw), JSON.parse(raw));
+    const second = await controller.receiveShopee(rawOf(raw), JSON.parse(raw));
+    const other = await controller.receiveShopee(rawOf(`${raw} `), JSON.parse(raw));
+
+    expect(first).toEqual({ ok: true, deduplicated: false, webhookEventId: 'evt-1' });
+    expect(second).toEqual({ ok: true, deduplicated: true, webhookEventId: 'evt-1' });
+    expect(other).toEqual({ ok: true, deduplicated: false, webhookEventId: 'evt-2' });
+    expect(created).toHaveLength(2);
+    expect(sync.enqueueWebhookProcessing.mock.calls).toEqual([['evt-1'], ['evt-2']]);
+  });
+
+  function uniqueKeyError() {
+    return new Prisma.PrismaClientKnownRequestError('Unique constraint failed', { code: 'P2002', clientVersion: 'test' });
+  }
+
+  it('answers a unique-key race on the event write as deduplicated without queuing', async () => {
+    const { controller, prisma, sync } = build();
+    prisma.webhookEvent.create.mockRejectedValueOnce(uniqueKeyError());
+    prisma.webhookEvent.findUnique
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ id: 'evt-stored', provider: SalesChannel.SHOPEE, externalEventId: 'E-7' });
+
+    const answer = await controller.receiveShopee(rawOf('{"event_id":"E-7"}'), { event_id: 'E-7' });
+
+    expect(answer).toEqual({ ok: true, deduplicated: true, webhookEventId: 'evt-stored' });
+    expect(prisma.webhookEvent.findUnique).toHaveBeenCalledTimes(2);
+    expect(prisma.webhookEvent.findUnique).toHaveBeenLastCalledWith({
+      where: { provider_externalEventId: { provider: SalesChannel.SHOPEE, externalEventId: 'E-7' } },
+    });
+    expect(sync.enqueueWebhookProcessing).not.toHaveBeenCalled();
+  });
+
+  it('rethrows the unique-key error unchanged when the re-read finds no event', async () => {
+    const { controller, prisma, sync } = build();
+    const raced = uniqueKeyError();
+    prisma.webhookEvent.create.mockRejectedValueOnce(raced);
+
+    const error = await controller
+      .receiveShopee(rawOf('{"event_id":"E-8"}'), { event_id: 'E-8' })
+      .catch((e: unknown) => e);
+
+    expect(error).toBe(raced);
+    expect(prisma.webhookEvent.findUnique).toHaveBeenCalledTimes(2);
+    expect(sync.enqueueWebhookProcessing).not.toHaveBeenCalled();
+  });
+
+  it('rethrows another write error unchanged without a re-read', async () => {
+    const { controller, prisma, sync } = build();
+    const failure = new Prisma.PrismaClientKnownRequestError('Foreign key failed', {
+      code: 'P2003',
+      clientVersion: 'test',
+    });
+    prisma.webhookEvent.create.mockRejectedValueOnce(failure);
+
+    const error = await controller
+      .receiveShopee(rawOf('{"event_id":"E-9"}'), { event_id: 'E-9' })
+      .catch((e: unknown) => e);
+
+    expect(error).toBe(failure);
+    expect(prisma.webhookEvent.findUnique).toHaveBeenCalledTimes(1);
+    expect(sync.enqueueWebhookProcessing).not.toHaveBeenCalled();
   });
 
   it('applies the same coercion to TikTok Shop and Lazada', async () => {
@@ -442,9 +601,96 @@ describe('seed failure output', () => {
     expect(seedFailureText(err)).toBe('Seed failed: PrismaClientInitializationError');
   });
 
-  it('prints other error types by name, plain errors unchanged and non-errors generically', () => {
+  it('prints other error types, plain errors included, by name and non-errors generically', () => {
     expect(seedFailureText(new TypeError('secret detail'))).toBe('Seed failed: TypeError');
-    expect(seedFailureText(new Error('SEED_OWNER_EMAIL is required'))).toBe('SEED_OWNER_EMAIL is required');
+    expect(seedFailureText(new Error('SEED_OWNER_EMAIL is required'))).toBe('Seed failed: Error');
     expect(seedFailureText('owner@example.com')).toBe('Seed failed');
+  });
+
+  it('never prints the message of a plain error it did not write', () => {
+    const line = seedFailureText(new Error('connect ECONNREFUSED db.internal:5432 owner@example.com'));
+
+    expect(line).toBe('Seed failed: Error');
+    expect(line).not.toContain('db.internal');
+    expect(line).not.toContain('owner@example.com');
+  });
+
+  it('prints by name an error that only carries the refusal name', () => {
+    const err = Object.assign(new Error('owner@example.com'), { name: 'SeedRefusal' });
+
+    expect(seedFailureText(err)).toBe('Seed failed: SeedRefusal');
+  });
+
+  const OWNER = { email: 'owner@example.com', password: 'a-long-owner-password' };
+
+  function refusalOf(fn: () => unknown): unknown {
+    try {
+      fn();
+    } catch (err) {
+      return err;
+    }
+    throw new Error('expected a refusal');
+  }
+
+  it.each<[string, () => unknown, string]>([
+    ['an unknown SEED_DEMO', () => parseSeedDemo('flase'), 'SEED_DEMO must be true or false'],
+    [
+      'missing owner options',
+      () => parseSeedOwner({}),
+      'SEED_OWNER_EMAIL and SEED_OWNER_PASSWORD are required when SEED_DEMO=false',
+    ],
+    [
+      'the demo email as owner',
+      () => parseSeedOwner({ SEED_OWNER_EMAIL: 'admin@oms.vn', SEED_OWNER_PASSWORD: OWNER.password }),
+      'SEED_OWNER_EMAIL must be an email address other than admin@oms.vn',
+    ],
+    [
+      'a short owner password',
+      () => parseSeedOwner({ SEED_OWNER_EMAIL: OWNER.email, SEED_OWNER_PASSWORD: 'elevenchars' }),
+      'SEED_OWNER_PASSWORD must be at least 12 characters and differ from the demo password and the owner email',
+    ],
+  ])('refuses %s with its own message and prints it unchanged', (_name, fn, message) => {
+    const err = refusalOf(fn);
+
+    expect(err).toBeInstanceOf(SeedRefusal);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe(message);
+    expect(seedFailureText(err)).toBe(message);
+  });
+
+  it.each<[string, Row | null, Row | null, string]>([
+    [
+      'an existing account with the owner email',
+      { id: 'user-1' },
+      null,
+      'SEED_OWNER_EMAIL already belongs to an account; the clean seed never changes an existing account',
+    ],
+    [
+      'an existing organization',
+      null,
+      { id: 'org-1' },
+      'Organization saigon-commerce already exists; the clean seed needs an empty database',
+    ],
+  ])('refuses a clean seed over %s with its own message before any write', async (_name, user, org, message) => {
+    const prisma = {
+      user: { findUnique: jest.fn(async () => user) },
+      organization: { findUnique: jest.fn(async () => org) },
+    };
+
+    const err = await seed(prisma as any, { demo: false, owner: OWNER }).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(SeedRefusal);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe(message);
+    expect(seedFailureText(err)).toBe(message);
+  });
+
+  it('throws only its own refusals and prints every failure through the failure text', () => {
+    const source = readFileSync(resolve(__dirname, '../../../../packages/database/prisma/seed.ts'), 'utf8');
+    const errorCalls = source.match(/console\.error\([^\n]*/g) ?? [];
+
+    expect(source).not.toContain('new Error(');
+    expect(errorCalls.length).toBeGreaterThan(0);
+    for (const call of errorCalls) expect(call.startsWith('console.error(seedFailureText(')).toBe(true);
   });
 });

@@ -39,7 +39,8 @@
     "signingIn": "Đang đăng nhập...",
     "signIn": "Đăng nhập",
     "demoAccount": "Tài khoản demo:",
-    "tooManyAttempts": "Quá nhiều lần thử đăng nhập. Vui lòng thử lại sau."
+    "tooManyAttempts": "Quá nhiều lần thử đăng nhập. Vui lòng thử lại sau.",
+    "signInUnavailable": "Đăng nhập tạm thời không khả dụng. Vui lòng thử lại sau."
   },
   "kpi": {
     "activeOrders": "Đơn hàng hoạt động",
@@ -193,7 +194,17 @@
     "delivered": "Đã giao",
     "failed": "Thất bại",
     "restockReturn": "Hoàn kho",
-    "noShipments": "Chưa có vận đơn nào. Chọn đơn ở trên và nhấn \"Tạo vận đơn\"."
+    "noShipments": "Chưa có vận đơn nào. Chọn đơn ở trên và nhấn \"Tạo vận đơn\".",
+    "webhookUrlLabel": "URL webhook",
+    "webhookNotSet": "Chưa có: ĐVVC này chưa thể gửi cập nhật vận đơn",
+    "webhookSetAt": "Đã tạo {time}",
+    "makeWebhookUrl": "Tạo URL webhook",
+    "replaceWebhookUrl": "Tạo lại URL webhook",
+    "webhookUrlOnce": "Chỉ hiển thị một lần. Hãy sao chép ngay và đăng ký trên cổng quản trị {carrier}.",
+    "copy": "Sao chép",
+    "webhookUrlMade": "Đã tạo URL webhook {carrier}. Hãy sao chép ngay: URL chỉ hiển thị một lần.",
+    "webhookUrlCopied": "Đã sao chép URL webhook",
+    "webhookCopyFailed": "Không sao chép được. Hãy chọn URL và sao chép thủ công."
   },
   "cod": {
     "pendingCod": "COD chờ đối soát",
@@ -286,6 +297,10 @@
     "settleCodTitle": "Xác nhận chốt đối soát COD?",
     "settleCodDesc": "Đợt đối soát {ref} với số tiền thực nhận {amount} sẽ được đánh dấu hoàn tất và các đơn khớp sẽ chuyển sang trạng thái đã đối soát.",
     "removeItemTitle": "Xóa sản phẩm khỏi đơn?",
-    "removeItemDesc": "Bạn có chắc muốn gỡ dòng sản phẩm này khỏi đơn hàng đang tạo?"
+    "removeItemDesc": "Bạn có chắc muốn gỡ dòng sản phẩm này khỏi đơn hàng đang tạo?",
+    "makeWebhookTitle": "Tạo URL webhook {carrier}?",
+    "makeWebhookDesc": "OMS sẽ tạo một URL webhook bí mật cho {carrier} và chỉ hiển thị một lần. Hãy đăng ký URL này trên cổng quản trị {carrier} để cập nhật vận đơn được gửi về OMS.",
+    "replaceWebhookTitle": "Tạo lại URL webhook {carrier}?",
+    "replaceWebhookDesc": "URL webhook {carrier} hiện tại sẽ ngừng hoạt động ngay: cập nhật vận đơn từ {carrier} sẽ bị từ chối cho đến khi bạn đăng ký URL mới trên cổng quản trị {carrier}."
   }
 }

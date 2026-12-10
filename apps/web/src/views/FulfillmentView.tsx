@@ -11,6 +11,8 @@ import {
   CheckCircle2,
   XCircle,
   RotateCcw,
+  Webhook,
+  Copy,
 } from 'lucide-react';
 import { formatVND, formatVNDateTime } from '@oms/shared';
 import { useShipping } from '@/hooks';
@@ -91,7 +93,9 @@ function printA6ThermalLabels(shipmentsToPrint: any[], orgName: string) {
 
 export function FulfillmentView() {
   const t = useTranslations('fulfillment');
-  const { oms, org, showToast: onToast } = useOmsContext();
+  const tConfirm = useTranslations('confirm');
+  const { oms, org, user, showToast: onToast, confirm } = useOmsContext();
+  const canManageCarriers = user?.role === 'OWNER' || user?.role === 'MANAGER';
   const orders = oms.orders;
   const orgName = org?.name || 'VietOMS Store';
   const onDataChanged = oms.reload;
@@ -105,10 +109,12 @@ export function FulfillmentView() {
     estimateFee,
     createBulkWaybills,
     simulateTracking,
+    makeWebhookUrl,
   } = useShipping(onDataChanged, onToast);
 
   const [selectedOrderIds, setSelectedOrderIds] = useState<string[]>([]);
   const [selectedCarrier, setSelectedCarrier] = useState<'GHN' | 'GHTK' | 'VTP'>('GHN');
+  const [webhookUrls, setWebhookUrls] = useState<Record<string, string>>({});
 
   const unshippedOrders = orders.filter(
     (o) => !o.trackingNumber && ['NEW', 'CONFIRMED', 'PACKING'].includes(o.status),
@@ -123,41 +129,122 @@ export function FulfillmentView() {
     if (ok) setSelectedOrderIds([]);
   }
 
+  async function handleMakeWebhookUrl(connectionId: string, carrier: string, replace: boolean) {
+    const ok = await confirm(
+      replace
+        ? {
+            title: tConfirm('replaceWebhookTitle', { carrier }),
+            description: tConfirm('replaceWebhookDesc', { carrier }),
+            confirmLabel: t('replaceWebhookUrl'),
+            variant: 'danger',
+          }
+        : {
+            title: tConfirm('makeWebhookTitle', { carrier }),
+            description: tConfirm('makeWebhookDesc', { carrier }),
+            confirmLabel: t('makeWebhookUrl'),
+            variant: 'primary',
+          },
+    );
+    if (!ok) return;
+    const url = await makeWebhookUrl(connectionId);
+    if (!url) return;
+    setWebhookUrls((prev) => ({ ...prev, [connectionId]: url }));
+    onToast(t('webhookUrlMade', { carrier }));
+  }
+
+  async function copyWebhookUrl(connectionId: string, url: string) {
+    try {
+      if (!navigator.clipboard) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(url);
+      onToast(t('webhookUrlCopied'));
+    } catch {
+      const input = document.getElementById(`webhook-url-${connectionId}`) as HTMLInputElement | null;
+      input?.focus();
+      input?.select();
+      onToast(t('webhookCopyFailed'));
+    }
+  }
+
   return (
     <div className="space-y-6">
       {/* Connected 3PL Carriers */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         {carriers.map((c) => (
-          <div key={c.id} className="card-surface card-interactive p-5 flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span
-                  className={`rounded-lg px-2 py-0.5 text-xs font-semibold ${
-                    c.carrier === 'GHN'
-                      ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                      : c.carrier === 'VTP'
-                        ? 'bg-red-50 text-error border border-red-200'
-                        : 'bg-emerald-50 text-success border border-emerald-200'
-                  }`}
-                >
-                  {c.carrier}
-                </span>
-                {c.isSandbox && (
-                  <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-secondary">
-                    STAGING
+          <div key={c.id} className="card-surface card-interactive p-5 flex flex-col">
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`rounded-lg px-2 py-0.5 text-xs font-semibold ${
+                      c.carrier === 'GHN'
+                        ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                        : c.carrier === 'VTP'
+                          ? 'bg-red-50 text-error border border-red-200'
+                          : 'bg-emerald-50 text-success border border-emerald-200'
+                    }`}
+                  >
+                    {c.carrier}
                   </span>
-                )}
-                <span className="inline-flex items-center gap-1 text-xs font-medium text-success">
-                  <span className="h-1.5 w-1.5 rounded-full bg-success" />
-                  {c.status}
-                </span>
+                  {c.isSandbox && (
+                    <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-secondary">
+                      STAGING
+                    </span>
+                  )}
+                  <span className="inline-flex items-center gap-1 text-xs font-medium text-success">
+                    <span className="h-1.5 w-1.5 rounded-full bg-success" />
+                    {c.status}
+                  </span>
+                </div>
+                <div className="mt-2 font-medium text-[15px] text-foreground truncate">{c.accountName}</div>
+                {c.shopId && <div className="text-xs font-mono text-muted mt-0.5">ID: {c.shopId}</div>}
               </div>
-              <div className="mt-2 font-medium text-[15px] text-foreground truncate">{c.accountName}</div>
-              {c.shopId && <div className="text-xs font-mono text-muted mt-0.5">ID: {c.shopId}</div>}
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-primary-light text-primary">
+                <Truck className="h-5 w-5" strokeWidth={1.75} />
+              </div>
             </div>
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-primary-light text-primary">
-              <Truck className="h-5 w-5" strokeWidth={1.75} />
-            </div>
+            {canManageCarriers && (
+              <div className="mt-4 border-t border-border/70 pt-3.5 space-y-2">
+                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs">
+                  <span className="font-medium text-foreground">{t('webhookUrlLabel')}</span>
+                  <span className="text-secondary">
+                    {c.webhookSecretSetAt
+                      ? t('webhookSetAt', { time: formatVNDateTime(c.webhookSecretSetAt) })
+                      : t('webhookNotSet')}
+                  </span>
+                </div>
+                <button
+                  disabled={busy === `${c.id}:webhook`}
+                  onClick={() => handleMakeWebhookUrl(c.id, c.carrier, Boolean(c.webhookSecretSetAt))}
+                  className="btn-secondary px-2.5 py-1.5 text-xs"
+                >
+                  <Webhook className="h-3.5 w-3.5 text-primary" />
+                  {c.webhookSecretSetAt ? t('replaceWebhookUrl') : t('makeWebhookUrl')}
+                </button>
+                {webhookUrls[c.id] && (
+                  <div className="space-y-1.5">
+                    <label htmlFor={`webhook-url-${c.id}`} className="block text-xs font-medium text-foreground">
+                      {t('webhookUrlLabel')}
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        id={`webhook-url-${c.id}`}
+                        readOnly
+                        value={webhookUrls[c.id]}
+                        className="input-field font-mono text-xs !py-1.5 min-w-0"
+                      />
+                      <button
+                        onClick={() => copyWebhookUrl(c.id, webhookUrls[c.id])}
+                        className="btn-secondary px-2.5 py-1.5 text-xs shrink-0"
+                      >
+                        <Copy className="h-3.5 w-3.5 text-primary" />
+                        {t('copy')}
+                      </button>
+                    </div>
+                    <p className="text-xs text-secondary">{t('webhookUrlOnce', { carrier: c.carrier })}</p>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         ))}
       </div>

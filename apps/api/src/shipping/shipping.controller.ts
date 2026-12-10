@@ -6,15 +6,32 @@ import {
   HttpCode,
   Param,
   Post,
+  Query,
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { IsArray, IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
-import { CarrierCode, ConnectionStatus, ShipmentStatus } from '@oms/database';
+import { CarrierCode, ConnectionStatus, Prisma, Role, ShipmentStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { AuthUser, CurrentUser, JwtAuthGuard } from '../auth/auth.decorators';
+import { Roles, RolesGuard } from '../auth/roles.guard';
 import { CryptoService } from '../channels/crypto.service';
 import { ShippingService } from './shipping.service';
+import { createWebhookSecret, webhookPath } from './carrier-webhook-secret';
+
+export const CARRIER_MANAGER_ROLES: Role[] = [Role.OWNER, Role.MANAGER];
+
+export const CARRIER_PUBLIC_SELECT = {
+  id: true,
+  carrier: true,
+  accountName: true,
+  shopId: true,
+  isSandbox: true,
+  status: true,
+  webhookSecretSetAt: true,
+  createdAt: true,
+  updatedAt: true,
+} satisfies Prisma.CarrierConnectionSelect;
 
 class ConnectCarrierDto {
   @IsEnum(CarrierCode)
@@ -53,7 +70,7 @@ class SimulateTrackingDto {
 
 @ApiTags('Shipping & 3PL Fulfillment')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('shipping')
 export class ShippingController {
   constructor(
@@ -66,11 +83,13 @@ export class ShippingController {
   listCarriers(@CurrentUser() user: AuthUser) {
     return this.prisma.carrierConnection.findMany({
       where: { organizationId: user.organizationId },
+      select: CARRIER_PUBLIC_SELECT,
       orderBy: { carrier: 'asc' },
     });
   }
 
   @Post('carriers/connect')
+  @Roles(CARRIER_MANAGER_ROLES)
   connectCarrier(@CurrentUser() user: AuthUser, @Body() dto: ConnectCarrierDto) {
     return this.prisma.carrierConnection.upsert({
       where: {
@@ -91,7 +110,31 @@ export class ShippingController {
         isSandbox: !dto.apiToken,
         status: ConnectionStatus.CONNECTED,
       },
+      select: CARRIER_PUBLIC_SELECT,
     });
+  }
+
+  @Post('carriers/:id/webhook-secret')
+  @Roles(CARRIER_MANAGER_ROLES)
+  async createCarrierWebhookSecret(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    const connection = await this.prisma.carrierConnection.findFirst({
+      where: { id, organizationId: user.organizationId },
+      select: { id: true },
+    });
+    if (!connection) throw new BadRequestException('Carrier connection not found');
+
+    const { secret, hash } = createWebhookSecret();
+    const updated = await this.prisma.carrierConnection.update({
+      where: { id: connection.id },
+      data: { webhookSecretHash: hash, webhookSecretSetAt: new Date() },
+      select: { id: true, carrier: true, webhookSecretSetAt: true },
+    });
+    return {
+      id: updated.id,
+      carrier: updated.carrier,
+      webhookPath: webhookPath(updated.carrier, secret),
+      webhookSecretSetAt: updated.webhookSecretSetAt,
+    };
   }
 
   @Get('estimate/:orderId')
@@ -148,14 +191,17 @@ export class ShippingController {
       RETURNED: 'Đã trả hàng hoàn về kho thành công',
     };
 
-    return this.shippingService.applyTrackingEvent({
-      carrier: shipment.carrier,
-      trackingNumber: shipment.trackingNumber,
-      status: dto.status,
-      description: dto.description || descriptions[dto.status] || `Carrier status: ${dto.status}`,
-      location: shipment.carrier === CarrierCode.GHN ? 'Bưu cục GHN HCM' : 'Kho GHTK Miền Nam',
-      occurredAt: new Date(),
-    });
+    return this.shippingService.applyTrackingEvent(
+      {
+        carrier: shipment.carrier,
+        trackingNumber: shipment.trackingNumber,
+        status: dto.status,
+        description: dto.description || descriptions[dto.status] || `Carrier status: ${dto.status}`,
+        location: shipment.carrier === CarrierCode.GHN ? 'Bưu cục GHN HCM' : 'Kho GHTK Miền Nam',
+        occurredAt: new Date(),
+      },
+      user.organizationId,
+    );
   }
 }
 
@@ -166,31 +212,27 @@ export class CarrierWebhooksController {
 
   @Post('ghn')
   @HttpCode(200)
-  async ghnWebhook(@Body() body: any) {
-    const adapter = this.shippingService.getAdapter(CarrierCode.GHN);
-    const event = adapter.normalizeTrackingWebhook(body);
-    if (!event) return { ok: true, ignored: true };
-    await this.shippingService.applyTrackingEvent(event);
-    return { ok: true };
+  ghnWebhook(@Query('token') token: unknown, @Body() body: any) {
+    return this.receive(CarrierCode.GHN, token, body);
   }
 
   @Post('ghtk')
   @HttpCode(200)
-  async ghtkWebhook(@Body() body: any) {
-    const adapter = this.shippingService.getAdapter(CarrierCode.GHTK);
-    const event = adapter.normalizeTrackingWebhook(body);
-    if (!event) return { ok: true, ignored: true };
-    await this.shippingService.applyTrackingEvent(event);
-    return { ok: true };
+  ghtkWebhook(@Query('token') token: unknown, @Body() body: any) {
+    return this.receive(CarrierCode.GHTK, token, body);
   }
 
   @Post('vtp')
   @HttpCode(200)
-  async vtpWebhook(@Body() body: any) {
-    const adapter = this.shippingService.getAdapter(CarrierCode.VTP);
-    const event = adapter.normalizeTrackingWebhook(body);
+  vtpWebhook(@Query('token') token: unknown, @Body() body: any) {
+    return this.receive(CarrierCode.VTP, token, body);
+  }
+
+  private async receive(carrier: CarrierCode, token: unknown, body: any) {
+    const organizationId = await this.shippingService.authenticateWebhook(carrier, token);
+    const event = this.shippingService.getAdapter(carrier).normalizeTrackingWebhook(body);
     if (!event) return { ok: true, ignored: true };
-    await this.shippingService.applyTrackingEvent(event);
+    await this.shippingService.applyTrackingEvent(event, organizationId);
     return { ok: true };
   }
 }
