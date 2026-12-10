@@ -71,11 +71,7 @@ function connectionRow(overrides: Row = {}): Row {
     updatedAt: new Date('2026-06-01T00:00:00.000Z'),
     _count: { listings: 1 },
     listings: [
-      {
-        id: 'listing-a',
-        externalSku: 'TEE-1',
-        variant: { id: 'v-own', sku: 'TEE-1', name: 'Tee', product: { name: 'Shirt', organizationId: ORG } },
-      },
+      { id: 'listing-a', externalSku: 'TEE-1', variantId: 'v-own' },
     ],
     ...overrides,
   };
@@ -106,6 +102,15 @@ describe('channel endpoints', () => {
             store.variants.find(
               (v) => v.id === args.where.id && v.organizationId === args.where.product?.organizationId,
             ) ?? null,
+        ),
+        findMany: jest.fn(async (args: Row) =>
+          store.variants
+            .filter(
+              (v) => args.where.id.in.includes(v.id) && v.organizationId === args.where.product?.organizationId,
+            )
+            .map(({ organizationId: _org, productName, ...variant }) =>
+              args.include?.product ? { ...variant, product: { name: productName } } : variant,
+            ),
         ),
       },
       channelListing: {
@@ -186,8 +191,15 @@ describe('channel endpoints', () => {
     store = {
       listings: [],
       variants: [
-        { id: 'v-own', organizationId: ORG },
-        { id: 'v-foreign', organizationId: OTHER_ORG },
+        { id: 'v-own', organizationId: ORG, sku: 'TEE-1', name: 'Tee', costPrice: 1000, productName: 'Shirt' },
+        {
+          id: 'v-foreign',
+          organizationId: OTHER_ORG,
+          sku: 'OTHER-1',
+          name: 'Other',
+          costPrice: 50000,
+          productName: 'Foreign Product',
+        },
       ],
     };
   });
@@ -225,16 +237,18 @@ describe('channel endpoints', () => {
       expect(args.select).toEqual({
         ...CONNECTION_PUBLIC_SELECT,
         _count: { select: { listings: true } },
-        listings: {
-          include: { variant: { include: { product: { select: { name: true, organizationId: true } } } } },
-          orderBy: { createdAt: 'desc' },
-        },
+        listings: { orderBy: { createdAt: 'desc' } },
         syncJobLogs: {
           where: { organizationId: ORG, jobType: 'REFRESH_TOKEN' },
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
           take: 1,
           select: { status: true, errorMessage: true, payload: true, createdAt: true },
         },
+      });
+      expect(prisma.productVariant.findMany).toHaveBeenCalledTimes(1);
+      expect(prisma.productVariant.findMany).toHaveBeenCalledWith({
+        where: { id: { in: ['v-own'] }, product: { organizationId: ORG } },
+        include: { product: { select: { name: true } } },
       });
       expect(conn.tokenRefreshFailure).toEqual({ errorMessage: 'Error', createdAt: failedAt.toISOString() });
       expect(refreshed.id).toBe('conn-b');
@@ -252,7 +266,12 @@ describe('channel endpoints', () => {
         tokenExpiresAt: '2027-01-01T00:00:00.000Z',
         lastSyncedAt: '2026-06-01T00:00:00.000Z',
         _count: { listings: 1 },
-        listings: [expect.objectContaining({ variant: expect.objectContaining({ product: { name: 'Shirt' } }) })],
+        listings: [
+          expect.objectContaining({
+            variantId: 'v-own',
+            variant: expect.objectContaining({ id: 'v-own', sku: 'TEE-1', product: { name: 'Shirt' } }),
+          }),
+        ],
       });
       for (const item of [conn, refreshed]) {
         for (const listing of item.listings) expect(listing.variant.product).not.toHaveProperty('organizationId');
@@ -265,24 +284,8 @@ describe('channel endpoints', () => {
           connectionRow({
             _count: { listings: 2 },
             listings: [
-              {
-                id: 'listing-own',
-                externalSku: 'TEE-1',
-                externalItemId: 'item-own',
-                variant: { id: 'v-own', sku: 'TEE-1', name: 'Tee', costPrice: 1000, product: { name: 'Shirt', organizationId: ORG } },
-              },
-              {
-                id: 'listing-foreign',
-                externalSku: 'STALE-1',
-                externalItemId: 'item-foreign',
-                variant: {
-                  id: 'v-foreign',
-                  sku: 'OTHER-1',
-                  name: 'Other',
-                  costPrice: 50000,
-                  product: { name: 'Foreign Product', organizationId: OTHER_ORG },
-                },
-              },
+              { id: 'listing-own', externalSku: 'TEE-1', externalItemId: 'item-own', variantId: 'v-own' },
+              { id: 'listing-foreign', externalSku: 'STALE-1', externalItemId: 'item-foreign', variantId: 'v-foreign' },
             ],
           }),
           args.select,
@@ -299,9 +302,36 @@ describe('channel endpoints', () => {
       expect(own.id).toBe('listing-own');
       expect(own.variant.product).toEqual({ name: 'Shirt' });
       expect(own.variant.sku).toBe('TEE-1');
-      expect(foreign).toEqual({ id: 'listing-foreign', externalSku: 'STALE-1', externalItemId: 'item-foreign', variant: null });
-      for (const leaked of ['Foreign Product', 'OTHER-1', '50000', OTHER_ORG]) expect(text).not.toContain(leaked);
+      expect(own.variantId).toBe('v-own');
+      expect(foreign).toEqual({
+        id: 'listing-foreign',
+        externalSku: 'STALE-1',
+        externalItemId: 'item-foreign',
+        variantId: null,
+        variant: null,
+      });
+      expect(prisma.productVariant.findMany).toHaveBeenCalledTimes(1);
+      expect(prisma.productVariant.findMany).toHaveBeenCalledWith({
+        where: { id: { in: ['v-own', 'v-foreign'] }, product: { organizationId: ORG } },
+        include: { product: { select: { name: true } } },
+      });
+      for (const leaked of ['Foreign Product', 'OTHER-1', '50000', 'v-foreign', OTHER_ORG]) {
+        expect(text).not.toContain(leaked);
+      }
       for (const key of [...TOKEN_KEYS, 'syncJobLogs', 'payload']) expect(conn).not.toHaveProperty(key);
+      expect(conn.tokenRefreshFailure).toBeNull();
+    });
+
+    it('does not read variants when no connection lists a listing', async () => {
+      prisma.channelConnection.findMany.mockImplementationOnce(async (args: Row) => [
+        applySelect(connectionRow({ _count: { listings: 0 }, listings: [] }), args.select),
+      ]);
+      const res = await call('GET', '/channels');
+      expect(res.status).toBe(200);
+      const [conn] = await res.json();
+
+      expect(conn.listings).toEqual([]);
+      expect(prisma.productVariant.findMany).not.toHaveBeenCalled();
     });
 
     it('connects a shop and answers the public fields only', async () => {

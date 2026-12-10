@@ -4,6 +4,8 @@ const BACKEND_API_BASE = (
   process.env.API_INTERNAL_URL || 'http://127.0.0.1:4000/api'
 ).replace(/\/+$/, '');
 
+const COPIED_RESPONSE_HEADERS = ['content-type', 'content-disposition', 'cache-control', 'retry-after'];
+
 async function proxyRequest(
   req: NextRequest,
   context: { params: Promise<{ path: string[] }> },
@@ -38,24 +40,21 @@ async function proxyRequest(
     });
 
     const responseHeaders = new Headers();
-    const resContentType = upstream.headers.get('content-type');
-    if (resContentType) responseHeaders.set('content-type', resContentType);
-
-    const contentDisposition = upstream.headers.get('content-disposition');
-    if (contentDisposition) responseHeaders.set('content-disposition', contentDisposition);
+    for (const name of COPIED_RESPONSE_HEADERS) {
+      const value = upstream.headers.get(name);
+      if (value) responseHeaders.set(name, value);
+    }
 
     const resBody = await upstream.arrayBuffer();
     return new NextResponse(resBody, {
       status: upstream.status,
       headers: responseHeaders,
     });
-  } catch (err: any) {
-    return NextResponse.json(
-      {
-        message: `Backend API unreachable (${BACKEND_API_BASE}): ${err?.message || 'Connection failed'}`,
-      },
-      { status: 502 },
-    );
+  } catch (err: unknown) {
+    // The URL, path, query (a carrier webhook token) and error message stay out of the log and the answer.
+    const errorName = err instanceof Error ? err.name : 'UnknownError';
+    console.error(`API proxy: backend unreachable (${errorName})`);
+    return NextResponse.json({ message: 'Backend API unreachable' }, { status: 502 });
   }
 }
 
