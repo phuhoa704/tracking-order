@@ -36,6 +36,7 @@ export function ChannelsView() {
     connectStore,
     startShopeeConnect,
     triggerChannelAction,
+    setAutoPushStock,
     mapSku,
     deleteMapping,
     retrySyncLog,
@@ -87,6 +88,34 @@ export function ChannelsView() {
       setMapExternalItemId('');
       setMapExternalSku('');
     }
+  }
+
+  async function handleAutoPushStock(conn: any, enabled: boolean) {
+    const ok = await setAutoPushStock(conn.id, enabled);
+    if (ok) onToast(t(enabled ? 'autoPushStockTurnedOn' : 'autoPushStockTurnedOff', { shop: conn.shopName }));
+  }
+
+  function renderAutoPushStock(conn: any) {
+    if (!((conn.channel === 'SHOPEE' && !conn.isSandbox) || conn.autoPushStock === true)) return null;
+    if (!canManageChannels) {
+      return (
+        <span className="inline-flex items-center py-1.5 text-xs text-secondary">
+          {conn.autoPushStock === true ? t('autoPushStockOn') : t('autoPushStockOff')}
+        </span>
+      );
+    }
+    return (
+      <label className="inline-flex items-center gap-1.5 py-1.5 text-xs font-medium text-foreground">
+        <input
+          type="checkbox"
+          className="rounded border-slate-300 accent-primary"
+          checked={conn.autoPushStock === true}
+          disabled={busy === `${conn.id}:auto-push-stock`}
+          onChange={(e) => handleAutoPushStock(conn, e.target.checked)}
+        />
+        {t('autoPushStock')}
+      </label>
+    );
   }
 
   const allListings = channels.flatMap((c) =>
@@ -168,6 +197,7 @@ export function ChannelsView() {
                     <RotateCcw className="h-3.5 w-3.5" /> {t('reconnect')}
                   </button>
                 )}
+                {renderAutoPushStock(conn)}
               </div>
             ) : (
               <div className="mt-4 flex flex-wrap gap-2 border-t border-border/70 pt-3.5">
@@ -205,6 +235,7 @@ export function ChannelsView() {
                     <PackagePlus className="h-3.5 w-3.5 text-secondary" /> {t('importListings')}
                   </button>
                 )}
+                {renderAutoPushStock(conn)}
               </div>
             )}
           </div>

@@ -165,7 +165,12 @@
     "backToChannels": "Back to Channels",
     "expiredNotice": "Shopee authorization expired. An Owner or Manager must reconnect the shop.",
     "refreshFailedNotice": "Shopee token refresh failed ({error}) at {time}. The next check tries again.",
-    "reconnect": "Reconnect"
+    "reconnect": "Reconnect",
+    "autoPushStock": "Auto push stock",
+    "autoPushStockOn": "Auto push stock: On",
+    "autoPushStockOff": "Auto push stock: Off",
+    "autoPushStockTurnedOn": "Auto push stock turned on for {shop}",
+    "autoPushStockTurnedOff": "Auto push stock turned off for {shop}"
   },
   "fulfillment": {
     "pendingTitle": "Pending Waybill Creation",
