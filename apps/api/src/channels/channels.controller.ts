@@ -24,6 +24,7 @@ import { ConnectionStatus, Prisma, Role, SalesChannel, WebhookStatus } from '@om
 import { PrismaService } from '../prisma/prisma.module';
 import { AuthUser, CurrentUser, JwtAuthGuard } from '../auth/auth.decorators';
 import { FORBIDDEN_ROLE_MESSAGE, membershipRole, Roles, RolesGuard } from '../auth/roles.guard';
+import { WebhookRateLimitGuard } from '../auth/request-rate-limit';
 import { CryptoService } from './crypto.service';
 import { shopeeId } from './adapters/shopee-values';
 import { ChannelSyncService, isUniqueConstraintError, SIMULATED_CONNECTION_KEY } from './channel-sync.service';
@@ -462,6 +463,7 @@ export class ChannelsController {
 }
 
 @ApiTags('Webhooks (Public)')
+@UseGuards(WebhookRateLimitGuard)
 @Controller('webhooks')
 export class WebhooksController {
   constructor(

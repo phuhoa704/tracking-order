@@ -1,9 +1,11 @@
 import 'reflect-metadata';
 import { INestApplication, Logger, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import { getQueueToken } from '@nestjs/bullmq';
 import { CarrierCode, OrderStatus, ShipmentStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { CryptoService } from '../channels/crypto.service';
+import { CHANNEL_SYNC_QUEUE } from '../channels/channel-sync.service';
 import { GhnAdapter } from './adapters/ghn.adapter';
 import { GhtkAdapter } from './adapters/ghtk.adapter';
 import { ViettelPostAdapter } from './adapters/vtp.adapter';
@@ -100,6 +102,10 @@ beforeAll(async () => {
       ViettelPostAdapter,
       { provide: PrismaService, useValue: db.prisma },
       { provide: CryptoService, useValue: { encrypt: (v: string) => v, decrypt: (v: string) => v } },
+      {
+        provide: getQueueToken(CHANNEL_SYNC_QUEUE),
+        useValue: { client: Promise.resolve({ status: 'ready', eval: async () => [1, 60000] }) },
+      },
     ],
   }).compile();
 

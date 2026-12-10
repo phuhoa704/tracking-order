@@ -15,6 +15,7 @@ import { CarrierCode, ConnectionStatus, Prisma, Role, ShipmentStatus } from '@om
 import { PrismaService } from '../prisma/prisma.module';
 import { AuthUser, CurrentUser, JwtAuthGuard } from '../auth/auth.decorators';
 import { Roles, RolesGuard } from '../auth/roles.guard';
+import { WebhookRateLimitGuard } from '../auth/request-rate-limit';
 import { CryptoService } from '../channels/crypto.service';
 import { ShippingService } from './shipping.service';
 import { createWebhookSecret, webhookPath } from './carrier-webhook-secret';
@@ -206,6 +207,7 @@ export class ShippingController {
 }
 
 @ApiTags('Carrier Webhooks (Public)')
+@UseGuards(WebhookRateLimitGuard)
 @Controller('webhooks')
 export class CarrierWebhooksController {
   constructor(private readonly shippingService: ShippingService) {}
