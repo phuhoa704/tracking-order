@@ -5,7 +5,13 @@ import { PrismaService } from '../prisma/prisma.module';
 import { CryptoService } from './crypto.service';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
 import { ShopeeListing } from './adapters/shopee-listings';
-import { capList, listingImportRefusal, safeErrorText, safeJobError } from './channel-sync.service';
+import {
+  capList,
+  listingImportRefusal,
+  recordJobFailure,
+  safeErrorText,
+  safeJobError,
+} from './channel-sync.service';
 
 export const IMPORTED_STOCK_NOTE = 'Imported from Shopee';
 
@@ -228,14 +234,16 @@ export class ListingImportService {
     } catch (err) {
       const errorMessage = safeErrorText(err);
       this.logger.error(`Listing import failed (${logId}): ${errorMessage}`);
-      await this.prisma.syncJobLog.update({
-        where: { id: logId },
-        data: {
-          status: SyncJobStatus.FAILED,
-          errorMessage,
-          finishedAt: new Date(),
-        },
-      });
+      await recordJobFailure(this.logger, `job log ${logId}`, () =>
+        this.prisma.syncJobLog.update({
+          where: { id: logId },
+          data: {
+            status: SyncJobStatus.FAILED,
+            errorMessage,
+            finishedAt: new Date(),
+          },
+        }),
+      );
       throw safeJobError(err);
     }
   }
