@@ -1,7 +1,7 @@
 import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import { Job } from 'bullmq';
-import { CHANNEL_SYNC_QUEUE, ChannelSyncService } from './channel-sync.service';
+import { AUTO_PUSH_INVENTORY_JOB, CHANNEL_SYNC_QUEUE, ChannelSyncService } from './channel-sync.service';
 import { ListingImportService } from './listing-import.service';
 import { SHOPEE_ORDER_SYNC_JOB } from './shopee-order-sync-scheduler.service';
 import { SHOPEE_TOKEN_REFRESH_JOB, ShopeeTokenRefreshService } from './shopee-token-refresh.service';
@@ -33,6 +33,10 @@ export class ChannelSyncProcessor extends WorkerHost {
           job.data.channelConnectionId,
           job.data.variantId,
         );
+        return;
+
+      case AUTO_PUSH_INVENTORY_JOB:
+        await this.syncService.executeAutomaticStockPush(job.data.organizationId, job.data.channelConnectionId);
         return;
 
       case 'import-listings':

@@ -49,6 +49,22 @@ export function pushInventoryDeduplicationId(channelConnectionId: string): strin
   return `push-inventory-${channelConnectionId}`;
 }
 
+export const AUTO_PUSH_INVENTORY_JOB = 'auto-push-inventory';
+export const AUTO_PUSH_DELAY_MS = 60_000;
+export const AUTO_PUSH_SCHEDULE_TIME_LIMIT_MS = 2_000;
+
+export function autoPushInventoryDeduplicationId(channelConnectionId: string): string {
+  return `auto-push-inventory-${channelConnectionId}`;
+}
+
+class ScheduleTimedOut extends Error {}
+
+function scheduleFailureReason(err: unknown): string {
+  if (err instanceof ScheduleTimedOut) return 'timed out';
+  if (err instanceof Error) return err.name || 'Error';
+  return 'UnknownError';
+}
+
 export function isUniqueConstraintError(err: unknown): boolean {
   return err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002';
 }
@@ -313,6 +329,68 @@ export class ChannelSyncService {
     });
   }
 
+  async scheduleAutomaticStockPush(organizationId: string, variantIds: string[]): Promise<void> {
+    const ids = [...new Set(variantIds)];
+    if (ids.length === 0) return;
+
+    await this.withScheduleTimeLimit(async (expired) => {
+      const shops = await this.prisma.channelConnection.findMany({
+        where: {
+          organizationId,
+          channel: SalesChannel.SHOPEE,
+          isSandbox: false,
+          status: ConnectionStatus.CONNECTED,
+          autoPushStock: true,
+          listings: { some: { variantId: { in: ids }, variant: { product: { organizationId } } } },
+        },
+        select: { id: true },
+        orderBy: { id: 'asc' },
+      });
+      for (const shop of shops) {
+        if (expired()) return;
+        await this.addAutomaticStockPush(organizationId, shop.id);
+      }
+    });
+  }
+
+  async scheduleShopAutomaticStockPush(organizationId: string, channelConnectionId: string): Promise<void> {
+    await this.withScheduleTimeLimit(() => this.addAutomaticStockPush(organizationId, channelConnectionId));
+  }
+
+  // No jobId: with keepLastIfActive BullMQ stores an add made while the job runs and queues it when that job ends.
+  private async addAutomaticStockPush(organizationId: string, channelConnectionId: string): Promise<void> {
+    await this.syncQueue.add(
+      AUTO_PUSH_INVENTORY_JOB,
+      { organizationId, channelConnectionId },
+      {
+        delay: AUTO_PUSH_DELAY_MS,
+        deduplication: { id: autoPushInventoryDeduplicationId(channelConnectionId), keepLastIfActive: true },
+        attempts: 1,
+        removeOnComplete: true,
+        removeOnFail: 20,
+      },
+    );
+  }
+
+  // The queue connection is not blocking, so while Redis is down an add waits through ioredis retries.
+  private async withScheduleTimeLimit(schedule: (expired: () => boolean) => Promise<void>): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    let timedOut = false;
+    const timeLimit = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        reject(new ScheduleTimedOut());
+      }, AUTO_PUSH_SCHEDULE_TIME_LIMIT_MS);
+    });
+    try {
+      await Promise.race([schedule(() => timedOut), timeLimit]);
+    } catch (err) {
+      this.logger.warn(`Automatic stock push could not be scheduled: ${scheduleFailureReason(err)}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async enqueueWebhookProcessing(webhookEventId: string) {
     await this.syncQueue.add(
       'process-webhook',
@@ -456,7 +534,63 @@ export class ChannelSyncService {
     await this.finishPush(logId, tally);
   }
 
-  // Stock adjustments reach sandbox shops only; a live shop is pushed only when someone presses Push stock.
+  async executeAutomaticStockPush(organizationId: string, channelConnectionId: string): Promise<void> {
+    let logId: string | undefined;
+    try {
+      const conn = await this.prisma.channelConnection.findFirst({ where: { id: channelConnectionId, organizationId } });
+      if (
+        !conn ||
+        !conn.autoPushStock ||
+        conn.channel !== SalesChannel.SHOPEE ||
+        conn.isSandbox ||
+        conn.status !== ConnectionStatus.CONNECTED ||
+        !this.shopeeAdapter.client.isConfigured
+      ) {
+        return;
+      }
+
+      const listings = await this.prisma.channelListing.findMany({
+        where: { channelConnectionId: conn.id, variant: { product: { organizationId } } },
+        include: { variant: { include: { inventoryLevels: { where: { warehouse: { organizationId } } } } } },
+        orderBy: { createdAt: 'asc' },
+      });
+      const changed = listings.filter(
+        (listing) =>
+          listing.lastPushedStock === null ||
+          listing.lastPushedStock !== availableStock(listing.variant.inventoryLevels),
+      );
+      if (changed.length === 0) return;
+
+      const log = await this.prisma.syncJobLog.create({
+        data: {
+          organizationId,
+          channelConnectionId: conn.id,
+          jobType: 'PUSH_INVENTORY',
+          status: SyncJobStatus.RUNNING,
+          summary: `Automatic stock push of ${changed.length} changed listing(s)`,
+          payload: { automatic: true },
+          startedAt: new Date(),
+        },
+      });
+      logId = log.id;
+
+      const tally = await this.pushListings(conn, changed);
+      await this.finishPush(log.id, tally, true);
+    } catch (err) {
+      const errorMessage = safeErrorText(err);
+      this.logger.error(`Automatic stock push of connection ${channelConnectionId} failed: ${errorMessage}`);
+      if (logId) {
+        await this.prisma.syncJobLog.update({
+          where: { id: logId },
+          data: { status: SyncJobStatus.FAILED, errorMessage, finishedAt: new Date() },
+        });
+      }
+      throw safeJobError(err);
+    }
+  }
+
+  // Stock adjustments reach sandbox shops only; a live shop gets stock from Push stock and,
+  // with Auto push stock on, from the automatic push.
   private async broadcastSandboxStock(logId: string, organizationId: string, variantId?: string) {
     const listings = await this.prisma.channelListing.findMany({
       where: {
@@ -523,13 +657,14 @@ export class ChannelSyncService {
     return { total: items.length, failed };
   }
 
-  private async finishPush(logId: string, tally: PushTally) {
+  private async finishPush(logId: string, tally: PushTally, automatic = false) {
+    const pushed = automatic ? 'Automatic push: pushed' : 'Pushed';
     if (tally.failed.length === 0) {
       await this.prisma.syncJobLog.update({
         where: { id: logId },
         data: {
           status: SyncJobStatus.COMPLETED,
-          summary: `Pushed stock for ${tally.total} mapped listing(s)`,
+          summary: `${pushed} stock for ${tally.total} mapped listing(s)`,
           finishedAt: new Date(),
         },
       });
@@ -542,7 +677,7 @@ export class ChannelSyncService {
       where: { id: logId },
       data: {
         status: SyncJobStatus.FAILED,
-        summary: `Pushed stock for ${tally.total - tally.failed.length} of ${tally.total} mapped listing(s)`,
+        summary: `${pushed} stock for ${tally.total - tally.failed.length} of ${tally.total} mapped listing(s)`,
         errorMessage: `Shopee did not take stock for ${tally.failed.length} listing(s): ${capList(refused)}`,
         finishedAt: new Date(),
       },

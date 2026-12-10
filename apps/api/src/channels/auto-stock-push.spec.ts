@@ -119,8 +119,11 @@ function createPrisma() {
   };
 }
 
+const scheduleShopAutomaticStockPush = jest.fn(async (_organizationId: string, _channelConnectionId: string) => undefined);
+
 function createSyncService() {
   return {
+    scheduleShopAutomaticStockPush,
     getAdapter: jest.fn(() => ({
       exchangeAuthCode: jest.fn(async () => ({
         accessToken: 'access',
@@ -342,6 +345,64 @@ describe('PATCH /channels/:id/auto-push-stock', () => {
     expect(res.status).toBe(400);
     expect(prisma.channelConnection.updateMany).not.toHaveBeenCalled();
     expect(rowOf('live-shopee').autoPushStock).toBe(false);
+  });
+});
+
+describe('scheduling when the switch is turned on', () => {
+  it.each([
+    ['owner', 'live-shopee'],
+    ['manager', 'live-shopee'],
+    ['owner', 'expired-shopee'],
+    ['manager', 'disconnected-shopee'],
+  ])('%s turning the switch on for %s schedules one automatic push of that shop after the write', async (user, id) => {
+    const res = await setSwitch(user, id, { enabled: true });
+
+    expect(res.status).toBe(200);
+    expect(scheduleShopAutomaticStockPush).toHaveBeenCalledTimes(1);
+    expect(scheduleShopAutomaticStockPush).toHaveBeenCalledWith(ORG, id);
+    expect(prisma.channelConnection.updateMany.mock.invocationCallOrder[0]).toBeLessThan(
+      scheduleShopAutomaticStockPush.mock.invocationCallOrder[0],
+    );
+  });
+
+  it.each(['live-shopee', 'expired-shopee', 'sandbox-shopee', 'tiktok'])(
+    'schedules nothing when the switch of %s is turned off',
+    async (id) => {
+      rowOf(id).autoPushStock = true;
+      expect((await setSwitch('owner', id, { enabled: false })).status).toBe(200);
+      expect(scheduleShopAutomaticStockPush).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['a sandbox shop', 'sandbox-shopee', { enabled: true }],
+    ['a TikTok Shop connection', 'tiktok', { enabled: true }],
+    ['a Lazada connection', 'lazada', { enabled: true }],
+    ['an unknown id', 'missing', { enabled: true }],
+    ["another organization's shop", 'foreign-shopee', { enabled: true }],
+    ['a bad body', 'live-shopee', { enabled: 'true' }],
+  ])('schedules nothing on a 400 for %s', async (_label, id, body) => {
+    expect((await setSwitch('owner', id, body)).status).toBe(400);
+    expect(scheduleShopAutomaticStockPush).not.toHaveBeenCalled();
+  });
+
+  it('schedules nothing when the connection is deleted between the check and the write', async () => {
+    prisma.channelConnection.updateMany.mockImplementationOnce(async () => ({ count: 0 }));
+    expect((await setSwitch('owner', 'live-shopee', { enabled: true })).status).toBe(400);
+    expect(scheduleShopAutomaticStockPush).not.toHaveBeenCalled();
+  });
+
+  it('schedules nothing when the connection is gone before it is read back', async () => {
+    prisma.channelConnection.findFirst
+      .mockImplementationOnce(async () => ({ id: 'live-shopee', channel: SalesChannel.SHOPEE, isSandbox: false }))
+      .mockImplementationOnce(async () => null);
+    expect((await setSwitch('owner', 'live-shopee', { enabled: true })).status).toBe(400);
+    expect(scheduleShopAutomaticStockPush).not.toHaveBeenCalled();
+  });
+
+  it.each(STAFF)('schedules nothing on a 403 for %s', async (user) => {
+    expect((await setSwitch(user, 'live-shopee', { enabled: true })).status).toBe(403);
+    expect(scheduleShopAutomaticStockPush).not.toHaveBeenCalled();
   });
 });
 
