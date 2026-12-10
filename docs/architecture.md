@@ -17,7 +17,7 @@ Record only what is hard to see from the code. Hard-to-reverse decisions go to A
 | channels | `apps/api/src/channels` | Marketplace adapters (Shopee, TikTok, Lazada), sync queue processor, token encryption, webhooks |
 | shipping | `apps/api/src/shipping` | Carrier adapters (GHN, GHTK, VTP), waybills, tracking webhooks |
 | web | `apps/web/src` | `app/(oms)/*` pages wrap `views/*View.tsx`; `components`, `hooks` (data fetching), `lib/api.ts` |
-| web proxy | `apps/web/src/app/api/[...path]/route.ts` | Proxies browser `/api/*` to the NestJS API (`API_INTERNAL_URL`); forwards only `authorization`, `content-type`, `accept` and `x-forwarded-for` |
+| web proxy | `apps/web/src/app/api/[...path]/route.ts` | Proxies browser `/api/*` to the NestJS API (`API_INTERNAL_URL`); forwards only `authorization`, `content-type`, `accept` and `x-forwarded-for`; copies back only `content-type`, `content-disposition`, `cache-control` and `retry-after`; an unreachable API answers 502 `Backend API unreachable`, naming no internal URL |
 | database | `packages/database` | Prisma schema and seed |
 | shared | `packages/shared` | Types shared by api and web |
 | framework | none | Frameworks are installed dependencies; nothing is vendored |
