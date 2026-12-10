@@ -197,6 +197,21 @@ function createPrisma(db: Store) {
   return prisma;
 }
 
+function concurrentCreateError() {
+  return new Prisma.PrismaClientKnownRequestError(
+    `Unique constraint failed for ${BUYER.name} ${BUYER.phone} ${BUYER.address}`,
+    { code: 'P2002', clientVersion: 'test' },
+  );
+}
+
+function orderCodeClash() {
+  return new Prisma.PrismaClientKnownRequestError('Unique constraint failed on the fields: (`organizationId`,`orderCode`)', {
+    code: 'P2002',
+    clientVersion: 'test',
+    meta: { target: ['organizationId', 'orderCode'] },
+  });
+}
+
 function variant(id: string, sku: string, organizationId = ORG) {
   return { id, sku, name: `${sku} name`, product: { name: `Product ${sku}`, organizationId } };
 }
@@ -922,11 +937,7 @@ describe('order ingest: stock moves', () => {
   });
 
   describe('concurrent create of the same marketplace order', () => {
-    const uniqueError = () =>
-      new Prisma.PrismaClientKnownRequestError(
-        `Unique constraint failed for ${BUYER.name} ${BUYER.phone} ${BUYER.address}`,
-        { code: 'P2002', clientVersion: 'test' },
-      );
+    const uniqueError = concurrentCreateError;
 
     it('runs the ingest once as an existing order when another ingest created it meanwhile', async () => {
       const h = tracked();
@@ -997,12 +1008,7 @@ describe('order ingest: stock moves', () => {
   });
 
   describe('order code clash on create', () => {
-    const clash = () =>
-      new Prisma.PrismaClientKnownRequestError('Unique constraint failed on the fields: (`organizationId`,`orderCode`)', {
-        code: 'P2002',
-        clientVersion: 'test',
-        meta: { target: ['organizationId', 'orderCode'] },
-      });
+    const clash = orderCodeClash;
     const codesTried = (h: Harness) => h.prisma.order.create.mock.calls.map(([arg]: Row[]) => arg.data.orderCode);
 
     it('imports the order once with a newly drawn code when the first code clashes', async () => {
@@ -1210,6 +1216,74 @@ describe('order ingest: automatic stock push', () => {
     h.prisma.channelConnection.findUniqueOrThrow.mockRejectedValueOnce(new Error('read failed'));
     await expect(h.sync([extOrder('SN-1', ['SKU-A'])])).rejects.toThrow('read failed');
     expect(schedule).not.toHaveBeenCalled();
+  });
+
+  it('schedules once after the last commit for an order imported with a newly drawn code after a clash', async () => {
+    const h = harness();
+    const schedule = spySchedule(h);
+    h.prisma.order.create.mockRejectedValueOnce(orderCodeClash());
+
+    const { id } = await h.sync([extOrder('SN-1', ['SKU-A'])]);
+
+    expect(h.db.logs.find((l) => l.id === id)).toMatchObject({ status: SyncJobStatus.COMPLETED, summary: 'Imported 1 order(s), updated 0, unchanged 0' });
+    expect(h.prisma.order.create).toHaveBeenCalledTimes(2);
+    const order = h.db.orders.find((o) => o.externalOrderId === 'SN-1')!;
+    expect(h.db.movements.filter((m) => m.referenceId === order.id)).toEqual([
+      expect.objectContaining({ type: StockMovementType.RESERVE, variantId: 'v-a' }),
+    ]);
+    expect(schedule).toHaveBeenCalledTimes(1);
+    expect(schedule).toHaveBeenCalledWith(ORG, ['v-a']);
+    expect(scheduledAfterLastCommit(h.events)).toBe(true);
+  });
+
+  describe('order created meanwhile by another ingest', () => {
+    function createdMeanwhile(h: Harness) {
+      const order = seedWith(h, 'SN-2', OrderStatus.CONFIRMED, 'v-c', [StockMovementType.RESERVE]);
+      h.prisma.order.findFirst.mockResolvedValueOnce(null);
+      h.prisma.order.create.mockRejectedValueOnce(concurrentCreateError());
+      return order;
+    }
+
+    it.each(['sync', 'webhook'] as const)(
+      'schedules once by %s with the variants of that order when the rerun moves its stock',
+      async (kind) => {
+        const h = harness();
+        const schedule = spySchedule(h);
+        const order = createdMeanwhile(h);
+        const shipped = extOrder('SN-2', ['SKU-C'], { status: OrderStatus.SHIPPING });
+
+        if (kind === 'sync') await h.sync([shipped]);
+        else {
+          const { id } = await h.webhook(shipped);
+          expect(h.db.events.find((e) => e.id === id)!.status).toBe(WebhookStatus.PROCESSED);
+        }
+
+        expect(h.db.orders.map((o) => o.id)).toEqual([order.id]);
+        expect(h.db.orders[0].status).toBe(OrderStatus.SHIPPING);
+        expect(h.prisma.order.create).toHaveBeenCalledTimes(1);
+        expect(schedule).toHaveBeenCalledTimes(1);
+        expect(schedule).toHaveBeenCalledWith(ORG, ['v-c']);
+        expect(scheduledAfterLastCommit(h.events)).toBe(true);
+      },
+    );
+
+    it.each(['sync', 'webhook'] as const)('makes no call by %s when the rerun finds the status unchanged', async (kind) => {
+      const h = harness();
+      const schedule = spySchedule(h);
+      createdMeanwhile(h);
+      const same = extOrder('SN-2', ['SKU-C'], { status: OrderStatus.CONFIRMED });
+
+      if (kind === 'sync') {
+        const { id } = await h.sync([same]);
+        expect(h.db.logs.find((l) => l.id === id)!.summary).toBe('Imported 0 order(s), updated 0, unchanged 1');
+      } else {
+        const { id } = await h.webhook(same);
+        expect(h.db.events.find((e) => e.id === id)!.status).toBe(WebhookStatus.PROCESSED);
+      }
+
+      expect(h.prisma.order.create).toHaveBeenCalledTimes(1);
+      expect(schedule).not.toHaveBeenCalled();
+    });
   });
 
   describe('webhook event', () => {

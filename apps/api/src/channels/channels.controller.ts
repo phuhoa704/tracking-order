@@ -230,10 +230,19 @@ export class ChannelsController {
     }
 
     const { count } = await this.prisma.channelConnection.updateMany({
-      where,
+      where: dto.enabled ? { ...where, channel: SalesChannel.SHOPEE, isSandbox: false } : where,
       data: { autoPushStock: dto.enabled },
     });
-    if (count === 0) throw new BadRequestException('Channel connection not found');
+    if (count === 0) {
+      const current = await this.prisma.channelConnection.findFirst({
+        where,
+        select: { channel: true, isSandbox: true },
+      });
+      if (current && (current.channel !== SalesChannel.SHOPEE || current.isSandbox)) {
+        throw new BadRequestException('Auto push stock needs a live Shopee shop');
+      }
+      throw new BadRequestException('Channel connection not found');
+    }
 
     const updated = await this.prisma.channelConnection.findFirst({
       where,

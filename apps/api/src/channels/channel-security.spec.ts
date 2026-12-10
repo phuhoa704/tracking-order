@@ -832,6 +832,125 @@ describe('job error text', () => {
       expectSafeJobError(error, 'Database error PrismaClientValidationError');
     });
 
+    describe('when the failure record cannot be written', () => {
+      function buyerWriteError() {
+        return new Prisma.PrismaClientKnownRequestError(
+          `Record to update not found for ${BUYER.name}, ${BUYER.phone}, ${BUYER.address}`,
+          { code: 'P2025', clientVersion: 'test' },
+        );
+      }
+
+      function failRecordWrites(sync: ReturnType<typeof createSync>) {
+        const { prisma, logs, events } = sync;
+        prisma.syncJobLog.update.mockImplementation(async ({ where, data }: Row) => {
+          if (data.status === SyncJobStatus.FAILED) throw buyerWriteError();
+          return Object.assign(logs.find((l) => l.id === where.id)!, data);
+        });
+        prisma.webhookEvent.update.mockImplementation(async ({ where, data }: Row) => {
+          if (data.status === WebhookStatus.FAILED) throw buyerWriteError();
+          return Object.assign(events.find((e) => e.id === where.id)!, data);
+        });
+      }
+
+      function automaticPushSync() {
+        const sync = createSync();
+        const { prisma } = sync;
+        prisma.channelConnection.findFirst.mockImplementation(async ({ where }: Row) =>
+          where.id === 'conn-a' && where.organizationId === ORG
+            ? connectionRow({ isSandbox: false, autoPushStock: true })
+            : null,
+        );
+        (prisma.channelListing.findMany as jest.Mock).mockImplementation(async () => [
+          {
+            id: 'listing-a',
+            externalItemId: 'item-a',
+            externalModelId: null,
+            externalSku: 'TEE-1',
+            lastPushedStock: null,
+            variant: { inventoryLevels: [{ onHand: 3, reserved: 0 }] },
+          },
+        ]);
+        (prisma as Row).syncJobLog.create = jest.fn(async () => {
+          sync.logs.push({ id: 'log-auto', status: SyncJobStatus.RUNNING });
+          return { id: 'log-auto' };
+        });
+        return sync;
+      }
+
+      function recordLines(subject: string): string[] {
+        return logged.filter((line) => line.startsWith(`Could not record the failure of ${subject}`));
+      }
+
+      it('rejects a failed order sync with the safe error of its failure', async () => {
+        const sync = createSync();
+        failRecordWrites(sync);
+        const error = await thrownBy(sync.service.executeOrderSync('log-1', 'conn-a'));
+        expectSafeJobError(error, 'Database error PrismaClientValidationError');
+        expect(recordLines('job log log-1')).toEqual([
+          'Could not record the failure of job log log-1: PrismaClientKnownRequestError',
+        ]);
+        expect(logged.findIndex((l) => l.includes('Order sync failed (log-1)'))).toBeLessThan(
+          logged.findIndex((l) => l.startsWith('Could not record')),
+        );
+        expectNoBuyerData([error.message, error.stack]);
+      });
+
+      it('rejects a failed stock push with the safe error of its failure', async () => {
+        const sync = createSync();
+        failRecordWrites(sync);
+        const error = await thrownBy(sync.service.executeInventoryPush('log-1', ORG, 'conn-a'));
+        expectSafeJobError(error, 'Database error PrismaClientValidationError');
+        expect(recordLines('job log log-1')).toEqual([
+          'Could not record the failure of job log log-1: PrismaClientKnownRequestError',
+        ]);
+        expectNoBuyerData([error.message, error.stack]);
+      });
+
+      it('rethrows the UnrecoverableError of a stock push unchanged', async () => {
+        const sync = createSync();
+        failRecordWrites(sync);
+        const failure = new UnrecoverableError('Organization has no warehouse');
+        sync.prisma.channelListing.findMany.mockImplementationOnce(async () => Promise.reject(failure));
+        await expect(sync.service.executeInventoryPush('log-1', ORG, 'conn-a')).rejects.toBe(failure);
+        expect(recordLines('job log log-1')).toHaveLength(1);
+        expectNoBuyerData([]);
+      });
+
+      it('rejects a failed automatic stock push with the safe error of its failure', async () => {
+        const sync = automaticPushSync();
+        failRecordWrites(sync);
+        const service = new ChannelSyncService(
+          sync.prisma as any,
+          { decrypt: () => 'plain' } as any,
+          {
+            client: { isConfigured: true },
+            pushInventory: jest.fn(async () => Promise.reject(buyerPrismaError())),
+          } as any,
+          {} as any,
+          {} as any,
+          sync.queue as any,
+        );
+        const error = await thrownBy(service.executeAutomaticStockPush(ORG, 'conn-a'));
+        expectSafeJobError(error, 'Database error PrismaClientValidationError');
+        expect(recordLines('job log log-auto')).toEqual([
+          'Could not record the failure of job log log-auto: PrismaClientKnownRequestError',
+        ]);
+        expectNoBuyerData([error.message, error.stack]);
+      });
+
+      it('rejects a failed webhook event with the safe error of its failure', async () => {
+        const sync = createSync();
+        failRecordWrites(sync);
+        sync.events.push({ id: 'evt-1', provider: SalesChannel.SHOPEE, shopId: 'shop-a', status: WebhookStatus.PENDING, payload: {} });
+        const error = await thrownBy(sync.service.executeWebhookEvent('evt-1'));
+        expectSafeJobError(error, 'Database error PrismaClientValidationError');
+        expect(recordLines('webhook event evt-1')).toEqual([
+          'Could not record the failure of webhook event evt-1: PrismaClientKnownRequestError',
+        ]);
+        expectNoBuyerData([error.message, error.stack]);
+      });
+    });
+
     it('trims finished and failed webhook jobs', async () => {
       const { service, queue } = createSync();
       await service.enqueueWebhookProcessing('evt-1');

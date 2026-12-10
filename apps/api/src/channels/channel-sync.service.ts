@@ -95,6 +95,16 @@ export function safeJobError(err: unknown): Error {
   return err instanceof UnrecoverableError ? err : new Error(safeErrorText(err));
 }
 
+// A failure record that cannot be written must not replace the job's own safe error.
+export async function recordJobFailure(logger: Logger, subject: string, write: () => Promise<unknown>): Promise<void> {
+  try {
+    await write();
+  } catch (err) {
+    const name = err instanceof Error ? err.name || 'Error' : 'UnknownError';
+    logger.error(`Could not record the failure of ${subject}: ${oneLine(name)}`);
+  }
+}
+
 export type IngestResult =
   | { kind: 'created'; movedVariantIds: string[] }
   | { kind: 'updated'; movedVariantIds: string[] }
@@ -489,14 +499,16 @@ export class ChannelSyncService {
     } catch (err) {
       const errorMessage = safeErrorText(err);
       this.logger.error(`Order sync failed (${logId}): ${errorMessage}`);
-      await this.prisma.syncJobLog.update({
-        where: { id: logId },
-        data: {
-          status: SyncJobStatus.FAILED,
-          errorMessage,
-          finishedAt: new Date(),
-        },
-      });
+      await recordJobFailure(this.logger, `job log ${logId}`, () =>
+        this.prisma.syncJobLog.update({
+          where: { id: logId },
+          data: {
+            status: SyncJobStatus.FAILED,
+            errorMessage,
+            finishedAt: new Date(),
+          },
+        }),
+      );
       throw safeJobError(err);
     } finally {
       // Orders saved before a failure stay saved, and a retry finds them unchanged, so they are pushed now.
@@ -518,14 +530,16 @@ export class ChannelSyncService {
     } catch (err) {
       const errorMessage = safeErrorText(err);
       this.logger.error(`Inventory push failed (${logId}): ${errorMessage}`);
-      await this.prisma.syncJobLog.update({
-        where: { id: logId },
-        data: {
-          status: SyncJobStatus.FAILED,
-          errorMessage,
-          finishedAt: new Date(),
-        },
-      });
+      await recordJobFailure(this.logger, `job log ${logId}`, () =>
+        this.prisma.syncJobLog.update({
+          where: { id: logId },
+          data: {
+            status: SyncJobStatus.FAILED,
+            errorMessage,
+            finishedAt: new Date(),
+          },
+        }),
+      );
       throw safeJobError(err);
     }
   }
@@ -596,11 +610,14 @@ export class ChannelSyncService {
     } catch (err) {
       const errorMessage = safeErrorText(err);
       this.logger.error(`Automatic stock push of connection ${channelConnectionId} failed: ${errorMessage}`);
-      if (logId) {
-        await this.prisma.syncJobLog.update({
-          where: { id: logId },
-          data: { status: SyncJobStatus.FAILED, errorMessage, finishedAt: new Date() },
-        });
+      const failedLogId = logId;
+      if (failedLogId) {
+        await recordJobFailure(this.logger, `job log ${failedLogId}`, () =>
+          this.prisma.syncJobLog.update({
+            where: { id: failedLogId },
+            data: { status: SyncJobStatus.FAILED, errorMessage, finishedAt: new Date() },
+          }),
+        );
       }
       throw safeJobError(err);
     }
@@ -792,14 +809,16 @@ export class ChannelSyncService {
         },
       });
     } catch (err) {
-      await this.prisma.webhookEvent.update({
-        where: { id: event.id },
-        data: {
-          status: WebhookStatus.FAILED,
-          errorMessage: safeErrorText(err),
-          attempts: { increment: 1 },
-        },
-      });
+      await recordJobFailure(this.logger, `webhook event ${event.id}`, () =>
+        this.prisma.webhookEvent.update({
+          where: { id: event.id },
+          data: {
+            status: WebhookStatus.FAILED,
+            errorMessage: safeErrorText(err),
+            attempts: { increment: 1 },
+          },
+        }),
+      );
       throw safeJobError(err);
     }
   }

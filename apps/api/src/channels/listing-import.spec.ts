@@ -479,6 +479,69 @@ describe('importing listings', () => {
     }
   });
 
+  describe('when the failure record cannot be written', () => {
+    const BUYER_TEXTS = ['Nguyen Buyer', '0912345678', '12 Secret Street'];
+
+    function failFailedWrite(t: ReturnType<typeof setup>) {
+      const write = t.prisma.syncJobLog.update.getMockImplementation();
+      t.prisma.syncJobLog.update.mockImplementation(async (args: Row) => {
+        if (args.data.status === SyncJobStatus.FAILED) {
+          throw new Prisma.PrismaClientKnownRequestError(
+            'Record to update not found: Nguyen Buyer, 0912345678, 12 Secret Street',
+            { code: 'P2025', clientVersion: 'test' },
+          );
+        }
+        return write(args);
+      });
+    }
+
+    function expectNoBuyerData(texts: unknown[]) {
+      const joined = [...texts, loggerOutput()].map(String).join('\n');
+      for (const secret of BUYER_TEXTS) expect(joined).not.toContain(secret);
+    }
+
+    const recordLine = 'Could not record the failure of job log log-db: PrismaClientKnownRequestError';
+
+    it('rejects with the safe error of a Prisma failure and logs only the write error name', async () => {
+      const t = setup();
+      failFailedWrite(t);
+      t.prisma.product.create.mockRejectedValueOnce(
+        new Prisma.PrismaClientValidationError(
+          'Invalid `create()` invocation: { name: "Nguyen Buyer", phone: "0912345678", address: "12 Secret Street" }',
+          { clientVersion: 'test' },
+        ),
+      );
+      t.db.logs.push({ id: 'log-db', status: SyncJobStatus.QUEUED });
+      t.shopee.fetchListings.mockResolvedValue([listing('820', undefined, 'NEW-2')]);
+      const error = await new ListingImportService(t.prisma as any, t.crypto as any, t.shopee as any)
+        .importListings('log-db', ORG, 'conn-1')
+        .catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).name).toBe('Error');
+      expect((error as Error).message).toBe('Database error PrismaClientValidationError');
+      const lines = logged[2].mock.calls.map((c) => String(c[0]));
+      expect(lines.filter((line) => line.startsWith('Could not record'))).toEqual([recordLine]);
+      expectNoBuyerData([(error as Error).message, (error as Error).stack]);
+    });
+
+    it('rethrows the same UnrecoverableError when the organization has no warehouse', async () => {
+      const t = setup();
+      failFailedWrite(t);
+      t.db.warehouses.length = 0;
+      t.db.logs.push({ id: 'log-db', status: SyncJobStatus.QUEUED });
+      const run = new ListingImportService(t.prisma as any, t.crypto as any, t.shopee as any).importListings(
+        'log-db',
+        ORG,
+        'conn-1',
+      );
+      const error = await run.catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(UnrecoverableError);
+      expect((error as Error).message).toBe('Organization has no warehouse');
+      expect(loggerOutput()).toContain(recordLine);
+      expectNoBuyerData([(error as Error).message, (error as Error).stack]);
+    });
+  });
+
   it('keeps tokens out of summaries, errors and logger output', async () => {
     const t = setup();
     const log = await t.run([listing('950', undefined, 'SAFE'), listing('951', undefined, '')]);
