@@ -4,11 +4,11 @@ import { ExecutionContext, INestApplication } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { getQueueToken } from '@nestjs/bullmq';
-import { SalesChannel, WebhookStatus } from '@oms/database';
+import { SalesChannel, SyncJobStatus, WebhookStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { JwtAuthGuard } from '../auth/auth.decorators';
 import { CryptoService } from './crypto.service';
-import { CHANNEL_SYNC_QUEUE, ChannelSyncService } from './channel-sync.service';
+import { CHANNEL_SYNC_QUEUE, ChannelSyncService, JOB_QUEUE_UNAVAILABLE } from './channel-sync.service';
 import { ChannelsController, WebhooksController } from './channels.controller';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
 import { TikTokShopAdapter } from './adapters/tiktok.adapter';
@@ -45,6 +45,7 @@ function createPrisma(connections: Row[], events: Row[]) {
     syncJobLog: {
       findMany: jest.fn(async () => []),
       create: jest.fn(async (args: Row) => ({ id: 'log-1', ...args.data })),
+      updateMany: jest.fn(async () => ({ count: 1 })),
     },
     webhookEvent: {
       findMany: jest.fn(async (args: Row = {}) => {
@@ -62,6 +63,7 @@ function createPrisma(connections: Row[], events: Row[]) {
         return row;
       }),
       update: jest.fn(async (args: Row) => ({ id: args.where.id, ...args.data })),
+      updateMany: jest.fn(async () => ({ count: 1 })),
     },
     order: { findFirst: jest.fn(async () => null) },
     warehouse: { findFirst: jest.fn(async () => ({ id: 'wh-1' })) },
@@ -400,6 +402,36 @@ describe('simulate webhook', () => {
     expect(await res.json()).toMatchObject({ queued: true, webhookEventId: 'evt-new' });
     expect(h.prisma.webhookEvent.create).toHaveBeenCalledTimes(1);
     expect(h.queue.add).toHaveBeenCalledWith('process-webhook', { webhookEventId: 'evt-new' }, expect.anything());
+  });
+
+  it('answers 503 and marks the simulated event FAILED when its job cannot be queued', async () => {
+    h.prisma.webhookEvent.updateMany.mockClear();
+    h.queue.add.mockRejectedValueOnce(new Error('connect ECONNREFUSED 10.1.2.3:6379'));
+    const res = await fetch(`${h.baseUrl}/channels/conn-a/simulate-webhook`, {
+      method: 'POST',
+      headers: { 'x-test-org': ORG_A },
+    });
+    expect(res.status).toBe(503);
+    expect((await res.json()).message).toBe(JOB_QUEUE_UNAVAILABLE);
+    expect(h.prisma.webhookEvent.updateMany).toHaveBeenCalledWith({
+      where: { id: 'evt-new', status: WebhookStatus.PENDING },
+      data: { status: WebhookStatus.FAILED, errorMessage: JOB_QUEUE_UNAVAILABLE },
+    });
+  });
+
+  it('answers 503 to Sync orders and marks its log FAILED when its job cannot be queued', async () => {
+    h.prisma.syncJobLog.updateMany.mockClear();
+    h.queue.add.mockRejectedValueOnce(new Error('connect ECONNREFUSED 10.1.2.3:6379'));
+    const res = await fetch(`${h.baseUrl}/channels/conn-a/sync-orders`, {
+      method: 'POST',
+      headers: { 'x-test-org': ORG_A },
+    });
+    expect(res.status).toBe(503);
+    expect((await res.json()).message).toBe(JOB_QUEUE_UNAVAILABLE);
+    expect(h.prisma.syncJobLog.updateMany).toHaveBeenCalledWith({
+      where: { id: 'log-1', status: SyncJobStatus.QUEUED },
+      data: { status: SyncJobStatus.FAILED, errorMessage: JOB_QUEUE_UNAVAILABLE, finishedAt: expect.any(Date) },
+    });
   });
 });
 

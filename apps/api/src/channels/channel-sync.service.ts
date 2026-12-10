@@ -1,4 +1,10 @@
-import { BadRequestException, ConflictException, Injectable, Logger } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue, UnrecoverableError } from 'bullmq';
 import {
@@ -52,6 +58,7 @@ export function pushInventoryDeduplicationId(channelConnectionId: string): strin
 export const AUTO_PUSH_INVENTORY_JOB = 'auto-push-inventory';
 export const AUTO_PUSH_DELAY_MS = 60_000;
 export const AUTO_PUSH_SCHEDULE_TIME_LIMIT_MS = 2_000;
+export const JOB_QUEUE_UNAVAILABLE = 'Job queue is unavailable. Try again in a minute.';
 
 export function autoPushInventoryDeduplicationId(channelConnectionId: string): string {
   return `auto-push-inventory-${channelConnectionId}`;
@@ -202,19 +209,24 @@ export class ChannelSyncService {
       },
     });
 
-    const job = await this.syncQueue.add(
-      'sync-orders',
-      { logId: log.id, organizationId, channelConnectionId },
-      {
-        jobId: log.id,
-        deduplication: { id: orderSyncDeduplicationId(channelConnectionId) },
-        attempts: 3,
-        backoff: { type: 'exponential', delay: 2000 },
-        removeOnComplete: true,
-        removeOnFail: 20,
-        ...(scheduledDelayMs !== undefined && scheduledDelayMs > 0 ? { delay: scheduledDelayMs } : {}),
-      },
-    );
+    const add = () =>
+      this.syncQueue.add(
+        'sync-orders',
+        { logId: log.id, organizationId, channelConnectionId },
+        {
+          jobId: log.id,
+          deduplication: { id: orderSyncDeduplicationId(channelConnectionId) },
+          attempts: 3,
+          backoff: { type: 'exponential', delay: 2000 },
+          removeOnComplete: true,
+          removeOnFail: 20,
+          ...(scheduledDelayMs !== undefined && scheduledDelayMs > 0 ? { delay: scheduledDelayMs } : {}),
+        },
+      );
+    const job =
+      scheduledDelayMs === undefined
+        ? await this.queueWithinTimeLimit(`job log ${log.id}`, add, () => this.failUnqueuedLog(log.id))
+        : await add();
 
     if (job.id === log.id) return log;
 
@@ -225,13 +237,17 @@ export class ChannelSyncService {
   }
 
   private async startPendingOrderSyncNow(channelConnectionId: string, jobId: string): Promise<void> {
-    try {
-      const pending = await this.syncQueue.getJob(jobId);
-      if (pending && (await pending.isDelayed())) await pending.promote();
-    } catch (err) {
-      const name = err instanceof Error ? err.name : 'UnknownError';
-      this.logger.warn(`Pending order sync of connection ${channelConnectionId} could not be started now: ${name}`);
-    }
+    const failure = `Pending order sync of connection ${channelConnectionId} could not be started now`;
+    await this.withTimeLimit(async (expired) => {
+      try {
+        const pending = await this.syncQueue.getJob(jobId);
+        if (pending && !expired() && (await pending.isDelayed()) && !expired()) await pending.promote();
+      } catch (err) {
+        if (expired()) return;
+        const name = err instanceof Error ? err.name : 'UnknownError';
+        this.logger.warn(`${failure}: ${name}`);
+      }
+    }, failure);
   }
 
   async enqueueScheduledOrderSyncs(): Promise<void> {
@@ -281,17 +297,22 @@ export class ChannelSyncService {
       },
     });
 
-    const job = await this.syncQueue.add(
-      'import-listings',
-      { logId: log.id, organizationId, channelConnectionId: conn.id },
-      {
-        jobId: log.id,
-        deduplication: { id: listingImportDeduplicationId(conn.id) },
-        attempts: 3,
-        backoff: { type: 'exponential', delay: 2000 },
-        removeOnComplete: true,
-        removeOnFail: 20,
-      },
+    const job = await this.queueWithinTimeLimit(
+      `job log ${log.id}`,
+      () =>
+        this.syncQueue.add(
+          'import-listings',
+          { logId: log.id, organizationId, channelConnectionId: conn.id },
+          {
+            jobId: log.id,
+            deduplication: { id: listingImportDeduplicationId(conn.id) },
+            attempts: 3,
+            backoff: { type: 'exponential', delay: 2000 },
+            removeOnComplete: true,
+            removeOnFail: 20,
+          },
+        ),
+      () => this.failUnqueuedLog(log.id),
     );
 
     if (job.id === log.id) return log;
@@ -304,6 +325,15 @@ export class ChannelSyncService {
   }
 
   async enqueueInventoryPush(organizationId: string, channelConnectionId?: string, variantId?: string) {
+    return this.createInventoryPush(organizationId, channelConnectionId, variantId, true);
+  }
+
+  private async createInventoryPush(
+    organizationId: string,
+    channelConnectionId: string | undefined,
+    variantId: string | undefined,
+    bounded: boolean,
+  ) {
     const log = await this.prisma.syncJobLog.create({
       data: {
         organizationId,
@@ -324,13 +354,17 @@ export class ChannelSyncService {
       removeOnComplete: true,
       removeOnFail: 20,
     };
-    const job = channelConnectionId
-      ? await this.syncQueue.add(
-          'push-inventory',
-          { logId: log.id, organizationId, channelConnectionId },
-          { ...options, deduplication: { id: pushInventoryDeduplicationId(channelConnectionId) } },
-        )
-      : await this.syncQueue.add('push-inventory', { logId: log.id, organizationId, variantId }, options);
+    const add = () =>
+      channelConnectionId
+        ? this.syncQueue.add(
+            'push-inventory',
+            { logId: log.id, organizationId, channelConnectionId },
+            { ...options, deduplication: { id: pushInventoryDeduplicationId(channelConnectionId) } },
+          )
+        : this.syncQueue.add('push-inventory', { logId: log.id, organizationId, variantId }, options);
+    const job = bounded
+      ? await this.queueWithinTimeLimit(`job log ${log.id}`, add, () => this.failUnqueuedLog(log.id))
+      : await add();
 
     if (job.id === log.id) return log;
 
@@ -371,7 +405,7 @@ export class ChannelSyncService {
 
   async queueStockAdjustmentBroadcast(organizationId: string, variantId: string): Promise<void> {
     await this.withTimeLimit(async () => {
-      await this.enqueueInventoryPush(organizationId, undefined, variantId);
+      await this.createInventoryPush(organizationId, undefined, variantId, false);
     }, 'Stock broadcast could not be queued');
   }
 
@@ -390,8 +424,16 @@ export class ChannelSyncService {
     );
   }
 
-  // The queue connection is not blocking, so while Redis is down an add waits through ioredis retries.
   private async withTimeLimit(work: (expired: () => boolean) => Promise<void>, failure: string): Promise<void> {
+    try {
+      await this.raceTimeLimit(work);
+    } catch (err) {
+      this.logger.warn(`${failure}: ${scheduleFailureReason(err)}`);
+    }
+  }
+
+  // The queue connection is not blocking, so while Redis is down an add waits through ioredis retries.
+  private async raceTimeLimit<T>(work: (expired: () => boolean) => Promise<T>): Promise<T> {
     let timer: NodeJS.Timeout | undefined;
     let timedOut = false;
     const timeLimit = new Promise<never>((_resolve, reject) => {
@@ -401,12 +443,32 @@ export class ChannelSyncService {
       }, AUTO_PUSH_SCHEDULE_TIME_LIMIT_MS);
     });
     try {
-      await Promise.race([work(() => timedOut), timeLimit]);
-    } catch (err) {
-      this.logger.warn(`${failure}: ${scheduleFailureReason(err)}`);
+      return await Promise.race([work(() => timedOut), timeLimit]);
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  // A late add settles into the finished race: its job runs on the FAILED record and nothing else reads it.
+  private async queueWithinTimeLimit<T>(
+    subject: string,
+    add: () => Promise<T>,
+    recordFailure: () => Promise<unknown>,
+  ): Promise<T> {
+    try {
+      return await this.raceTimeLimit(() => add());
+    } catch (err) {
+      this.logger.warn(`Could not queue ${subject}: ${scheduleFailureReason(err)}`);
+      await recordJobFailure(this.logger, subject, recordFailure);
+      throw new ServiceUnavailableException(JOB_QUEUE_UNAVAILABLE);
+    }
+  }
+
+  private failUnqueuedLog(logId: string) {
+    return this.prisma.syncJobLog.updateMany({
+      where: { id: logId, status: SyncJobStatus.QUEUED },
+      data: { status: SyncJobStatus.FAILED, errorMessage: JOB_QUEUE_UNAVAILABLE, finishedAt: new Date() },
+    });
   }
 
   async enqueueWebhookProcessing(webhookEventId: string) {
@@ -414,6 +476,18 @@ export class ChannelSyncService {
       'process-webhook',
       { webhookEventId },
       { attempts: 3, backoff: { type: 'exponential', delay: 2000 }, removeOnComplete: true, removeOnFail: 20 },
+    );
+  }
+
+  async enqueueSimulatedWebhook(webhookEventId: string): Promise<void> {
+    await this.queueWithinTimeLimit(
+      `webhook event ${webhookEventId}`,
+      () => this.enqueueWebhookProcessing(webhookEventId),
+      () =>
+        this.prisma.webhookEvent.updateMany({
+          where: { id: webhookEventId, status: WebhookStatus.PENDING },
+          data: { status: WebhookStatus.FAILED, errorMessage: JOB_QUEUE_UNAVAILABLE },
+        }),
     );
   }
 
