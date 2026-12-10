@@ -9,6 +9,7 @@ import {
   Headers,
   HttpCode,
   Param,
+  Patch,
   Post,
   RawBodyRequest,
   Req,
@@ -54,6 +55,7 @@ export const CONNECTION_PUBLIC_SELECT = {
   isSandbox: true,
   tokenExpiresAt: true,
   lastSyncedAt: true,
+  autoPushStock: true,
   createdAt: true,
   updatedAt: true,
 } satisfies Prisma.ChannelConnectionSelect;
@@ -77,6 +79,11 @@ class ConnectChannelDto {
   @IsOptional()
   @IsBoolean()
   isSandbox?: boolean;
+}
+
+class AutoPushStockDto {
+  @IsBoolean()
+  enabled!: boolean;
 }
 
 class CreateListingMappingDto {
@@ -166,6 +173,7 @@ export class ChannelsController {
     const adapter = this.syncService.getAdapter(dto.channel);
     const tokenResult = await adapter.exchangeAuthCode(dto.authCode || 'sandbox_code', dto.shopId);
 
+    const isSandbox = dto.isSandbox ?? true;
     try {
       return await this.prisma.channelConnection.upsert({
         where: {
@@ -177,7 +185,8 @@ export class ChannelsController {
         },
         update: {
           shopName: dto.shopName,
-          isSandbox: dto.isSandbox ?? true,
+          isSandbox,
+          ...(isSandbox ? { autoPushStock: false } : {}),
           status: ConnectionStatus.CONNECTED,
           accessTokenEnc: this.crypto.encrypt(tokenResult.accessToken),
           refreshTokenEnc: this.crypto.encrypt(tokenResult.refreshToken),
@@ -188,7 +197,7 @@ export class ChannelsController {
           channel: dto.channel,
           shopId: dto.shopId,
           shopName: dto.shopName,
-          isSandbox: dto.isSandbox ?? true,
+          isSandbox,
           status: ConnectionStatus.CONNECTED,
           accessTokenEnc: this.crypto.encrypt(tokenResult.accessToken),
           refreshTokenEnc: this.crypto.encrypt(tokenResult.refreshToken),
@@ -200,6 +209,37 @@ export class ChannelsController {
       if (isUniqueConstraintError(err)) throw new ConflictException(SHOP_HELD_ELSEWHERE_MESSAGE);
       throw err;
     }
+  }
+
+  @Patch(':id/auto-push-stock')
+  @Roles(CHANNEL_MANAGER_ROLES)
+  async setAutoPushStock(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Body() dto: AutoPushStockDto,
+  ) {
+    const where = { id, organizationId: user.organizationId };
+    const conn = await this.prisma.channelConnection.findFirst({
+      where,
+      select: { id: true, channel: true, isSandbox: true },
+    });
+    if (!conn) throw new BadRequestException('Channel connection not found');
+    if (dto.enabled && (conn.channel !== SalesChannel.SHOPEE || conn.isSandbox)) {
+      throw new BadRequestException('Auto push stock needs a live Shopee shop');
+    }
+
+    const { count } = await this.prisma.channelConnection.updateMany({
+      where,
+      data: { autoPushStock: dto.enabled },
+    });
+    if (count === 0) throw new BadRequestException('Channel connection not found');
+
+    const updated = await this.prisma.channelConnection.findFirst({
+      where,
+      select: CONNECTION_PUBLIC_SELECT,
+    });
+    if (!updated) throw new BadRequestException('Channel connection not found');
+    return updated;
   }
 
   @Post(':id/listings')
