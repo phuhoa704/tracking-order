@@ -8,8 +8,9 @@ import {
 } from '@nestjs/common';
 import { CarrierCode, OrderStatus, ShipmentStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
+import { ChannelSyncService } from '../channels/channel-sync.service';
 import { CryptoService } from '../channels/crypto.service';
-import { lockOrder, moveOrderStock } from '../orders/order-stock';
+import { lockOrder, moveOrderStock, OrderStockStep } from '../orders/order-stock';
 import { ICarrierAdapter, NormalizedTrackingEvent } from './adapters/carrier-adapter.interface';
 import { GhnAdapter } from './adapters/ghn.adapter';
 import { GhtkAdapter } from './adapters/ghtk.adapter';
@@ -44,6 +45,7 @@ export class ShippingService {
     private readonly ghnAdapter: GhnAdapter,
     private readonly ghtkAdapter: GhtkAdapter,
     private readonly vtpAdapter: ViettelPostAdapter,
+    private readonly channelSync: ChannelSyncService,
   ) {}
 
   getAdapter(carrier: CarrierCode): ICarrierAdapter {
@@ -112,6 +114,7 @@ export class ShippingService {
     const isSandbox = conn?.isSandbox ?? true;
 
     const results: { orderId: string; orderCode: string; trackingNumber?: string; error?: string }[] = [];
+    const movedVariantIds: string[] = [];
 
     for (const orderId of orderIds) {
       let orderCode = 'N/A';
@@ -176,7 +179,7 @@ export class ShippingService {
           isSandbox,
         );
 
-        await this.prisma.$transaction(async (tx) => {
+        const moved = await this.prisma.$transaction(async (tx) => {
           await lockOrder(tx, orderId, organizationId);
           const locked = await tx.order.findFirst({
             where: { id: orderId, organizationId },
@@ -188,7 +191,7 @@ export class ShippingService {
             throw new BadRequestException(`Order status ${locked.status} cannot get a waybill`);
           }
 
-          await moveOrderStock(tx, locked, OrderStatus.READY_TO_SHIP, {
+          const steps = await moveOrderStock(tx, locked, OrderStatus.READY_TO_SHIP, {
             refuseShortage: locked.status === OrderStatus.NEW,
           });
 
@@ -233,7 +236,10 @@ export class ShippingService {
               },
             },
           });
+
+          return steps.length ? locked.items.map((i) => i.variantId) : [];
         });
+        movedVariantIds.push(...moved);
 
         results.push({
           orderId: order.id,
@@ -246,6 +252,10 @@ export class ShippingService {
         }
         results.push({ orderId, orderCode, error: waybillErrorText(err) });
       }
+    }
+
+    if (movedVariantIds.length > 0) {
+      await this.channelSync.scheduleAutomaticStockPush(organizationId, movedVariantIds);
     }
 
     return { carrier, count: results.filter((r) => !r.error).length, results };
@@ -317,7 +327,7 @@ export class ShippingService {
       throw new NotFoundException(`Shipment ${event.carrier}/${event.trackingNumber} not found`);
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const { shipment: updated, movedVariantIds } = await this.prisma.$transaction(async (tx) => {
       await lockOrder(tx, shipment.orderId, shipment.organizationId);
       const order = await tx.order.findFirst({
         where: { id: shipment.orderId, organizationId: shipment.organizationId },
@@ -356,8 +366,9 @@ export class ShippingService {
         targetOrderStatus = OrderStatus.RETURNED;
       }
 
+      let steps: OrderStockStep[] = [];
       if (targetOrderStatus && targetOrderStatus !== order.status) {
-        await moveOrderStock(tx, order, targetOrderStatus, { refuseShortage: false });
+        steps = await moveOrderStock(tx, order, targetOrderStatus, { refuseShortage: false });
 
         if (targetOrderStatus === OrderStatus.RETURNED && order.customerId) {
           const cust = await tx.customer.update({
@@ -385,10 +396,18 @@ export class ShippingService {
         });
       }
 
-      return tx.shipment.findUnique({
-        where: { id: shipment.id },
-        include: { events: { orderBy: { occurredAt: 'desc' } }, order: true },
-      });
+      return {
+        shipment: await tx.shipment.findUnique({
+          where: { id: shipment.id },
+          include: { events: { orderBy: { occurredAt: 'desc' } }, order: true },
+        }),
+        movedVariantIds: steps.length ? order.items.map((i) => i.variantId) : [],
+      };
     });
+
+    if (movedVariantIds.length > 0) {
+      await this.channelSync.scheduleAutomaticStockPush(shipment.organizationId, movedVariantIds);
+    }
+    return updated;
   }
 }
