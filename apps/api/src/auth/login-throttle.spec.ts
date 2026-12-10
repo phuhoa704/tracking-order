@@ -140,6 +140,8 @@ afterEach(() => {
   queue.client = Promise.resolve(redis);
 });
 
+afterEach(() => jest.restoreAllMocks());
+
 function nextIp() {
   ipSeq += 1;
   return `198.51.100.${ipSeq}`;

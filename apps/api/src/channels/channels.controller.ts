@@ -119,12 +119,7 @@ export class ChannelsController {
       select: {
         ...CONNECTION_PUBLIC_SELECT,
         _count: { select: { listings: true } },
-        listings: {
-          include: {
-            variant: { include: { product: { select: { name: true, organizationId: true } } } },
-          },
-          orderBy: { createdAt: 'desc' },
-        },
+        listings: { orderBy: { createdAt: 'desc' } },
         syncJobLogs: {
           where: { organizationId: user.organizationId, jobType: 'REFRESH_TOKEN' },
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
@@ -134,15 +129,21 @@ export class ChannelsController {
       },
       orderBy: { createdAt: 'desc' },
     });
+    const variantIds = [...new Set(connections.flatMap((c) => c.listings.map((l) => l.variantId)))];
+    const variants =
+      variantIds.length === 0
+        ? []
+        : await this.prisma.productVariant.findMany({
+            where: { id: { in: variantIds }, product: { organizationId: user.organizationId } },
+            include: { product: { select: { name: true } } },
+          });
+    const variantById = new Map(variants.map((v) => [v.id, v]));
     return connections.map(({ syncJobLogs, listings, ...rest }) => ({
       ...rest,
-      listings: listings.map(({ variant, ...listing }) => ({
-        ...listing,
-        variant:
-          variant.product.organizationId === user.organizationId
-            ? { ...variant, product: { name: variant.product.name } }
-            : null,
-      })),
+      listings: listings.map((listing) => {
+        const variant = variantById.get(listing.variantId);
+        return variant ? { ...listing, variant } : { ...listing, variantId: null, variant: null };
+      }),
       tokenRefreshFailure: tokenRefreshFailureOf(rest, syncJobLogs?.[0]),
     }));
   }

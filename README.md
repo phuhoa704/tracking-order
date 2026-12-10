@@ -41,6 +41,10 @@ Monorepo built with **Next.js 15** (App Router), **NestJS 11**, **Prisma + Postg
    - **NestJS API:** http://localhost:4000/api
    - **Swagger Docs:** http://localhost:4000/api/docs
 
+## Production deploy
+
+Production deploys must set `NODE_ENV=production` for the API. The API refuses a `JWT_SECRET` shorter than 32 characters, or the `.env.example` value, only when `NODE_ENV` is `production` or Shopee credentials are set; without `NODE_ENV=production` a short secret is accepted.
+
 ## Carrier webhooks
 
 GHN, GHTK and Viettel Post report tracking events to `POST /api/webhooks/ghn`, `/api/webhooks/ghtk` and `/api/webhooks/vtp`. Every call must carry the secret webhook token of a connection of that same carrier; a call without a valid token answers 401 `Invalid webhook token` and changes nothing. A connection without a webhook URL accepts no call (use Simulate tracking on /fulfillment for demos).
