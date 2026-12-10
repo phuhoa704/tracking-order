@@ -338,3 +338,54 @@ describe.each(CARRIERS)('$name one-line values', (c) => {
     expect(normalize(c, { [c.tracking]: '\r\n\t', [c.status]: c.known })).toBeNull();
   });
 });
+
+describe.each(CARRIERS)('$name text caps', (c) => {
+  it('cuts a tracking number longer than 64 characters to its first 64', () => {
+    const long = `${'T'.repeat(64)}X`;
+    expect(event(c, { [c.tracking]: long }).trackingNumber).toBe('T'.repeat(64));
+  });
+
+  it('keeps a tracking number of exactly 64 characters whole', () => {
+    const exact = `${'T'.repeat(63)}Z`;
+    expect(event(c, { [c.tracking]: exact }).trackingNumber).toBe(exact);
+  });
+
+  it('ignores a status longer than 64 characters even when it starts with a known code', () => {
+    const known = String(c.known);
+    const status = `${known}${'x'.repeat(65 - known.length)}`;
+    expect(status).toHaveLength(65);
+    expect(normalize(c, { [c.tracking]: 'TN-1', [c.status]: status })).toBeNull();
+  });
+
+  it('cuts a description and location longer than 500 characters to their first 500', () => {
+    const result = event(c, {
+      [c.description]: `${'d'.repeat(500)}X`,
+      [c.location]: `${'l'.repeat(500)}X`,
+    });
+    expect(result.description).toBe('d'.repeat(500));
+    expect(result.location).toBe('l'.repeat(500));
+  });
+
+  it('keeps a description and location of exactly 500 characters whole', () => {
+    const description = `${'d'.repeat(499)}Z`;
+    const location = `${'l'.repeat(499)}Z`;
+    const result = event(c, { [c.description]: description, [c.location]: location });
+    expect(result.description).toBe(description);
+    expect(result.location).toBe(location);
+  });
+
+  it('never splits a character made of two UTF-16 units at the cut', () => {
+    const result = event(c, { [c.tracking]: `${'a'.repeat(63)}😀b` });
+    expect(result.trackingNumber).toBe(`${'a'.repeat(63)}😀`);
+  });
+
+  it('leaves no space at the cut end', () => {
+    expect(event(c, { [c.tracking]: `${'a'.repeat(63)} b` }).trackingNumber).toBe('a'.repeat(63));
+  });
+
+  it('flattens control characters before cutting a long description', () => {
+    const raw = 'abcdefghi\r\n'.repeat(60);
+    expect(raw.length).toBeGreaterThanOrEqual(600);
+    expect(event(c, { [c.description]: raw }).description).toBe('abcdefghi '.repeat(50).trimEnd());
+  });
+});

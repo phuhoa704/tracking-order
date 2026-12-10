@@ -8,9 +8,18 @@ import {
   ICarrierAdapter,
   NormalizedTrackingEvent,
 } from './carrier-adapter.interface';
-import { carrierStatus, carrierText, carrierTime, firstCarrierText, isPlainObject } from './carrier-payload';
+import {
+  CARRIER_CODE_MAX_LENGTH,
+  CARRIER_TEXT_MAX_LENGTH,
+  CarrierStatusMap,
+  carrierStatus,
+  carrierText,
+  carrierTime,
+  firstCarrierText,
+  isPlainObject,
+} from './carrier-payload';
 
-const VTP_STATUS_MAP: Readonly<Record<string, ShipmentStatus>> = {
+const VTP_STATUS_MAP: CarrierStatusMap = {
   '100': ShipmentStatus.CREATED,
   '102': ShipmentStatus.PICKING,
   '105': ShipmentStatus.PICKED,
@@ -79,10 +88,10 @@ export class ViettelPostAdapter implements ICarrierAdapter {
   normalizeTrackingWebhook(payload: unknown): NormalizedTrackingEvent | null {
     if (!isPlainObject(payload)) return null;
     const data = isPlainObject(payload.DATA) ? payload.DATA : payload;
-    const trackingNumber = firstCarrierText(data.ORDER_NUMBER, data.trackingNumber);
+    const trackingNumber = firstCarrierText(CARRIER_CODE_MAX_LENGTH, data.ORDER_NUMBER, data.trackingNumber);
     if (!trackingNumber) return null;
 
-    const statusCode = carrierText(data.ORDER_STATUS);
+    const statusCode = carrierText(data.ORDER_STATUS, CARRIER_CODE_MAX_LENGTH);
     const status = carrierStatus(VTP_STATUS_MAP, statusCode);
     if (!status) return null;
 
@@ -90,8 +99,8 @@ export class ViettelPostAdapter implements ICarrierAdapter {
       carrier: CarrierCode.VTP,
       trackingNumber,
       status,
-      description: carrierText(data.NOTE) || `Viettel Post status ${statusCode}`,
-      location: carrierText(data.LOCALION_CURRENTLY) || 'Bưu cục Viettel Post',
+      description: carrierText(data.NOTE, CARRIER_TEXT_MAX_LENGTH) || `Viettel Post status ${statusCode}`,
+      location: carrierText(data.LOCALION_CURRENTLY, CARRIER_TEXT_MAX_LENGTH) || 'Bưu cục Viettel Post',
       occurredAt: carrierTime(data.ORDER_STATUSDATE, new Date()),
     };
   }
