@@ -59,6 +59,8 @@ export function autoPushInventoryDeduplicationId(channelConnectionId: string): s
 
 class ScheduleTimedOut extends Error {}
 
+const SCHEDULE_FAILURE = 'Automatic stock push could not be scheduled';
+
 function scheduleFailureReason(err: unknown): string {
   if (err instanceof ScheduleTimedOut) return 'timed out';
   if (err instanceof Error) return err.name || 'Error';
@@ -94,8 +96,8 @@ export function safeJobError(err: unknown): Error {
 }
 
 export type IngestResult =
-  | { kind: 'created' }
-  | { kind: 'updated' }
+  | { kind: 'created'; movedVariantIds: string[] }
+  | { kind: 'updated'; movedVariantIds: string[] }
   | { kind: 'unchanged' }
   | { kind: 'unmapped'; skus: string[] };
 
@@ -333,7 +335,7 @@ export class ChannelSyncService {
     const ids = [...new Set(variantIds)];
     if (ids.length === 0) return;
 
-    await this.withScheduleTimeLimit(async (expired) => {
+    await this.withTimeLimit(async (expired) => {
       const shops = await this.prisma.channelConnection.findMany({
         where: {
           organizationId,
@@ -350,11 +352,17 @@ export class ChannelSyncService {
         if (expired()) return;
         await this.addAutomaticStockPush(organizationId, shop.id);
       }
-    });
+    }, SCHEDULE_FAILURE);
   }
 
   async scheduleShopAutomaticStockPush(organizationId: string, channelConnectionId: string): Promise<void> {
-    await this.withScheduleTimeLimit(() => this.addAutomaticStockPush(organizationId, channelConnectionId));
+    await this.withTimeLimit(() => this.addAutomaticStockPush(organizationId, channelConnectionId), SCHEDULE_FAILURE);
+  }
+
+  async queueStockAdjustmentBroadcast(organizationId: string, variantId: string): Promise<void> {
+    await this.withTimeLimit(async () => {
+      await this.enqueueInventoryPush(organizationId, undefined, variantId);
+    }, 'Stock broadcast could not be queued');
   }
 
   // No jobId: with keepLastIfActive BullMQ stores an add made while the job runs and queues it when that job ends.
@@ -373,7 +381,7 @@ export class ChannelSyncService {
   }
 
   // The queue connection is not blocking, so while Redis is down an add waits through ioredis retries.
-  private async withScheduleTimeLimit(schedule: (expired: () => boolean) => Promise<void>): Promise<void> {
+  private async withTimeLimit(work: (expired: () => boolean) => Promise<void>, failure: string): Promise<void> {
     let timer: NodeJS.Timeout | undefined;
     let timedOut = false;
     const timeLimit = new Promise<never>((_resolve, reject) => {
@@ -383,9 +391,9 @@ export class ChannelSyncService {
       }, AUTO_PUSH_SCHEDULE_TIME_LIMIT_MS);
     });
     try {
-      await Promise.race([schedule(() => timedOut), timeLimit]);
+      await Promise.race([work(() => timedOut), timeLimit]);
     } catch (err) {
-      this.logger.warn(`Automatic stock push could not be scheduled: ${scheduleFailureReason(err)}`);
+      this.logger.warn(`${failure}: ${scheduleFailureReason(err)}`);
     } finally {
       clearTimeout(timer);
     }
@@ -405,10 +413,13 @@ export class ChannelSyncService {
       data: { status: SyncJobStatus.RUNNING, startedAt: new Date() },
     });
 
+    const movedVariantIds: string[] = [];
+    let organizationId: string | undefined;
     try {
       const conn = await this.prisma.channelConnection.findUniqueOrThrow({
         where: { id: channelConnectionId },
       });
+      organizationId = conn.organizationId;
       if (conn.status !== ConnectionStatus.CONNECTED) {
         await this.prisma.syncJobLog.update({
           where: { id: logId },
@@ -442,6 +453,7 @@ export class ChannelSyncService {
       const heldOrders: string[] = [];
       for (const ext of externalOrders) {
         const result = await this.ingestNormalizedOrder(conn.organizationId, conn.id, ext, trackStock);
+        if (result.kind === 'created' || result.kind === 'updated') movedVariantIds.push(...result.movedVariantIds);
         if (result.kind === 'created') imported++;
         else if (result.kind === 'updated') updated++;
         else if (result.kind === 'unchanged') unchanged++;
@@ -486,6 +498,11 @@ export class ChannelSyncService {
         },
       });
       throw safeJobError(err);
+    } finally {
+      // Orders saved before a failure stay saved, and a retry finds them unchanged, so they are pushed now.
+      if (organizationId && movedVariantIds.length > 0) {
+        await this.scheduleAutomaticStockPush(organizationId, movedVariantIds);
+      }
     }
   }
 
@@ -728,6 +745,9 @@ export class ChannelSyncService {
       }
 
       const result = await this.ingestNormalizedOrder(conn.organizationId, conn.id, normalized, true);
+      if ((result.kind === 'created' || result.kind === 'updated') && result.movedVariantIds.length > 0) {
+        await this.scheduleAutomaticStockPush(conn.organizationId, result.movedVariantIds);
+      }
       const sn = normalized.externalOrderId;
 
       if (result.kind === 'unmapped') {
@@ -830,9 +850,11 @@ export class ChannelSyncService {
     const paymentStatus =
       ext.paymentMethod === PaymentMethod.COD ? PaymentStatus.COD_PENDING : PaymentStatus.PAID;
 
+    let moved: string[] = [];
     try {
       await createWithOrderCode((orderCode) =>
         this.prisma.$transaction(async (tx) => {
+          moved = [];
           const phone = ext.recipientPhone;
           const customer = isUsablePhone(phone)
             ? await tx.customer.upsert({
@@ -881,8 +903,12 @@ export class ChannelSyncService {
             include: { items: true },
           });
 
-          if (trackStock) await moveOrderStock(tx, order, order.status, { refuseShortage: false });
-          else await markStockUntracked(tx, order);
+          if (trackStock) {
+            const steps = await moveOrderStock(tx, order, order.status, { refuseShortage: false });
+            if (steps.length > 0) moved = order.items.map((i) => i.variantId);
+          } else {
+            await markStockUntracked(tx, order);
+          }
         }),
       );
     } catch (err) {
@@ -898,7 +924,7 @@ export class ChannelSyncService {
       return this.updateExistingOrder(organizationId, created.id, ext);
     }
 
-    return { kind: 'created' };
+    return { kind: 'created', movedVariantIds: moved };
   }
 
   private async updateExistingOrder(
@@ -917,7 +943,7 @@ export class ChannelSyncService {
       });
       if (lastSynced && lastSynced.toState === ext.status) return { kind: 'unchanged' };
 
-      await moveOrderStock(tx, order, ext.status, { refuseShortage: false });
+      const steps = await moveOrderStock(tx, order, ext.status, { refuseShortage: false });
       await tx.order.update({
         where: { id: order.id },
         data: {
@@ -925,7 +951,7 @@ export class ChannelSyncService {
           statusHistory: { create: { fromState: order.status, toState: ext.status, note } },
         },
       });
-      return { kind: 'updated' };
+      return { kind: 'updated', movedVariantIds: steps.length > 0 ? order.items.map((i) => i.variantId) : [] };
     });
   }
 
