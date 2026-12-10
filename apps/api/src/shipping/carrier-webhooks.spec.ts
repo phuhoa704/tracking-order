@@ -297,6 +297,8 @@ const statusFields: Record<string, (status: unknown) => Row> = {
   vtp: (status) => ({ DATA: { ORDER_NUMBER: 'VTP-A1', ORDER_STATUS: status } }),
 };
 
+const knownStatus: Record<string, string> = { ghn: 'picked', ghtk: '3', vtp: '105' };
+
 const timeFields: Record<string, (time: unknown) => Row> = {
   ghn: (time) => ({ OrderCode: 'GHN-A1', Status: 'picked', Time: time }),
   ghtk: (time) => ({ label_id: 'GHTK-A1', status_id: 3, action_time: time }),
@@ -311,6 +313,16 @@ describe('carrier webhooks with a status outside the carrier map', () => {
       ['the __proto__ key', '__proto__'],
       ['a status of the wrong type', { code: 1 }],
     ])('answers ignored to %s and writes nothing', async (_label, status) => {
+      const res = await post(path, `?token=${conn.secret}`, statusFields[path](status));
+      expect(res.status).toBe(200);
+      expect(JSON.parse(res.text)).toEqual({ ok: true, ignored: true });
+      expectNothingApplied();
+    });
+
+    it('answers ignored to a known code followed by spaces past 64 characters and writes nothing', async () => {
+      const known = knownStatus[path];
+      const status = `${known}${' '.repeat(64 - known.length)}x`;
+      expect(status).toHaveLength(65);
       const res = await post(path, `?token=${conn.secret}`, statusFields[path](status));
       expect(res.status).toBe(200);
       expect(JSON.parse(res.text)).toEqual({ ok: true, ignored: true });

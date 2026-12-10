@@ -15,6 +15,7 @@ import {
   carrierStatus,
   carrierText,
   carrierTime,
+  firstCarrierCode,
   firstCarrierText,
   isPlainObject,
 } from './carrier-payload';
@@ -91,7 +92,7 @@ export class ViettelPostAdapter implements ICarrierAdapter {
     const trackingNumber = firstCarrierText(CARRIER_CODE_MAX_LENGTH, data.ORDER_NUMBER, data.trackingNumber);
     if (!trackingNumber) return null;
 
-    const statusCode = carrierText(data.ORDER_STATUS, CARRIER_CODE_MAX_LENGTH);
+    const statusCode = firstCarrierCode(data.ORDER_STATUS);
     const status = carrierStatus(VTP_STATUS_MAP, statusCode);
     if (!status) return null;
 
