@@ -240,6 +240,7 @@ export class ChannelsController {
       select: CONNECTION_PUBLIC_SELECT,
     });
     if (!updated) throw new BadRequestException('Channel connection not found');
+    if (dto.enabled) await this.syncService.scheduleShopAutomaticStockPush(user.organizationId, updated.id);
     return updated;
   }
 
