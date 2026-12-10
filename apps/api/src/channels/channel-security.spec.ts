@@ -962,6 +962,7 @@ describe('job error text', () => {
           backoff: { type: 'exponential', delay: 2000 },
           removeOnComplete: true,
           removeOnFail: 20,
+          deduplication: { id: 'process-webhook-evt-1' },
         },
       );
     });

@@ -278,7 +278,7 @@ describe('webhook receive field coercion', () => {
     };
     const sync = {
       getAdapter: jest.fn(() => ({ verifyWebhookSignature: () => true })),
-      enqueueWebhookProcessing: jest.fn(async () => undefined),
+      queueReceivedWebhook: jest.fn(async () => undefined),
     };
     const controller = new WebhooksController(
       prisma as unknown as PrismaService,
@@ -374,7 +374,7 @@ describe('webhook receive field coercion', () => {
     expect(second).toEqual({ ok: true, deduplicated: true, webhookEventId: 'evt-1' });
     expect(other).toEqual({ ok: true, deduplicated: false, webhookEventId: 'evt-2' });
     expect(created).toHaveLength(2);
-    expect(sync.enqueueWebhookProcessing.mock.calls).toEqual([['evt-1'], ['evt-2']]);
+    expect(sync.queueReceivedWebhook.mock.calls).toEqual([['evt-1'], ['evt-2']]);
   });
 
   function uniqueKeyError() {
@@ -395,7 +395,7 @@ describe('webhook receive field coercion', () => {
     expect(prisma.webhookEvent.findUnique).toHaveBeenLastCalledWith({
       where: { provider_externalEventId: { provider: SalesChannel.SHOPEE, externalEventId: 'E-7' } },
     });
-    expect(sync.enqueueWebhookProcessing).not.toHaveBeenCalled();
+    expect(sync.queueReceivedWebhook).not.toHaveBeenCalled();
   });
 
   it('rethrows the unique-key error unchanged when the re-read finds no event', async () => {
@@ -409,7 +409,7 @@ describe('webhook receive field coercion', () => {
 
     expect(error).toBe(raced);
     expect(prisma.webhookEvent.findUnique).toHaveBeenCalledTimes(2);
-    expect(sync.enqueueWebhookProcessing).not.toHaveBeenCalled();
+    expect(sync.queueReceivedWebhook).not.toHaveBeenCalled();
   });
 
   it('rethrows another write error unchanged without a re-read', async () => {
@@ -426,7 +426,7 @@ describe('webhook receive field coercion', () => {
 
     expect(error).toBe(failure);
     expect(prisma.webhookEvent.findUnique).toHaveBeenCalledTimes(1);
-    expect(sync.enqueueWebhookProcessing).not.toHaveBeenCalled();
+    expect(sync.queueReceivedWebhook).not.toHaveBeenCalled();
   });
 
   it('applies the same coercion to TikTok Shop and Lazada', async () => {

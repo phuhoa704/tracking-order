@@ -10,6 +10,7 @@ import { ChannelsController, WebhooksController } from './channels.controller';
 import { ShopeeOAuthController, ShopeeOAuthService } from './shopee-oauth.controller';
 import { ShopeeTokenRefreshService } from './shopee-token-refresh.service';
 import { ShopeeOrderSyncSchedulerService } from './shopee-order-sync-scheduler.service';
+import { WebhookRequeueSchedulerService } from './webhook-requeue-scheduler.service';
 import { ListingImportService } from './listing-import.service';
 
 const channelSyncQueue = BullModule.registerQueue({ name: CHANNEL_SYNC_QUEUE });
@@ -28,6 +29,7 @@ const channelSyncQueue = BullModule.registerQueue({ name: CHANNEL_SYNC_QUEUE });
     ShopeeOAuthService,
     ShopeeTokenRefreshService,
     ShopeeOrderSyncSchedulerService,
+    WebhookRequeueSchedulerService,
     ListingImportService,
   ],
   exports: [ChannelSyncService, CryptoService, channelSyncQueue],
