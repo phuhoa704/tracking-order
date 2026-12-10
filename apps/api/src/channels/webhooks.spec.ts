@@ -335,6 +335,17 @@ describe('webhooks in sandbox mode', () => {
     expect(res.status).toBe(200);
     expect(h.prisma.webhookEvent.create).toHaveBeenCalledTimes(1);
   });
+
+  it('answers 200 and leaves the stored event untouched when its job cannot be queued', async () => {
+    h.prisma.webhookEvent.update.mockClear();
+    h.prisma.webhookEvent.updateMany.mockClear();
+    h.queue.add.mockRejectedValueOnce(new Error('connect ECONNREFUSED 10.1.2.3:6379'));
+    const res = await postRaw(`${h.baseUrl}/webhooks/shopee`, '{"shop_id":"shop-a","event_id":"E-12"}');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, deduplicated: false, webhookEventId: 'evt-new' });
+    expect(h.prisma.webhookEvent.update).not.toHaveBeenCalled();
+    expect(h.prisma.webhookEvent.updateMany).not.toHaveBeenCalled();
+  });
 });
 
 describe('webhook event routing', () => {

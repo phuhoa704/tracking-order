@@ -51,6 +51,13 @@ export function listingImportDeduplicationId(channelConnectionId: string): strin
   return `import-listings-${channelConnectionId}`;
 }
 
+export function webhookProcessingDeduplicationId(webhookEventId: string): string {
+  return `process-webhook-${webhookEventId}`;
+}
+
+export const WEBHOOK_REQUEUE_AFTER_MS = 5 * 60_000;
+export const WEBHOOK_REQUEUE_PAGE_SIZE = 500;
+
 export function pushInventoryDeduplicationId(channelConnectionId: string): string {
   return `push-inventory-${channelConnectionId}`;
 }
@@ -102,13 +109,16 @@ export function safeJobError(err: unknown): Error {
   return err instanceof UnrecoverableError ? err : new Error(safeErrorText(err));
 }
 
+function errorName(err: unknown): string {
+  return oneLine(err instanceof Error ? err.name || 'Error' : 'UnknownError');
+}
+
 // A failure record that cannot be written must not replace the job's own safe error.
 export async function recordJobFailure(logger: Logger, subject: string, write: () => Promise<unknown>): Promise<void> {
   try {
     await write();
   } catch (err) {
-    const name = err instanceof Error ? err.name || 'Error' : 'UnknownError';
-    logger.error(`Could not record the failure of ${subject}: ${oneLine(name)}`);
+    logger.error(`Could not record the failure of ${subject}: ${errorName(err)}`);
   }
 }
 
@@ -471,12 +481,60 @@ export class ChannelSyncService {
     });
   }
 
+  // Simple-mode deduplication holds the id while the event's job waits or runs, so a requeue never adds a second job.
   async enqueueWebhookProcessing(webhookEventId: string) {
     await this.syncQueue.add(
       'process-webhook',
       { webhookEventId },
-      { attempts: 3, backoff: { type: 'exponential', delay: 2000 }, removeOnComplete: true, removeOnFail: 20 },
+      {
+        attempts: 3,
+        backoff: { type: 'exponential', delay: 2000 },
+        removeOnComplete: true,
+        removeOnFail: 20,
+        deduplication: { id: webhookProcessingDeduplicationId(webhookEventId) },
+      },
     );
+  }
+
+  // An event whose add fails or times out stays PENDING and is queued again by requeuePendingWebhookEvents.
+  async queueReceivedWebhook(webhookEventId: string): Promise<void> {
+    await this.withTimeLimit(
+      () => this.enqueueWebhookProcessing(webhookEventId),
+      `Could not queue webhook event ${webhookEventId}`,
+    );
+  }
+
+  async requeuePendingWebhookEvents(): Promise<void> {
+    const cutoff = new Date(Date.now() - WEBHOOK_REQUEUE_AFTER_MS);
+    let lastId: string | undefined;
+    for (;;) {
+      let page: { id: string }[];
+      try {
+        page = await this.prisma.webhookEvent.findMany({
+          where: {
+            status: WebhookStatus.PENDING,
+            createdAt: { lte: cutoff },
+            ...(lastId ? { id: { gt: lastId } } : {}),
+          },
+          select: { id: true },
+          orderBy: { id: 'asc' },
+          take: WEBHOOK_REQUEUE_PAGE_SIZE,
+        });
+      } catch (err) {
+        this.logger.error(`Pending webhook events could not be read: ${errorName(err)}`);
+        return;
+      }
+      for (const event of page) {
+        try {
+          await this.enqueueWebhookProcessing(event.id);
+        } catch (err) {
+          this.logger.error(`Pending webhook event ${event.id} could not be queued again: ${errorName(err)}`);
+          return;
+        }
+      }
+      if (page.length < WEBHOOK_REQUEUE_PAGE_SIZE) return;
+      lastId = page[page.length - 1].id;
+    }
   }
 
   async enqueueSimulatedWebhook(webhookEventId: string): Promise<void> {

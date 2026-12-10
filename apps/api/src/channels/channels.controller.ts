@@ -561,7 +561,7 @@ export class WebhooksController {
       return { ok: true, deduplicated: true, webhookEventId: stored.id };
     }
 
-    await this.syncService.enqueueWebhookProcessing(event.id);
+    await this.syncService.queueReceivedWebhook(event.id);
     return { ok: true, deduplicated: false, webhookEventId: event.id };
   }
 }
