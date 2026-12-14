@@ -8,6 +8,7 @@ import {
   OAuthTokenResult,
   StockPushItem,
 } from './channel-adapter.interface';
+import { TikTokShopClient } from './tiktok-client';
 
 const TIKTOK_STATUS_MAP: Record<string, OrderStatus> = {
   UNPAID: OrderStatus.NEW,
@@ -22,17 +23,19 @@ const TIKTOK_STATUS_MAP: Record<string, OrderStatus> = {
 @Injectable()
 export class TikTokShopAdapter implements IChannelAdapter {
   readonly channel = SalesChannel.TIKTOK_SHOP;
+  readonly client: TikTokShopClient;
   private readonly logger = new Logger(TikTokShopAdapter.name);
   private readonly appKey: string;
   private readonly appSecret: string;
 
   constructor(config: ConfigService) {
+    this.client = new TikTokShopClient(config);
     this.appKey = config.get<string>('TIKTOK_APP_KEY', '');
     this.appSecret = config.get<string>('TIKTOK_APP_SECRET', '');
   }
 
   getAuthorizationUrl(state: string): string {
-    return `https://services.tiktokshop.com/open/authorize?service_id=${this.appKey || 'SANDBOX'}&state=${state}`;
+    return this.client.authorizationUrl(state);
   }
 
   async exchangeAuthCode(code: string, shopId = '7495102883'): Promise<OAuthTokenResult> {
@@ -61,7 +64,7 @@ export class TikTokShopAdapter implements IChannelAdapter {
     shopId: string,
     isSandbox: boolean,
   ): Promise<NormalizedExternalOrder[]> {
-    if (isSandbox || !this.appKey) {
+    if (isSandbox || !this.client.isConfigured) {
       const rand = Math.floor(1000 + Math.random() * 9000);
       return [
         {
@@ -94,8 +97,7 @@ export class TikTokShopAdapter implements IChannelAdapter {
       ];
     }
 
-    this.logger.log(`Fetching live TikTok Shop orders for shop ${shopId}`);
-    return [];
+    throw new Error('TikTok Shop order fetch is not available yet');
   }
 
   async pushInventory(
@@ -104,12 +106,11 @@ export class TikTokShopAdapter implements IChannelAdapter {
     items: StockPushItem[],
     isSandbox: boolean,
   ): Promise<{ updated: number; mode: 'LIVE' | 'SANDBOX' }> {
-    if (isSandbox || !this.appKey) {
+    if (isSandbox || !this.client.isConfigured) {
       this.logger.log(`[SANDBOX] Pushed ${items.length} SKU stock updates to TikTok Shop ${shopId}`);
       return { updated: items.length, mode: 'SANDBOX' };
     }
-    this.logger.log(`[LIVE] Pushed ${items.length} SKU stock updates to TikTok Shop ${shopId}`);
-    return { updated: items.length, mode: 'LIVE' };
+    throw new Error('TikTok Shop stock push is not available yet');
   }
 
   verifyWebhookSignature(rawBody: string, signatureHeader: string | undefined): boolean {

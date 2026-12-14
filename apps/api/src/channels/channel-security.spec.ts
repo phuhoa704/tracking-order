@@ -515,6 +515,13 @@ describe('JWT secret', () => {
   const PRODUCTION_SHORT_LABEL = '16 characters in production without Shopee credentials';
   const PRODUCTION_PADDED_SHORT_LABEL = '31 characters padded with spaces to 40 in production without Shopee credentials';
   const PRODUCTION_SPACED_SHORT_LABEL = '16 characters with NODE_ENV " Production " without Shopee credentials';
+  const TIKTOK_LENGTH_MESSAGE = 'JWT_SECRET must be at least 32 characters when TikTok Shop credentials are set';
+  const SECRET_MESSAGE = 'JWT_SECRET must be set to a secret value';
+  const TIKTOK_SHORT_LABEL = '31 characters with a TikTok app key and secret';
+  const TIKTOK_SECRET_SHORT_LABEL = '31 characters with only a TikTok app secret';
+  const TIKTOK_SHOPEE_SHORT_LABEL = '31 characters with TikTok and Shopee credentials';
+  const TIKTOK_EXAMPLE_LABEL = 'the example value with a TikTok app key and secret';
+  const TIKTOK_SPACED_EXAMPLE_LABEL = 'the example value with surrounding spaces and a TikTok app key';
   const REFUSED: [string, Record<string, string | undefined>][] = [
     ['unset', {}],
     ['empty', { JWT_SECRET: '' }],
@@ -544,8 +551,18 @@ describe('JWT secret', () => {
     ],
     ['blank in production', { JWT_SECRET: '   ', NODE_ENV: 'production' }],
     ['the former built-in default in production', { JWT_SECRET: FORMER_DEFAULT, NODE_ENV: 'production' }],
+    [TIKTOK_EXAMPLE_LABEL, { JWT_SECRET: EXAMPLE_SECRET, TIKTOK_APP_KEY: 'tt-key', TIKTOK_APP_SECRET: 'tt-secret' }],
+    [TIKTOK_SPACED_EXAMPLE_LABEL, { JWT_SECRET: `  ${EXAMPLE_SECRET}  `, TIKTOK_APP_KEY: ' tt-key ' }],
+    [TIKTOK_SHORT_LABEL, { JWT_SECRET: SECRET_31, TIKTOK_APP_KEY: 'tt-key', TIKTOK_APP_SECRET: 'tt-secret' }],
+    [TIKTOK_SECRET_SHORT_LABEL, { JWT_SECRET: SECRET_31, TIKTOK_APP_KEY: ' ', TIKTOK_APP_SECRET: 'tt-secret' }],
+    [
+      TIKTOK_SHOPEE_SHORT_LABEL,
+      { JWT_SECRET: SECRET_31, TIKTOK_APP_KEY: 'tt-key', TIKTOK_APP_SECRET: 'tt-secret', SHOPEE_PARTNER_ID: '123' },
+    ],
   ];
-  const TOO_SHORT = new Set([SHORT_LABEL, PADDED_SHORT_LABEL, PRODUCTION_SHOPEE_SHORT_LABEL]);
+  const TOO_SHORT = new Set([SHORT_LABEL, PADDED_SHORT_LABEL, PRODUCTION_SHOPEE_SHORT_LABEL, TIKTOK_SHOPEE_SHORT_LABEL]);
+  const TOO_SHORT_WITH_TIKTOK = new Set([TIKTOK_SHORT_LABEL, TIKTOK_SECRET_SHORT_LABEL]);
+  const EXAMPLE_WITH_TIKTOK = new Set([TIKTOK_EXAMPLE_LABEL, TIKTOK_SPACED_EXAMPLE_LABEL]);
   const TOO_SHORT_IN_PRODUCTION = new Set([
     PRODUCTION_SHORT_LABEL,
     PRODUCTION_PADDED_SHORT_LABEL,
@@ -573,6 +590,21 @@ describe('JWT secret', () => {
       'the example value in test with a blank Shopee partner key',
       { JWT_SECRET: EXAMPLE_SECRET, NODE_ENV: 'test', SHOPEE_PARTNER_KEY: '' },
       EXAMPLE_SECRET,
+    ],
+    [
+      'exactly 32 characters with a TikTok app key and secret',
+      { JWT_SECRET: SECRET_32, TIKTOK_APP_KEY: 'tt-key', TIKTOK_APP_SECRET: 'tt-secret' },
+      SECRET_32,
+    ],
+    [
+      'the example value with blank TikTok credentials',
+      { JWT_SECRET: EXAMPLE_SECRET, TIKTOK_APP_KEY: ' ', TIKTOK_APP_SECRET: '' },
+      EXAMPLE_SECRET,
+    ],
+    [
+      'a 16-character secret with blank TikTok credentials',
+      { JWT_SECRET: SECRET_16, TIKTOK_APP_KEY: '', TIKTOK_APP_SECRET: '  ' },
+      SECRET_16,
     ],
   ];
 
@@ -624,6 +656,8 @@ describe('JWT secret', () => {
     ];
     if (TOO_SHORT.has(label)) for (const message of messages) expect(message).toBe(LENGTH_MESSAGE);
     if (TOO_SHORT_IN_PRODUCTION.has(label)) for (const message of messages) expect(message).toBe(PRODUCTION_LENGTH_MESSAGE);
+    if (TOO_SHORT_WITH_TIKTOK.has(label)) for (const message of messages) expect(message).toBe(TIKTOK_LENGTH_MESSAGE);
+    if (EXAMPLE_WITH_TIKTOK.has(label)) for (const message of messages) expect(message).toBe(SECRET_MESSAGE);
   });
 
   it.each(REFUSED)('stops the JwtModule factory with a secret that is %s', async (label, values) => {
@@ -631,6 +665,8 @@ describe('JWT secret', () => {
     const message = expectSecretFreeMessage(error, values);
     if (TOO_SHORT.has(label)) expect(message).toContain(LENGTH_MESSAGE);
     if (TOO_SHORT_IN_PRODUCTION.has(label)) expect(message).toContain(PRODUCTION_LENGTH_MESSAGE);
+    if (TOO_SHORT_WITH_TIKTOK.has(label)) expect(message).toContain(TIKTOK_LENGTH_MESSAGE);
+    if (EXAMPLE_WITH_TIKTOK.has(label)) expect(message).toContain(SECRET_MESSAGE);
   });
 
   it.each(ACCEPTED)('uses %s exactly as given', async (_label, values, secret) => {
@@ -642,6 +678,60 @@ describe('JWT secret', () => {
     const token = jwt.sign({ userId: 'u' });
     expect(jwt.verify(token, { secret })).toMatchObject({ userId: 'u' });
     expect(() => jwt.verify(token, { secret: `${secret}x` })).toThrow();
+  });
+});
+
+describe('ENCRYPTION_KEY start check', () => {
+  const EXAMPLE_KEY = 'dev-oms-aes256-encryption-secret-key-32bytes';
+  const TIKTOK_MESSAGE = 'ENCRYPTION_KEY must be set to a secret value when TikTok Shop credentials are configured';
+  const SHOPEE_MESSAGE = 'ENCRYPTION_KEY must be set to a secret value when Shopee credentials are configured';
+  const KEYS: [string, Record<string, string | undefined>][] = [
+    ['missing', {}],
+    ['blank', { ENCRYPTION_KEY: '   ' }],
+    ['the example value', { ENCRYPTION_KEY: EXAMPLE_KEY }],
+    ['the example value with surrounding spaces', { ENCRYPTION_KEY: ` ${EXAMPLE_KEY} ` }],
+  ];
+  const TIKTOK_CREDENTIALS: [string, Record<string, string>][] = [
+    ['a TikTok app key and secret', { TIKTOK_APP_KEY: 'tt-key', TIKTOK_APP_SECRET: 'tt-secret' }],
+    ['only a TikTok app key', { TIKTOK_APP_KEY: ' tt-key ' }],
+    ['only a TikTok app secret', { TIKTOK_APP_KEY: ' ', TIKTOK_APP_SECRET: 'tt-secret' }],
+  ];
+
+  function startError(values: Record<string, string | undefined>): Error {
+    let error: unknown;
+    try {
+      new CryptoService(configOf(values));
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeInstanceOf(Error);
+    return error as Error;
+  }
+
+  describe.each(TIKTOK_CREDENTIALS)('with %s', (_credentialsLabel, credentials) => {
+    it.each(KEYS)('refuses a %s ENCRYPTION_KEY', (_label, key) => {
+      const error = startError({ ...credentials, ...key });
+      expect(error.message).toBe(TIKTOK_MESSAGE);
+      for (const value of Object.values(credentials)) {
+        if (value.trim()) expect(error.message).not.toContain(value.trim());
+      }
+    });
+
+    it('keeps the Shopee message when Shopee credentials are also set', () => {
+      expect(startError({ ...credentials, SHOPEE_PARTNER_ID: '123', ENCRYPTION_KEY: EXAMPLE_KEY }).message).toBe(
+        SHOPEE_MESSAGE,
+      );
+    });
+
+    it('round-trips a token with a secret ENCRYPTION_KEY', () => {
+      const service = new CryptoService(configOf({ ...credentials, ENCRYPTION_KEY: 'unit-test-secret-key' }));
+      expect(service.decrypt(service.encrypt('token-value'))).toBe('token-value');
+    });
+  });
+
+  it('accepts the example ENCRYPTION_KEY with blank TikTok credentials', () => {
+    const service = new CryptoService(configOf({ TIKTOK_APP_KEY: ' ', TIKTOK_APP_SECRET: '' }));
+    expect(service.decrypt(service.encrypt('token-value'))).toBe('token-value');
   });
 });
 

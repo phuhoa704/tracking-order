@@ -15,8 +15,11 @@ export function resolveJwtSecret(config: ConfigService): string {
   const shopeeConfigured =
     (config.get<string>('SHOPEE_PARTNER_ID', '') ?? '').trim() !== '' ||
     (config.get<string>('SHOPEE_PARTNER_KEY', '') ?? '').trim() !== '';
+  const tiktokConfigured =
+    (config.get<string>('TIKTOK_APP_KEY', '') ?? '').trim() !== '' ||
+    (config.get<string>('TIKTOK_APP_SECRET', '') ?? '').trim() !== '';
   const production = (config.get<string>('NODE_ENV', '') ?? '').trim().toLowerCase() === 'production';
-  const strict = shopeeConfigured || production;
+  const strict = shopeeConfigured || tiktokConfigured || production;
   const trimmed = secret.trim();
   if (
     trimmed === '' ||
@@ -29,7 +32,9 @@ export function resolveJwtSecret(config: ConfigService): string {
     throw new Error(
       shopeeConfigured
         ? 'JWT_SECRET must be at least 32 characters when Shopee credentials are set'
-        : 'JWT_SECRET must be at least 32 characters when NODE_ENV=production',
+        : tiktokConfigured
+          ? 'JWT_SECRET must be at least 32 characters when TikTok Shop credentials are set'
+          : 'JWT_SECRET must be at least 32 characters when NODE_ENV=production',
     );
   }
   return secret;
