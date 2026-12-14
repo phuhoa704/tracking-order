@@ -116,13 +116,15 @@ export class TikTokShopAdapter implements IChannelAdapter {
     return result;
   }
 
-  async refreshAccessToken(_refreshToken: string, shopId: string): Promise<OAuthTokenResult> {
+  async refreshAccessToken(refreshToken: string, shopId: string): Promise<OAuthTokenResult> {
+    if (!this.client.isConfigured) return this.sandboxConnectTokens(shopId);
+    const tokens = await this.client.refreshAccessToken(refreshToken);
     return {
-      accessToken: `tt_access_${crypto.randomBytes(12).toString('hex')}`,
-      refreshToken: `tt_refresh_${crypto.randomBytes(12).toString('hex')}`,
-      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      expiresAt: tokens.expiresAt,
       shopId,
-      shopName: `TikTok Shop #${shopId}`,
+      shopName: oneLine(tokens.sellerName) || 'TikTok Shop',
     };
   }
 

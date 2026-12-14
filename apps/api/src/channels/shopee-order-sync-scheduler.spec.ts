@@ -16,6 +16,7 @@ import {
   ShopeeOrderSyncSchedulerService,
 } from './shopee-order-sync-scheduler.service';
 import { ShopeeTokenRefreshService } from './shopee-token-refresh.service';
+import { TikTokTokenRefreshService } from './tiktok-token-refresh.service';
 
 type Row = Record<string, any>;
 
@@ -228,6 +229,7 @@ describe('Scheduled Shopee order sync', () => {
         syncService as unknown as ChannelSyncService,
         tokenRefresh as unknown as ShopeeTokenRefreshService,
         listingImport as unknown as ListingImportService,
+        { refreshDueTokens: jest.fn() } as unknown as TikTokTokenRefreshService,
       );
 
       await processor.process({ name: 'schedule-shopee-order-sync', id: 'job-1', data: {} } as Job);
