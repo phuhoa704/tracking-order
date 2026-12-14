@@ -12,6 +12,7 @@ import { TikTokOAuthController, TikTokOAuthService } from './tiktok-oauth.contro
 import { ShopeeTokenRefreshService } from './shopee-token-refresh.service';
 import { TikTokTokenRefreshService } from './tiktok-token-refresh.service';
 import { ShopeeOrderSyncSchedulerService } from './shopee-order-sync-scheduler.service';
+import { TikTokOrderSyncSchedulerService } from './tiktok-order-sync-scheduler.service';
 import { WebhookRequeueSchedulerService } from './webhook-requeue-scheduler.service';
 import { ListingImportService } from './listing-import.service';
 
@@ -33,6 +34,7 @@ const channelSyncQueue = BullModule.registerQueue({ name: CHANNEL_SYNC_QUEUE });
     ShopeeTokenRefreshService,
     TikTokTokenRefreshService,
     ShopeeOrderSyncSchedulerService,
+    TikTokOrderSyncSchedulerService,
     WebhookRequeueSchedulerService,
     ListingImportService,
   ],

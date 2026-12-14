@@ -251,6 +251,29 @@ describe('TikTokShopClient', () => {
       expectSafe(error, [DOCS_SIGN]);
     });
 
+    it('keeps the shop cipher out of the message and request id while still sending and signing it', async () => {
+      fetchSpy.mockImplementation(async (input: unknown) => {
+        if (!String(input).startsWith(`${TIKTOK_API_HOST}/`)) throw new Error('unexpected fetch');
+        return jsonResponse({ code: 105002, message: 'bad shop CIPHER-123 shop_cipher=CIPHER-999', request_id: 'r-CIPHER-123' });
+      });
+      const client = new TikTokShopClient(configOf(CREDENTIALS));
+
+      const error = await errorOf(
+        client.request('POST', '/order/202309/orders/search', 'tok-1', { query: { shop_cipher: 'CIPHER-123' }, body: {} }),
+      );
+
+      expect(error.code).toBe('105002');
+      expect(error.message).toContain('/order/202309/orders/search');
+      expectSafe(error, ['CIPHER-', 'shop_cipher=']);
+      expect(error.requestId).not.toContain('CIPHER-');
+      expect(error.requestId).not.toContain('shop_cipher=');
+      const query = queryOf(lastCall(fetchSpy).url);
+      expect(query.shop_cipher).toBe('CIPHER-123');
+      expect(query.sign).toBe(
+        client.sign('/order/202309/orders/search', { shop_cipher: 'CIPHER-123', app_key: DOCS_APP_KEY, timestamp: DOCS_TIMESTAMP }, '{}'),
+      );
+    });
+
     it.each([
       ['authorization code', 'code-1', (client: TikTokShopClient) => client.getAccessToken('code-1')],
       ['refresh token', 'ref-0', (client: TikTokShopClient) => client.refreshAccessToken('ref-0')],

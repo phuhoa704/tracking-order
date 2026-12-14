@@ -86,7 +86,7 @@ export function isUniqueConstraintError(err: unknown): boolean {
 }
 
 const ERROR_TEXT_MAX = 300;
-const MESSAGE_SAFE_ERRORS = new Set(['Error', 'ShopeeApiError', 'UnrecoverableError']);
+const MESSAGE_SAFE_ERRORS = new Set(['Error', 'ShopeeApiError', 'TikTokApiError', 'UnrecoverableError']);
 
 // Prisma messages quote the query arguments (recipient name, phone, address), so only their name and code are kept.
 export function safeErrorText(err: unknown): string {
@@ -188,6 +188,36 @@ function isUsablePhone(phone: string | null | undefined): phone is string {
   return !!phone && phone.trim() !== '' && !phone.includes('*');
 }
 
+const FILLABLE_ORDER_FIELDS = [
+  'recipientName',
+  'recipientPhone',
+  'shippingAddress',
+  'provinceName',
+  'districtName',
+  'wardName',
+  'trackingNumber',
+] as const;
+type FillableOrderField = (typeof FILLABLE_ORDER_FIELDS)[number];
+type EmptyFieldFill = Partial<Record<FillableOrderField, string>>;
+
+function isBlank(value: string | null | undefined): boolean {
+  return value === null || value === undefined || value.trim() === '';
+}
+
+// Resolved S-05 Q8: a later sync fills an existing order's empty recipient and tracking number and never
+// replaces a value the order already holds (TikTok hides the recipient until the order leaves ON_HOLD).
+function emptyFieldFill(
+  order: { [K in FillableOrderField]?: string | null },
+  ext: NormalizedExternalOrder,
+): EmptyFieldFill {
+  const fill: EmptyFieldFill = {};
+  for (const field of FILLABLE_ORDER_FIELDS) {
+    const value = ext[field];
+    if (value !== undefined && !isBlank(value) && isBlank(order[field])) fill[field] = value;
+  }
+  return fill;
+}
+
 @Injectable()
 export class ChannelSyncService {
   private readonly logger = new Logger(ChannelSyncService.name);
@@ -262,9 +292,17 @@ export class ChannelSyncService {
 
   async enqueueScheduledOrderSyncs(): Promise<void> {
     if (!this.shopeeAdapter.client.isConfigured) return;
+    await this.enqueueScheduledShopSyncs(SalesChannel.SHOPEE);
+  }
 
+  async enqueueScheduledTikTokOrderSyncs(): Promise<void> {
+    if (!this.tiktokAdapter.client.isConfigured) return;
+    await this.enqueueScheduledShopSyncs(SalesChannel.TIKTOK_SHOP);
+  }
+
+  private async enqueueScheduledShopSyncs(channel: SalesChannel): Promise<void> {
     const connections = await this.prisma.channelConnection.findMany({
-      where: { channel: SalesChannel.SHOPEE, isSandbox: false, status: ConnectionStatus.CONNECTED },
+      where: { channel, isSandbox: false, status: ConnectionStatus.CONNECTED },
       select: { id: true, organizationId: true },
       orderBy: { id: 'asc' },
     });
@@ -1092,14 +1130,43 @@ export class ChannelSyncService {
         where: { orderId: order.id, note, changedBy: null },
         orderBy: { createdAt: 'desc' },
       });
-      if (lastSynced && lastSynced.toState === ext.status) return { kind: 'unchanged' };
+      const fill = emptyFieldFill(order, ext);
+      const statusUnchanged = lastSynced?.toState === ext.status;
+      if (statusUnchanged && Object.keys(fill).length === 0) return { kind: 'unchanged' };
 
-      const steps = await moveOrderStock(tx, order, ext.status, { refuseShortage: false });
+      const steps = statusUnchanged ? [] : await moveOrderStock(tx, order, ext.status, { refuseShortage: false });
+
+      const phone = fill.recipientPhone;
+      const customer =
+        phone !== undefined && isUsablePhone(phone) && !order.customerId
+          ? await tx.customer.upsert({
+              where: { organizationId_phone: { organizationId, phone } },
+              update: {
+                fullName: fill.recipientName ?? order.recipientName,
+                address: fill.shippingAddress ?? order.shippingAddress,
+                totalOrders: { increment: 1 },
+              },
+              create: {
+                organizationId,
+                fullName: fill.recipientName ?? order.recipientName,
+                phone,
+                address: fill.shippingAddress ?? order.shippingAddress,
+                totalOrders: 1,
+              },
+            })
+          : null;
+
       await tx.order.update({
         where: { id: order.id },
         data: {
-          status: ext.status,
-          statusHistory: { create: { fromState: order.status, toState: ext.status, note } },
+          ...fill,
+          ...(customer ? { customerId: customer.id } : {}),
+          ...(statusUnchanged
+            ? {}
+            : {
+                status: ext.status,
+                statusHistory: { create: { fromState: order.status, toState: ext.status, note } },
+              }),
         },
       });
       return { kind: 'updated', movedVariantIds: steps.length > 0 ? order.items.map((i) => i.variantId) : [] };

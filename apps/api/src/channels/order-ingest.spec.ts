@@ -263,11 +263,12 @@ function setup(conn: Row = {}) {
     normalizeWebhookPayload: jest.fn((payload: Row) => payload.order ?? null),
   });
   const shopee = adapter(SalesChannel.SHOPEE);
+  const tiktok = adapter(SalesChannel.TIKTOK_SHOP);
   const service = new ChannelSyncService(
     prisma as any,
     crypto as any,
     shopee as any,
-    adapter(SalesChannel.TIKTOK_SHOP) as any,
+    tiktok as any,
     adapter(SalesChannel.LAZADA) as any,
     { add: jest.fn() } as any,
   );
@@ -293,7 +294,7 @@ function setup(conn: Row = {}) {
     await service.executeWebhookEvent(event.id);
     return event as Row;
   };
-  return { db, prisma, crypto, shopee, service, sync, webhook };
+  return { db, prisma, crypto, shopee, tiktok, service, sync, webhook };
 }
 
 function seedOrder(
@@ -1412,5 +1413,176 @@ describe('order ingest: automatic stock push', () => {
         expect(loggerOutput).toEqual([`${SCHEDULE_WARNING}: timed out`]);
       },
     );
+  });
+});
+
+describe('order ingest: filling empty fields of an existing order', () => {
+  const synced = (toState: OrderStatus, channel: SalesChannel = SalesChannel.SHOPEE) => ({
+    toState,
+    note: `Synced from ${channel}`,
+  });
+  const BLANKED = { recipientName: '', recipientPhone: '', shippingAddress: '', trackingNumber: null, customerId: null };
+
+  function seedBlank(h: ReturnType<typeof setup>, channel: SalesChannel): Row {
+    const order: Row = seedOrder(h.db, 'SN-F', OrderStatus.NEW, [synced(OrderStatus.NEW, channel)], channel);
+    return Object.assign(order, BLANKED);
+  }
+
+  function buyerFreeTexts(h: ReturnType<typeof setup>): string {
+    return [...h.db.logs.flatMap((l) => [l.summary, l.errorMessage]), ...h.db.events.map((e) => e.errorMessage), ...loggerOutput]
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  it.each([SalesChannel.TIKTOK_SHOP, SalesChannel.SHOPEE])(
+    'fills the recipient and tracking number and links the customer when the status of a %s order is unchanged',
+    async (channel) => {
+      const h = setup({ channel });
+      const order = seedBlank(h, channel);
+      const push = jest.spyOn(h.service, 'scheduleAutomaticStockPush');
+      const historyBefore = h.db.history.length;
+      const fetched = [extOrder('SN-F', ['MASTER-1'], { channel, status: OrderStatus.NEW, trackingNumber: 'JX1' })];
+      (channel === SalesChannel.TIKTOK_SHOP ? h.tiktok : h.shopee).fetchRecentOrders.mockResolvedValueOnce(fetched);
+
+      const log = await h.sync();
+
+      expect(order).toMatchObject({
+        status: OrderStatus.NEW,
+        recipientName: BUYER.name,
+        recipientPhone: BUYER.phone,
+        shippingAddress: BUYER.address,
+        trackingNumber: 'JX1',
+      });
+      expect(h.prisma.customer.upsert).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { organizationId_phone: { organizationId: ORG, phone: BUYER.phone } } }),
+      );
+      const customer = h.db.customers.find((c) => c.phone === BUYER.phone)!;
+      expect(customer).toMatchObject({ fullName: BUYER.name, address: BUYER.address, totalOrders: 1 });
+      expect(order.customerId).toBe(customer.id);
+      expect(h.db.history).toHaveLength(historyBefore);
+      expect(h.db.movements).toEqual([]);
+      expect(log).toMatchObject({ status: SyncJobStatus.COMPLETED, summary: 'Imported 0 order(s), updated 1, unchanged 0' });
+      expect(push).not.toHaveBeenCalled();
+      for (const secret of [BUYER.name, BUYER.phone, BUYER.address]) expect(buyerFreeTexts(h)).not.toContain(secret);
+    },
+  );
+
+  it('fills the recipient, links the customer and moves status and stock in one order write', async () => {
+    const h = setup({ channel: SalesChannel.TIKTOK_SHOP, lastSyncedAt: new Date(NOW.getTime() - 60 * MINUTE) });
+    const order = seedBlank(h, SalesChannel.TIKTOK_SHOP);
+    h.db.levels.push({ warehouseId: 'wh-1', variantId: 'v-master', onHand: 10, reserved: 0 });
+    h.tiktok.fetchRecentOrders.mockResolvedValueOnce([
+      extOrder('SN-F', ['MASTER-1'], { channel: SalesChannel.TIKTOK_SHOP, status: OrderStatus.CONFIRMED }),
+    ]);
+
+    await h.sync();
+
+    expect(h.prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(h.prisma.order.update).toHaveBeenCalledTimes(1);
+    expect(order).toMatchObject({ status: OrderStatus.CONFIRMED, recipientName: BUYER.name, recipientPhone: BUYER.phone });
+    expect(order.customerId).toBe(h.db.customers.find((c) => c.phone === BUYER.phone)!.id);
+    expect(h.db.history[h.db.history.length - 1]).toMatchObject({
+      orderId: order.id,
+      fromState: OrderStatus.NEW,
+      toState: OrderStatus.CONFIRMED,
+      note: 'Synced from TIKTOK_SHOP',
+    });
+    expect(h.db.movements).toEqual([
+      expect.objectContaining({ variantId: 'v-master', type: StockMovementType.RESERVE, referenceId: order.id }),
+    ]);
+    expect(h.db.levels[0]).toMatchObject({ onHand: 10, reserved: 1 });
+  });
+
+  it.each(['', '  '])('writes only the empty name "%s" and never carrier, note, payment, amounts or items', async (name) => {
+    const h = setup();
+    const order: Row = seedOrder(h.db, 'SN-F', OrderStatus.CONFIRMED, [synced(OrderStatus.CONFIRMED)]);
+    Object.assign(order, { recipientName: name, carrierCode: 'GHN', customerNote: 'old note', paymentMethod: PaymentMethod.COD });
+    const before = structuredClone(order);
+
+    const log = await h.sync([
+      extOrder('SN-F', ['OTHER-1'], {
+        trackingNumber: 'JX9',
+        carrierCode: 'J&T',
+        customerNote: 'new note',
+        paymentMethod: PaymentMethod.PREPAID,
+        shippingFee: 999,
+        discountAmount: 5,
+      }),
+    ]);
+
+    expect(order).toEqual({ ...before, recipientName: BUYER.name });
+    expect(h.prisma.customer.upsert).not.toHaveBeenCalled();
+    expect(log.summary).toBe('Imported 0 order(s), updated 1, unchanged 0');
+  });
+
+  it('writes nothing for an order without empty fields even when the marketplace sends other values', async () => {
+    const h = setup();
+    const order = seedOrder(h.db, 'SN-F', OrderStatus.CONFIRMED, [synced(OrderStatus.CONFIRMED)]);
+    const before = structuredClone(order);
+
+    const log = await h.sync([extOrder('SN-F', ['MASTER-1'], { trackingNumber: 'JX9', recipientPhone: '0987654321' })]);
+
+    expect(order).toEqual(before);
+    expect(h.prisma.order.update).not.toHaveBeenCalled();
+    expect(log.summary).toBe('Imported 0 order(s), updated 0, unchanged 1');
+  });
+
+  it('stores a masked phone in an empty phone and links no customer', async () => {
+    const h = setup();
+    const order = seedBlank(h, SalesChannel.SHOPEE);
+
+    await h.sync([extOrder('SN-F', ['MASTER-1'], { status: OrderStatus.NEW, recipientPhone: '84*****12' })]);
+
+    expect(order).toMatchObject({ recipientPhone: '84*****12', recipientName: BUYER.name, customerId: null });
+    expect(h.prisma.customer.upsert).not.toHaveBeenCalled();
+  });
+
+  it('writes nothing when the marketplace sends blank values for the empty fields', async () => {
+    const h = setup();
+    const order = seedBlank(h, SalesChannel.SHOPEE);
+    const before = structuredClone(order);
+
+    const log = await h.sync([
+      extOrder('SN-F', ['MASTER-1'], {
+        status: OrderStatus.NEW,
+        recipientName: ' ',
+        recipientPhone: '',
+        shippingAddress: '  ',
+        trackingNumber: '',
+      }),
+    ]);
+
+    expect(order).toEqual(before);
+    expect(h.prisma.order.update).not.toHaveBeenCalled();
+    expect(log.summary).toBe('Imported 0 order(s), updated 0, unchanged 1');
+  });
+
+  it('fills empty province, district and ward', async () => {
+    const h = setup();
+    const order: Row = seedOrder(h.db, 'SN-F', OrderStatus.CONFIRMED, [synced(OrderStatus.CONFIRMED)]);
+    Object.assign(order, { provinceName: null, districtName: '', wardName: null });
+
+    await h.sync([extOrder('SN-F', ['MASTER-1'], { provinceName: 'Ha Noi', districtName: 'Ba Dinh', wardName: 'Kim Ma' })]);
+
+    expect(order).toMatchObject({ provinceName: 'Ha Noi', districtName: 'Ba Dinh', wardName: 'Kim Ma', recipientName: 'Old Name' });
+    expect(h.prisma.customer.upsert).not.toHaveBeenCalled();
+  });
+
+  it('fills the order of a webhook event and completes its log', async () => {
+    const h = setup();
+    const order = seedBlank(h, SalesChannel.SHOPEE);
+
+    const event = await h.webhook(extOrder('SN-F', ['MASTER-1'], { status: OrderStatus.NEW, trackingNumber: 'JX1' }));
+
+    expect(order).toMatchObject({ recipientName: BUYER.name, recipientPhone: BUYER.phone, shippingAddress: BUYER.address, trackingNumber: 'JX1' });
+    expect(order.customerId).toBe(h.db.customers.find((c) => c.phone === BUYER.phone)!.id);
+    expect(event.status).toBe(WebhookStatus.PROCESSED);
+    expect(h.db.logs).toEqual([
+      expect.objectContaining({
+        jobType: 'PROCESS_WEBHOOK',
+        status: SyncJobStatus.COMPLETED,
+        summary: `Webhook ${event.externalEventId}: updated status of order SN-F`,
+      }),
+    ]);
   });
 });
