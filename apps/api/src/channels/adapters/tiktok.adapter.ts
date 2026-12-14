@@ -7,10 +7,12 @@ import {
   NormalizedExternalOrder,
   OAuthTokenResult,
   StockPushItem,
+  StockPushResult,
 } from './channel-adapter.interface';
 import { TikTokApiError, TikTokShopClient } from './tiktok-client';
 import { fetchTikTokOrders } from './tiktok-orders';
 import { TikTokListing, fetchTikTokListings } from './tiktok-listings';
+import { pushTikTokStock } from './tiktok-stock';
 import { oneLine } from './shopee-values';
 
 // Vietnam's country code: https://partner.tiktokshop.com/docv2/page/678e3a47bae28f030a8c7523
@@ -193,16 +195,22 @@ export class TikTokShopAdapter implements IChannelAdapter {
   }
 
   async pushInventory(
-    _accessToken: string,
+    accessToken: string,
     shopId: string,
     items: StockPushItem[],
     isSandbox: boolean,
-  ): Promise<{ updated: number; mode: 'LIVE' | 'SANDBOX' }> {
+  ): Promise<StockPushResult> {
     if (isSandbox || !this.client.isConfigured) {
       this.logger.log(`[SANDBOX] Pushed ${items.length} SKU stock updates to TikTok Shop ${shopId}`);
       return { updated: items.length, mode: 'SANDBOX' };
     }
-    throw new Error('TikTok Shop stock push is not available yet');
+    if (!accessToken) throw new Error('TikTok shop has no access token');
+    const cipher = await this.shopCipher(accessToken, shopId);
+    const { updated, failed } = await pushTikTokStock(this.client, accessToken, cipher, items);
+    this.logger.log(
+      `Pushed stock of ${updated} listing(s) to TikTok Shop ${oneLine(shopId)}, ${failed.length} not taken`,
+    );
+    return { updated, mode: 'LIVE', failed };
   }
 
   verifyWebhookSignature(rawBody: string, signatureHeader: string | undefined): boolean {
