@@ -162,6 +162,7 @@
     "shopeeConnected": "Shopee shop {name} connected",
     "shopeeCallbackFailed": "Could not connect the Shopee shop",
     "shopeeCallbackMissing": "Shopee did not return an authorization code and shop. Start again from Channels.",
+    "shopeeAuthorizeLinkRefused": "The Shopee authorization link is not on Shopee's partner site, so it was not opened.",
     "backToChannels": "Back to Channels",
     "expiredNotice": "Shopee authorization expired. An Owner or Manager must reconnect the shop.",
     "refreshFailedNotice": "Shopee token refresh failed ({error}) at {time}. The next check tries again.",
@@ -177,6 +178,7 @@
     "tiktokCallbackFailed": "Could not connect the TikTok Shop",
     "tiktokCallbackMissing": "TikTok Shop did not return an authorization code. Start again from Channels.",
     "tiktokCallbackDenied": "The TikTok Shop authorization was not approved. Start again from Channels.",
+    "tiktokAuthorizeLinkRefused": "The TikTok Shop authorization link is not on TikTok Shop's site, so it was not opened.",
     "tiktokExpiredNotice": "TikTok Shop authorization expired. An Owner or Manager must reconnect the shop.",
     "tiktokRefreshFailedNotice": "TikTok Shop token refresh failed ({error}) at {time}. The next check tries again."
   },

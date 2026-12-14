@@ -1,8 +1,14 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
+import { useTranslations } from 'next-intl';
 import { SalesChannel } from '@oms/shared';
 import { apiClient } from '@/lib/api';
+import {
+  SHOPEE_AUTHORIZE_HOSTS,
+  TIKTOK_AUTHORIZE_HOSTS,
+  isAllowedAuthorizeUrl,
+} from '@/lib/authorize-url';
 
 export interface MarketplaceConnection {
   id: string;
@@ -15,6 +21,7 @@ export interface MarketplaceConnection {
 }
 
 export function useChannels(onDataChanged: () => void, onToast: (msg: string) => void) {
+  const t = useTranslations('channels');
   const [channels, setChannels] = useState<any[]>([]);
   const [syncLogs, setSyncLogs] = useState<any[]>([]);
   const [webhookEvents, setWebhookEvents] = useState<any[]>([]);
@@ -67,12 +74,18 @@ export function useChannels(onDataChanged: () => void, onToast: (msg: string) =>
     setBusy('shopee-connect');
     try {
       const res = await apiClient.post<{ url: string }>('/channels/shopee/authorize');
-      window.location.assign(res.data.url);
+      const url = res.data?.url;
+      if (!isAllowedAuthorizeUrl(url, SHOPEE_AUTHORIZE_HOSTS)) {
+        onToast(t('shopeeAuthorizeLinkRefused'));
+        setBusy(null);
+        return;
+      }
+      window.location.assign(url);
     } catch (err: any) {
       onToast(err.message || 'Connect failed');
       setBusy(null);
     }
-  }, [onToast]);
+  }, [onToast, t]);
 
   const completeShopeeConnect = useCallback(async (code: string, shopId: string, state: string) => {
     const res = await apiClient.post<MarketplaceConnection>('/channels/shopee/callback', {
@@ -87,12 +100,18 @@ export function useChannels(onDataChanged: () => void, onToast: (msg: string) =>
     setBusy('tiktok-connect');
     try {
       const res = await apiClient.post<{ url: string }>('/channels/tiktok/authorize');
-      window.location.assign(res.data.url);
+      const url = res.data?.url;
+      if (!isAllowedAuthorizeUrl(url, TIKTOK_AUTHORIZE_HOSTS)) {
+        onToast(t('tiktokAuthorizeLinkRefused'));
+        setBusy(null);
+        return;
+      }
+      window.location.assign(url);
     } catch (err: any) {
       onToast(err.message || 'Connect failed');
       setBusy(null);
     }
-  }, [onToast]);
+  }, [onToast, t]);
 
   const completeTikTokConnect = useCallback(async (code: string, state: string) => {
     const res = await apiClient.post<MarketplaceConnection>('/channels/tiktok/callback', { code, state });

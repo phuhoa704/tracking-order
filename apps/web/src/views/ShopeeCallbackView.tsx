@@ -7,6 +7,7 @@ import { useTranslations } from 'next-intl';
 import { useChannels } from '@/hooks';
 import { useOmsContext } from '@/components/OmsShell';
 import { Loading } from '@/components/Loading';
+import { removeCallbackQuery } from '@/lib/authorize-url';
 
 interface ShopeeCallbackViewProps {
   code: string;
@@ -22,6 +23,10 @@ export function ShopeeCallbackView({ code, shopId, state }: ShopeeCallbackViewPr
   const missing = !code || !shopId || !state;
   const [error, setError] = useState<string | null>(null);
   const posted = useRef(false);
+
+  useEffect(() => {
+    removeCallbackQuery();
+  }, []);
 
   useEffect(() => {
     if (missing || posted.current) return;

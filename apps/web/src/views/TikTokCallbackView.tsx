@@ -7,6 +7,7 @@ import { useTranslations } from 'next-intl';
 import { useChannels } from '@/hooks';
 import { useOmsContext } from '@/components/OmsShell';
 import { Loading } from '@/components/Loading';
+import { removeCallbackQuery } from '@/lib/authorize-url';
 
 interface TikTokCallbackViewProps {
   code: string;
@@ -23,6 +24,10 @@ export function TikTokCallbackView({ code, state, denied }: TikTokCallbackViewPr
   const missing = !code || code === 'null' || !state;
   const [error, setError] = useState<string | null>(null);
   const posted = useRef(false);
+
+  useEffect(() => {
+    removeCallbackQuery();
+  }, []);
 
   useEffect(() => {
     if (denied || missing || posted.current) return;
