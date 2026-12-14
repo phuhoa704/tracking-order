@@ -82,6 +82,7 @@ describe('channel endpoints', () => {
   let baseUrl: string;
   let store: { listings: Row[]; variants: Row[] };
   let prisma: Row;
+  let sync: Row;
   let seq = 0;
 
   function createPrisma() {
@@ -144,7 +145,7 @@ describe('channel endpoints', () => {
 
   beforeAll(async () => {
     prisma = createPrisma();
-    const sync = {
+    sync = {
       getAdapter: jest.fn(() => ({
         exchangeAuthCode: jest.fn(async () => ({
           accessToken: 'plain-access',
@@ -382,6 +383,79 @@ describe('channel endpoints', () => {
         shopName: 'Fk',
       });
       expect(res.status).toBe(500);
+    });
+
+    describe('a TikTok shop', () => {
+      function tiktokAdapter() {
+        return {
+          sandboxConnectTokens: jest.fn((shopId: string) => ({
+            accessToken: 'tt_access_sandbox',
+            refreshToken: 'tt_refresh_sandbox',
+            expiresAt: new Date('2027-01-01T00:00:00.000Z'),
+            shopId,
+            shopName: `TikTok Shop #${shopId}`,
+          })),
+          exchangeAuthCode: jest.fn(async () => {
+            throw new Error('exchangeAuthCode must not be called for a sandbox TikTok shop');
+          }),
+        };
+      }
+
+      it.each([
+        ['isSandbox true', { isSandbox: true }],
+        ['isSandbox missing', {}],
+      ])('writes a sandbox shop with the adapter sandbox tokens (%s)', async (_label, extra) => {
+        const adapter = tiktokAdapter();
+        sync.getAdapter.mockImplementationOnce(() => adapter);
+        const res = await call('POST', '/channels/connect', {
+          channel: SalesChannel.TIKTOK_SHOP,
+          shopId: 'tt-shop',
+          shopName: 'TikTok sandbox',
+          ...extra,
+        });
+
+        expect(res.status).toBe(201);
+        expect(sync.getAdapter).toHaveBeenCalledWith(SalesChannel.TIKTOK_SHOP);
+        expect(adapter.sandboxConnectTokens).toHaveBeenCalledWith('tt-shop');
+        expect(adapter.exchangeAuthCode).not.toHaveBeenCalled();
+        const args = prisma.channelConnection.upsert.mock.calls[0][0];
+        for (const part of [args.update, args.create]) {
+          expect(part).toMatchObject({
+            isSandbox: true,
+            accessTokenEnc: 'enc:tt_access_sandbox',
+            refreshTokenEnc: 'enc:tt_refresh_sandbox',
+          });
+        }
+        expect(JSON.stringify(await res.json())).not.toContain('tt_access_sandbox');
+      });
+
+      it('refuses a live shop before reading or writing the database', async () => {
+        const res = await call('POST', '/channels/connect', {
+          channel: SalesChannel.TIKTOK_SHOP,
+          shopId: 'tt-live',
+          shopName: 'TikTok live',
+          isSandbox: false,
+        });
+
+        expect(res.status).toBe(400);
+        expect((await res.json()).message).toBe('Live TikTok shops are connected with Connect TikTok Shop');
+        expect(sync.getAdapter).not.toHaveBeenCalled();
+        expect(prisma.channelConnection.findFirst).not.toHaveBeenCalled();
+        expect(prisma.channelConnection.upsert).not.toHaveBeenCalled();
+      });
+
+      it('keeps exchanging the code for a Shopee shop', async () => {
+        const res = await call('POST', '/channels/connect', {
+          channel: SalesChannel.SHOPEE,
+          shopId: 'shop-exchange',
+          shopName: 'Shopee',
+          isSandbox: true,
+        });
+
+        expect(res.status).toBe(201);
+        const adapter = sync.getAdapter.mock.results[0].value;
+        expect(adapter.exchangeAuthCode).toHaveBeenCalledWith('sandbox_code', 'shop-exchange');
+      });
     });
   });
 

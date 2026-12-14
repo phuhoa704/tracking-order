@@ -57,6 +57,8 @@ export interface IChannelAdapter {
   readonly channel: SalesChannel;
   getAuthorizationUrl(state: string): string;
   exchangeAuthCode(code: string, shopId?: string): Promise<OAuthTokenResult>;
+  /** Tokens for a sandbox shop; never calls the marketplace. */
+  sandboxConnectTokens?(shopId: string): OAuthTokenResult;
   refreshAccessToken(refreshToken: string, shopId: string): Promise<OAuthTokenResult>;
   /** `since`: only orders updated at or after this time; adapters without a time filter ignore it. */
   fetchRecentOrders(
