@@ -32,6 +32,7 @@ import { tokenRefreshFailureOf } from './shopee-token-refresh.service';
 
 export const CHANNEL_MANAGER_ROLES: Role[] = [Role.OWNER, Role.MANAGER];
 export const SHOP_HELD_ELSEWHERE_MESSAGE = 'This shop is already connected by another organization';
+const LIVE_TIKTOK_CONNECT_MESSAGE = 'Live TikTok shops are connected with Connect TikTok Shop';
 
 // Mutable string[] on purpose: Prisma's `notIn` rejects a readonly tuple.
 export const SYNC_LOG_JOB_TYPES: string[] = [
@@ -159,6 +160,11 @@ export class ChannelsController {
   @Post('connect')
   @Roles(CHANNEL_MANAGER_ROLES)
   async connect(@CurrentUser() user: AuthUser, @Body() dto: ConnectChannelDto) {
+    const isSandbox = dto.isSandbox ?? true;
+    if (dto.channel === SalesChannel.TIKTOK_SHOP && !isSandbox) {
+      throw new BadRequestException(LIVE_TIKTOK_CONNECT_MESSAGE);
+    }
+
     const heldElsewhere = await this.prisma.channelConnection.findFirst({
       where: {
         channel: dto.channel,
@@ -172,9 +178,11 @@ export class ChannelsController {
     }
 
     const adapter = this.syncService.getAdapter(dto.channel);
-    const tokenResult = await adapter.exchangeAuthCode(dto.authCode || 'sandbox_code', dto.shopId);
+    const tokenResult =
+      isSandbox && adapter.sandboxConnectTokens
+        ? adapter.sandboxConnectTokens(dto.shopId)
+        : await adapter.exchangeAuthCode(dto.authCode || 'sandbox_code', dto.shopId);
 
-    const isSandbox = dto.isSandbox ?? true;
     try {
       return await this.prisma.channelConnection.upsert({
         where: {

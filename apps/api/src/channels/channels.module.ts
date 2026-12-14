@@ -8,6 +8,7 @@ import { CHANNEL_SYNC_QUEUE, ChannelSyncService } from './channel-sync.service';
 import { ChannelSyncProcessor } from './channel-sync.processor';
 import { ChannelsController, WebhooksController } from './channels.controller';
 import { ShopeeOAuthController, ShopeeOAuthService } from './shopee-oauth.controller';
+import { TikTokOAuthController, TikTokOAuthService } from './tiktok-oauth.controller';
 import { ShopeeTokenRefreshService } from './shopee-token-refresh.service';
 import { ShopeeOrderSyncSchedulerService } from './shopee-order-sync-scheduler.service';
 import { WebhookRequeueSchedulerService } from './webhook-requeue-scheduler.service';
@@ -18,7 +19,7 @@ const channelSyncQueue = BullModule.registerQueue({ name: CHANNEL_SYNC_QUEUE });
 @Global()
 @Module({
   imports: [channelSyncQueue],
-  controllers: [ChannelsController, WebhooksController, ShopeeOAuthController],
+  controllers: [ChannelsController, WebhooksController, ShopeeOAuthController, TikTokOAuthController],
   providers: [
     CryptoService,
     ShopeeAdapter,
@@ -27,6 +28,7 @@ const channelSyncQueue = BullModule.registerQueue({ name: CHANNEL_SYNC_QUEUE });
     ChannelSyncService,
     ChannelSyncProcessor,
     ShopeeOAuthService,
+    TikTokOAuthService,
     ShopeeTokenRefreshService,
     ShopeeOrderSyncSchedulerService,
     WebhookRequeueSchedulerService,
