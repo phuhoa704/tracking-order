@@ -7,7 +7,7 @@ export const TIKTOK_ORDER_SYNC_SCHEDULER = 'tiktok-order-sync';
 export const TIKTOK_ORDER_SYNC_JOB = 'schedule-tiktok-order-sync';
 
 // Each tick spreads the shops' syncs over its first minutes: TikTok asks to "Avoid bursts where
-// many requests fire within a single second" (rate-limits.md 5.2).
+// many requests fire within a single second": https://partner.tiktokshop.com/docv2/page/64f1991d64ed2e0295f3d2c0
 const SYNC_EVERY_MS = 10 * 60 * 1000;
 
 @Injectable()

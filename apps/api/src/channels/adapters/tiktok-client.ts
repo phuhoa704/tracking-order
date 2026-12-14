@@ -17,8 +17,8 @@ const TOKEN_REFRESH_PATH = '/api/v2/token/refresh';
 // Neither key nor the access token is signed: https://partner.tiktokshop.com/docv2/page/678e3a3d4ddec3030b238faf
 const UNSIGNED_QUERY_KEYS = ['sign', 'access_token'];
 
-// shop_cipher is "The encrypted shop identifier" (common-parameters.md,
-// https://partner.tiktokshop.com/docv2/page/678e3a4278f4c20311b8b57e) and is never stored.
+// shop_cipher is "The encrypted shop identifier" and is never stored:
+// https://partner.tiktokshop.com/docv2/page/678e3a4278f4c20311b8b57e
 const SECRET_QUERY_PARAM = /\b(?:app_secret|access_token|refresh_token|auth_code|sign|shop_cipher)=[^&\s]*/g;
 
 export type TikTokMethod = 'GET' | 'POST' | 'PUT' | 'DELETE';

@@ -204,7 +204,7 @@ function isBlank(value: string | null | undefined): boolean {
   return value === null || value === undefined || value.trim() === '';
 }
 
-// Resolved S-05 Q8: a later sync fills an existing order's empty recipient and tracking number and never
+// A later sync fills an existing order's empty recipient and tracking number and never
 // replaces a value the order already holds (TikTok hides the recipient until the order leaves ON_HOLD).
 function emptyFieldFill(
   order: { [K in FillableOrderField]?: string | null },
