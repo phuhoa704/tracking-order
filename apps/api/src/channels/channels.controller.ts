@@ -27,12 +27,18 @@ import { FORBIDDEN_ROLE_MESSAGE, membershipRole, Roles, RolesGuard } from '../au
 import { WebhookRateLimitGuard } from '../auth/request-rate-limit';
 import { CryptoService } from './crypto.service';
 import { shopeeId } from './adapters/shopee-values';
-import { ChannelSyncService, isUniqueConstraintError, SIMULATED_CONNECTION_KEY } from './channel-sync.service';
+import {
+  AUTO_PUSH_CHANNELS,
+  ChannelSyncService,
+  isUniqueConstraintError,
+  SIMULATED_CONNECTION_KEY,
+} from './channel-sync.service';
 import { tokenRefreshFailureOf } from './shopee-token-refresh.service';
 
 export const CHANNEL_MANAGER_ROLES: Role[] = [Role.OWNER, Role.MANAGER];
 export const SHOP_HELD_ELSEWHERE_MESSAGE = 'This shop is already connected by another organization';
 const LIVE_TIKTOK_CONNECT_MESSAGE = 'Live TikTok shops are connected with Connect TikTok Shop';
+const AUTO_PUSH_LIVE_SHOP_MESSAGE = 'Auto push stock needs a live Shopee or TikTok shop';
 
 // Mutable string[] on purpose: Prisma's `notIn` rejects a readonly tuple.
 export const SYNC_LOG_JOB_TYPES: string[] = [
@@ -233,12 +239,12 @@ export class ChannelsController {
       select: { id: true, channel: true, isSandbox: true },
     });
     if (!conn) throw new BadRequestException('Channel connection not found');
-    if (dto.enabled && (conn.channel !== SalesChannel.SHOPEE || conn.isSandbox)) {
-      throw new BadRequestException('Auto push stock needs a live Shopee shop');
+    if (dto.enabled && (!AUTO_PUSH_CHANNELS.includes(conn.channel) || conn.isSandbox)) {
+      throw new BadRequestException(AUTO_PUSH_LIVE_SHOP_MESSAGE);
     }
 
     const { count } = await this.prisma.channelConnection.updateMany({
-      where: dto.enabled ? { ...where, channel: SalesChannel.SHOPEE, isSandbox: false } : where,
+      where: dto.enabled ? { ...where, channel: { in: [...AUTO_PUSH_CHANNELS] }, isSandbox: false } : where,
       data: { autoPushStock: dto.enabled },
     });
     if (count === 0) {
@@ -246,8 +252,8 @@ export class ChannelsController {
         where,
         select: { channel: true, isSandbox: true },
       });
-      if (current && (current.channel !== SalesChannel.SHOPEE || current.isSandbox)) {
-        throw new BadRequestException('Auto push stock needs a live Shopee shop');
+      if (current && (!AUTO_PUSH_CHANNELS.includes(current.channel) || current.isSandbox)) {
+        throw new BadRequestException(AUTO_PUSH_LIVE_SHOP_MESSAGE);
       }
       throw new BadRequestException('Channel connection not found');
     }

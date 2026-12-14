@@ -97,7 +97,8 @@ export function ChannelsView() {
   }
 
   function renderAutoPushStock(conn: any) {
-    if (!((conn.channel === 'SHOPEE' && !conn.isSandbox) || conn.autoPushStock === true)) return null;
+    const liveAutoPushShop = (conn.channel === 'SHOPEE' || conn.channel === 'TIKTOK_SHOP') && !conn.isSandbox;
+    if (!(liveAutoPushShop || conn.autoPushStock === true)) return null;
     if (!canManageChannels) {
       return (
         <span className="inline-flex items-center py-1.5 text-xs text-secondary">
