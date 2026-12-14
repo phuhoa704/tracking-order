@@ -17,7 +17,9 @@ const TOKEN_REFRESH_PATH = '/api/v2/token/refresh';
 // Neither key nor the access token is signed: https://partner.tiktokshop.com/docv2/page/678e3a3d4ddec3030b238faf
 const UNSIGNED_QUERY_KEYS = ['sign', 'access_token'];
 
-const SECRET_QUERY_PARAM = /\b(?:app_secret|access_token|refresh_token|auth_code|sign)=[^&\s]*/g;
+// shop_cipher is "The encrypted shop identifier" and is never stored:
+// https://partner.tiktokshop.com/docv2/page/678e3a4278f4c20311b8b57e
+const SECRET_QUERY_PARAM = /\b(?:app_secret|access_token|refresh_token|auth_code|sign|shop_cipher)=[^&\s]*/g;
 
 export type TikTokMethod = 'GET' | 'POST' | 'PUT' | 'DELETE';
 export type TikTokQuery = Record<string, string | number | undefined>;
@@ -152,7 +154,10 @@ export class TikTokShopClient {
       headers: { 'x-tts-access-token': accessToken, 'content-type': 'application/json' },
     };
     if (body !== undefined) init.body = body;
-    return this.send<T>(path, `${TIKTOK_API_HOST}${path}?${query.toString()}`, init, [accessToken, sign]);
+    const shopCipher = options.query?.shop_cipher;
+    const secrets = [accessToken, sign];
+    if (typeof shopCipher === 'string' && shopCipher.length > 0) secrets.push(shopCipher);
+    return this.send<T>(path, `${TIKTOK_API_HOST}${path}?${query.toString()}`, init, secrets);
   }
 
   private async tokenGet(path: string, params: Record<string, string>, secret: string): Promise<TikTokTokens> {
