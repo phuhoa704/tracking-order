@@ -174,6 +174,10 @@ function connectionRefusal(conn: { status: ConnectionStatus } | null): string | 
   return null;
 }
 
+function stockRefuser(channel: SalesChannel): string {
+  return channel === SalesChannel.TIKTOK_SHOP ? 'TikTok Shop' : 'Shopee';
+}
+
 function availableStock(levels: { onHand: number; reserved: number }[]): number {
   const onHand = levels.reduce((sum, level) => sum + level.onHand, 0);
   const reserved = levels.reduce((sum, level) => sum + level.reserved, 0);
@@ -733,7 +737,7 @@ export class ChannelSyncService {
     });
 
     const tally = await this.pushListings(conn, listings);
-    await this.finishPush(logId, tally);
+    await this.finishPush(logId, tally, false, conn.channel);
   }
 
   async executeAutomaticStockPush(organizationId: string, channelConnectionId: string): Promise<void> {
@@ -777,7 +781,7 @@ export class ChannelSyncService {
       logId = log.id;
 
       const tally = await this.pushListings(conn, changed);
-      await this.finishPush(log.id, tally, true);
+      await this.finishPush(log.id, tally, true, conn.channel);
     } catch (err) {
       const errorMessage = safeErrorText(err);
       this.logger.error(`Automatic stock push of connection ${channelConnectionId} failed: ${errorMessage}`);
@@ -862,7 +866,12 @@ export class ChannelSyncService {
     return { total: items.length, failed };
   }
 
-  private async finishPush(logId: string, tally: PushTally, automatic = false) {
+  private async finishPush(
+    logId: string,
+    tally: PushTally,
+    automatic = false,
+    channel: SalesChannel = SalesChannel.SHOPEE,
+  ) {
     const pushed = automatic ? 'Automatic push: pushed' : 'Pushed';
     if (tally.failed.length === 0) {
       await this.prisma.syncJobLog.update({
@@ -883,7 +892,8 @@ export class ChannelSyncService {
       data: {
         status: SyncJobStatus.FAILED,
         summary: `${pushed} stock for ${tally.total - tally.failed.length} of ${tally.total} mapped listing(s)`,
-        errorMessage: `Shopee did not take stock for ${tally.failed.length} listing(s): ${capList(refused)}`,
+        errorMessage:
+          `${stockRefuser(channel)} did not take stock for ${tally.failed.length} listing(s): ` + capList(refused),
         finishedAt: new Date(),
       },
     });
