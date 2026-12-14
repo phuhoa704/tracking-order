@@ -24,6 +24,8 @@ Monorepo built with **Next.js 15** (App Router), **NestJS 11**, **Prisma + Postg
 
    **TikTok Shop.** Set `TIKTOK_APP_KEY` and `TIKTOK_APP_SECRET` together (the API does not start with only one of them) and `TIKTOK_SERVICE_ID` (the app's Service ID, not the app key), all from the app's page in Partner Center (App & Service). Set the app's redirect URL in Partner Center to `<web URL>/channels/callback/tiktok`; it is not an `.env` value. With the app key and secret set, `ENCRYPTION_KEY` must be your own secret (not the `.env.example` value), or the API does not start. Without the app key and secret, every TikTok shop stays in sandbox mode.
 
+   **Shopee host override.** With `SHOPEE_API_HOST` set to a host other than `partner.shopeemobile.com` or `partner.test-stable.shopeemobile.com`, Connect Shopee shop and Reconnect refuse to open Shopee's authorization link and show a message.
+
    **Existing database.** A database created earlier with `pnpm db:push` has no migration history. Mark it as being at the first migration once:
    ```bash
    pnpm db:diff       # continue only when it prints "No difference detected."

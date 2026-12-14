@@ -162,6 +162,7 @@
     "shopeeConnected": "Đã kết nối shop Shopee {name}",
     "shopeeCallbackFailed": "Không thể kết nối shop Shopee",
     "shopeeCallbackMissing": "Shopee không trả về mã ủy quyền và gian hàng. Hãy bắt đầu lại từ trang Kênh bán.",
+    "shopeeAuthorizeLinkRefused": "Liên kết ủy quyền Shopee không thuộc trang đối tác của Shopee nên không được mở.",
     "backToChannels": "Quay lại Kênh bán",
     "expiredNotice": "Ủy quyền Shopee đã hết hạn. Chủ sở hữu (Owner) hoặc Quản lý (Manager) cần kết nối lại gian hàng.",
     "refreshFailedNotice": "Làm mới token Shopee thất bại ({error}) lúc {time}. Lần kiểm tra tiếp theo sẽ thử lại.",
@@ -177,6 +178,7 @@
     "tiktokCallbackFailed": "Không thể kết nối TikTok Shop",
     "tiktokCallbackMissing": "TikTok Shop không trả về mã ủy quyền. Hãy bắt đầu lại từ trang Kênh bán.",
     "tiktokCallbackDenied": "Ủy quyền TikTok Shop chưa được chấp thuận. Hãy bắt đầu lại từ trang Kênh bán.",
+    "tiktokAuthorizeLinkRefused": "Liên kết ủy quyền TikTok Shop không thuộc trang của TikTok Shop nên không được mở.",
     "tiktokExpiredNotice": "Ủy quyền TikTok Shop đã hết hạn. Chủ sở hữu (Owner) hoặc Quản lý (Manager) cần kết nối lại gian hàng.",
     "tiktokRefreshFailedNotice": "Làm mới token TikTok Shop thất bại ({error}) lúc {time}. Lần kiểm tra tiếp theo sẽ thử lại."
   },
