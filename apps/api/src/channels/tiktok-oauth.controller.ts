@@ -21,7 +21,7 @@ import { CryptoService } from './crypto.service';
 import { CHANNEL_SYNC_QUEUE, isUniqueConstraintError } from './channel-sync.service';
 import { CHANNEL_MANAGER_ROLES, SHOP_HELD_ELSEWHERE_MESSAGE } from './channels.controller';
 import { TikTokAuthorizedShop, TikTokShopAdapter } from './adapters/tiktok.adapter';
-import { TikTokApiError } from './adapters/tiktok-client';
+import { TIKTOK_AUTH_CODE_INVALID, TikTokApiError } from './adapters/tiktok-client';
 import { oneLine } from './adapters/shopee-values';
 import { newOAuthState, saveOAuthState, takeOAuthState } from './oauth-state';
 
@@ -33,8 +33,6 @@ const CODE_USED_MESSAGE = 'TikTok authorization code expired or already used. St
 const NOT_VIETNAMESE_MESSAGE = 'Only Vietnamese TikTok shops can be connected';
 const AUTHORIZATION_FAILED_PREFIX = 'TikTok Shop authorization failed: ';
 const SEVERAL_VIETNAMESE_SHOPS = 'more than one Vietnamese shop';
-// Code used, expired or invalid: https://partner.tiktokshop.com/docv2/page/678e3a45786253031531b942
-const AUTH_CODE_INVALID = '36004004';
 
 export class TikTokCallbackDto {
   @IsString()
@@ -167,7 +165,7 @@ export class TikTokOAuthService {
   private authorizationFailure(err: TikTokApiError): BadRequestException | BadGatewayException {
     const request = err.requestId ? ` (request ${err.requestId})` : '';
     this.logger.warn(oneLine(`TikTok authorization failed: ${err.code}${request}`));
-    if (err.code === AUTH_CODE_INVALID) return new BadRequestException(CODE_USED_MESSAGE);
+    if (err.code === TIKTOK_AUTH_CODE_INVALID) return new BadRequestException(CODE_USED_MESSAGE);
     return new BadGatewayException(`${AUTHORIZATION_FAILED_PREFIX}${err.code}`);
   }
 

@@ -3,9 +3,12 @@ import { ConfigService } from '@nestjs/config';
 import {
   TIKTOK_API_HOST,
   TIKTOK_AUTH_HOST,
+  TIKTOK_AUTH_CODE_INVALID,
   TIKTOK_AUTHORIZE_URL,
+  TIKTOK_TEMPORARY_CODES,
   TikTokApiError,
   TikTokShopClient,
+  isTikTokSetupError,
 } from './adapters/tiktok-client';
 import { TikTokShopAdapter } from './adapters/tiktok.adapter';
 
@@ -507,5 +510,183 @@ describe('TikTokShopAdapter token refresh', () => {
     expect(tokens.shopId).toBe('shop-1');
     expect(tokens.shopName).toBe('TikTok Shop #shop-1');
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
+// Reproducible webhook example: https://partner.tiktokshop.com/docv2/page/64f1997e93f5dc028e357341
+const WEBHOOK_APP_KEY = 'abcdef';
+const WEBHOOK_APP_SECRET = '123';
+const WEBHOOK_BODY =
+  '{"type":1,"tts_notification_id":"7380066284010030890","shop_id":"7495540735365777507","timestamp":1718305585,"data":{"is_on_hold_order":true,"order_id":"576653688135258178","order_status":"UNPAID","update_time":1718305585}}';
+const WEBHOOK_SIGNATURE = '5dec0f11ec2f6783b8deee53c9ffbf8d024302f7c7e7fa55a35d17629031ac05';
+
+describe('TikTokShopAdapter webhook signature settings', () => {
+  const PADDED = { TIKTOK_APP_KEY: `  ${WEBHOOK_APP_KEY} `, TIKTOK_APP_SECRET: ` ${WEBHOOK_APP_SECRET}  ` };
+
+  it('accepts the documented signature with padded key and secret', () => {
+    const adapter = new TikTokShopAdapter(configOf(PADDED));
+    expect(adapter.verifyWebhookSignature(WEBHOOK_BODY, WEBHOOK_SIGNATURE)).toBe(true);
+  });
+
+  it('refuses a signature computed with the padded key and secret', () => {
+    const adapter = new TikTokShopAdapter(configOf(PADDED));
+    const padded = hmac(`${PADDED.TIKTOK_APP_KEY}${WEBHOOK_BODY}`, PADDED.TIKTOK_APP_SECRET);
+    expect(adapter.verifyWebhookSignature(WEBHOOK_BODY, padded)).toBe(false);
+  });
+
+  it('refuses a missing or wrong signature when configured', () => {
+    const adapter = new TikTokShopAdapter(configOf({ TIKTOK_APP_KEY: WEBHOOK_APP_KEY, TIKTOK_APP_SECRET: WEBHOOK_APP_SECRET }));
+    expect(adapter.verifyWebhookSignature(WEBHOOK_BODY, undefined)).toBe(false);
+    expect(adapter.verifyWebhookSignature(WEBHOOK_BODY, '')).toBe(false);
+    expect(adapter.verifyWebhookSignature(WEBHOOK_BODY, WEBHOOK_SIGNATURE.toUpperCase())).toBe(false);
+    expect(adapter.verifyWebhookSignature(`${WEBHOOK_BODY} `, WEBHOOK_SIGNATURE)).toBe(false);
+  });
+});
+
+describe('TikTokShopAdapter with settings of only spaces', () => {
+  let fetchSpy: jest.SpyInstance;
+
+  beforeEach(() => {
+    fetchSpy = jest.spyOn(global, 'fetch');
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('stays in sandbox mode everywhere, as with empty values', async () => {
+    const spaces = new TikTokShopAdapter(configOf({ TIKTOK_APP_KEY: '   ', TIKTOK_APP_SECRET: '  ' }));
+    const empty = new TikTokShopAdapter(configOf({ TIKTOK_APP_KEY: '', TIKTOK_APP_SECRET: '' }));
+
+    expect(spaces.client.isConfigured).toBe(false);
+    const orders = await spaces.fetchRecentOrders('tok-1', 'shop-1', false);
+    expect(orders).toHaveLength(1);
+    expect(orders[0].externalOrderId).toMatch(/^TT/);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    for (const signature of [undefined, '', 'wrong']) {
+      expect(spaces.verifyWebhookSignature(WEBHOOK_BODY, signature)).toBe(
+        empty.verifyWebhookSignature(WEBHOOK_BODY, signature),
+      );
+      expect(spaces.verifyWebhookSignature(WEBHOOK_BODY, signature)).toBe(true);
+    }
+  });
+});
+
+describe('TikTokShopClient redaction of encoded values', () => {
+  const APP_SECRET = 'se+cr/et= x';
+  const ENCODED_CREDENTIALS = { TIKTOK_APP_KEY: DOCS_APP_KEY, TIKTOK_APP_SECRET: APP_SECRET };
+  let fetchSpy: jest.SpyInstance;
+
+  function formsOf(value: string): string[] {
+    return [value, encodeURIComponent(value), new URLSearchParams({ v: value }).toString().slice(2)];
+  }
+
+  function echo(values: string[]): string {
+    return values.flatMap(formsOf).join(' | ');
+  }
+
+  function expectRedacted(error: TikTokApiError, values: string[]) {
+    expect(error.message).toContain('[redacted]');
+    expect(error.requestId).toContain('[redacted]');
+    for (const form of values.flatMap(formsOf)) {
+      expect(error.message).not.toContain(form);
+      expect(error.requestId).not.toContain(form);
+    }
+  }
+
+  beforeEach(() => {
+    jest.spyOn(Date, 'now').mockReturnValue(DOCS_TIMESTAMP * 1000);
+    fetchSpy = jest.spyOn(global, 'fetch');
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('keeps the encoded app secret, access token, sign and shop cipher out of a request error', async () => {
+    const client = new TikTokShopClient(configOf(ENCODED_CREDENTIALS));
+    const token = 'to+k/en= 1';
+    const cipher = 'CI+PH/ER= 9';
+    const path = '/order/202309/orders/search';
+    const sign = client.sign(path, { shop_cipher: cipher, app_key: DOCS_APP_KEY, timestamp: DOCS_TIMESTAMP }, '{}');
+    const values = [APP_SECRET, token, cipher, sign];
+    fetchSpy.mockImplementation(async (input: unknown) => {
+      if (!String(input).startsWith(`${TIKTOK_API_HOST}/`)) throw new Error('unexpected fetch');
+      return jsonResponse({ code: 105002, message: `bad ${echo(values)}`, request_id: `r-${echo(values)}` });
+    });
+
+    const error = await errorOf(client.request('POST', path, token, { query: { shop_cipher: cipher }, body: {} }));
+
+    expect(error.code).toBe('105002');
+    expect(queryOf(lastCall(fetchSpy).url).sign).toBe(sign);
+    expectRedacted(error, values);
+  });
+
+  it.each([
+    ['authorization code', 'co+de/1= x', (client: TikTokShopClient) => client.getAccessToken('co+de/1= x')],
+    ['refresh token', 're+fr/esh= 0', (client: TikTokShopClient) => client.refreshAccessToken('re+fr/esh= 0')],
+  ])('keeps the encoded app secret and %s out of a token error', async (_label, value, call) => {
+    const values = [APP_SECRET, value];
+    fetchSpy.mockImplementation(async (input: unknown) => {
+      if (!String(input).startsWith(`${TIKTOK_AUTH_HOST}/`)) throw new Error('unexpected fetch');
+      return jsonResponse({ code: 36004004, message: `invalid ${echo(values)}`, request_id: `r-${echo(values)}` });
+    });
+
+    const error = await errorOf(call(new TikTokShopClient(configOf(ENCODED_CREDENTIALS))));
+
+    expect(error.code).toBe('36004004');
+    expectRedacted(error, values);
+  });
+
+  it('leaves other text alone around a one-character secret', async () => {
+    const client = new TikTokShopClient(configOf({ TIKTOK_APP_KEY: DOCS_APP_KEY, TIKTOK_APP_SECRET: 'z' }));
+    fetchSpy.mockResolvedValue(jsonResponse({ code: 105002, message: 'a z b', request_id: 'r1' }));
+
+    const error = await errorOf(client.request('GET', '/authorization/202309/shops', 'tok-1'));
+
+    expect(error.message).toContain('a [redacted] b');
+    expect(error.requestId).toBe('r1');
+  });
+});
+
+describe('TikTokShopClient webhook signature', () => {
+  it('matches the documented example and nothing else', () => {
+    const client = new TikTokShopClient(configOf({ TIKTOK_APP_KEY: WEBHOOK_APP_KEY, TIKTOK_APP_SECRET: WEBHOOK_APP_SECRET }));
+    expect(client.webhookSignatureMatches(WEBHOOK_BODY, WEBHOOK_SIGNATURE)).toBe(true);
+    expect(client.webhookSignatureMatches(WEBHOOK_BODY, WEBHOOK_SIGNATURE.slice(1))).toBe(false);
+    expect(client.webhookSignatureMatches(WEBHOOK_BODY, `${WEBHOOK_SIGNATURE.slice(0, -1)}0`)).toBe(false);
+    expect(client.webhookSignatureMatches(WEBHOOK_BODY, `Bearer ${WEBHOOK_SIGNATURE}`)).toBe(false);
+  });
+});
+
+describe('TikTok error codes', () => {
+  function errorWith(code: string, message: string): TikTokApiError {
+    return new TikTokApiError('/api/v2/token/refresh', code, message);
+  }
+
+  it('names the used or expired authorization code and the temporary codes', () => {
+    expect(TIKTOK_AUTH_CODE_INVALID).toBe('36004004');
+    expect([...TIKTOK_TEMPORARY_CODES].sort()).toEqual(['36009002', '36009007']);
+  });
+
+  it.each([
+    'Missing credentials',
+    'INVALID CREDENTIALS',
+    'invalid signature',
+    'Invalid `app_key`',
+    'invalid app_key',
+    'the `timestamp` is out of range',
+  ])('treats 36009004 with "%s" as a setup error', (message) => {
+    expect(isTikTokSetupError(errorWith('36009004', message))).toBe(true);
+  });
+
+  it.each([
+    ['36009004', 'invalid parameter shop_id'],
+    ['36009004', ''],
+    ['36009002', 'invalid signature'],
+    ['36004004', 'invalid credentials'],
+    ['http_400', 'timestamp'],
+  ])('does not treat %s "%s" as a setup error', (code, message) => {
+    expect(isTikTokSetupError(errorWith(code, message))).toBe(false);
   });
 });

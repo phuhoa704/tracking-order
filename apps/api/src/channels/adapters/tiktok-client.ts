@@ -21,6 +21,16 @@ const UNSIGNED_QUERY_KEYS = ['sign', 'access_token'];
 // https://partner.tiktokshop.com/docv2/page/678e3a4278f4c20311b8b57e
 const SECRET_QUERY_PARAM = /\b(?:app_secret|access_token|refresh_token|auth_code|sign|shop_cipher)=[^&\s]*/g;
 
+// Error codes: https://partner.tiktokshop.com/docv2/page/678e3a45786253031531b942
+// Authorization code used, expired or invalid.
+export const TIKTOK_AUTH_CODE_INVALID = '36004004';
+// 36009002 is rate limiting and 36009007 a request timeout ("Please try again").
+export const TIKTOK_TEMPORARY_CODES: readonly string[] = ['36009002', '36009007'];
+// 36009004 is reused for several request-validation failures; these "Message keyword index for 36009004"
+// keywords mean our own request or app setup is wrong, not the shop's authorization.
+const SETUP_ERROR_CODE = '36009004';
+const SETUP_ERROR_KEYWORDS = ['missing credentials', 'invalid credentials', 'signature', 'invalid app_key', 'timestamp'];
+
 export type TikTokMethod = 'GET' | 'POST' | 'PUT' | 'DELETE';
 export type TikTokQuery = Record<string, string | number | undefined>;
 
@@ -49,6 +59,13 @@ export class TikTokApiError extends Error {
     this.code = oneLine(code);
     this.name = 'TikTokApiError';
   }
+}
+
+// The runtime wording is unverified; the docs show parameter names in backticks.
+export function isTikTokSetupError(err: TikTokApiError): boolean {
+  if (err.code !== SETUP_ERROR_CODE) return false;
+  const message = err.message.toLowerCase().replace(/`/g, '');
+  return SETUP_ERROR_KEYWORDS.some((keyword) => message.includes(keyword));
 }
 
 interface TikTokTokenData {
@@ -98,6 +115,18 @@ export class TikTokShopClient {
       .createHmac('sha256', this.appSecret)
       .update(`${this.appSecret}${base}${this.appSecret}`)
       .digest('hex');
+  }
+
+  // Lowercase hex HMAC-SHA256 of app key + raw body keyed by the app secret, compared in constant time:
+  // https://partner.tiktokshop.com/docv2/page/64f1997e93f5dc028e357341
+  webhookSignatureMatches(rawBody: string, signature: string): boolean {
+    const expected = Buffer.from(
+      crypto.createHmac('sha256', this.appSecret).update(`${this.appKey}${rawBody}`, 'utf8').digest('hex'),
+      'utf8',
+    );
+    const received = Buffer.from(signature, 'utf8');
+    if (expected.length !== received.length) return false;
+    return crypto.timingSafeEqual(expected, received);
   }
 
   // The redirect URL is configured on the app in Partner Center, not sent in the link:
@@ -246,10 +275,18 @@ export class TikTokShopClient {
   }
 
   // TikTok messages can echo request values; keep the secret, tokens, codes and signs out of errors and logs.
+  // Query values are echoed URL-encoded too; longest first so no encoded remains of a value are left behind.
   private redact(message: string, secrets: string[]): string {
-    return [this.appSecret, ...secrets]
-      .filter((secret) => secret.length > 0)
-      .reduce((value, secret) => value.split(secret).join('[redacted]'), message)
+    const forms = new Set<string>();
+    for (const secret of [this.appSecret, ...secrets]) {
+      if (secret.length === 0) continue;
+      forms.add(secret);
+      forms.add(encodeURIComponent(secret));
+      forms.add(new URLSearchParams({ v: secret }).toString().slice(2));
+    }
+    return [...forms]
+      .sort((a, b) => b.length - a.length)
+      .reduce((value, form) => value.split(form).join('[redacted]'), message)
       .replace(SECRET_QUERY_PARAM, '[redacted]');
   }
 
