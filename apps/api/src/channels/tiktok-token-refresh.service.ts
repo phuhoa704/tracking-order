@@ -5,7 +5,7 @@ import { ConnectionStatus, SalesChannel, SyncJobStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { CryptoService } from './crypto.service';
 import { TikTokShopAdapter } from './adapters/tiktok.adapter';
-import { TikTokApiError } from './adapters/tiktok-client';
+import { TIKTOK_TEMPORARY_CODES, TikTokApiError, isTikTokSetupError } from './adapters/tiktok-client';
 import { CHANNEL_SYNC_QUEUE } from './channel-sync.service';
 
 export const TIKTOK_TOKEN_REFRESH_SCHEDULER = 'tiktok-token-refresh';
@@ -18,16 +18,6 @@ const REFRESH_EVERY_MS = 60 * 60 * 1000;
 const REFRESH_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 export const TIKTOK_TOKEN_REFRESH_FAILED_SUMMARY = 'TikTok Shop token refresh failed';
-
-// 36009002 is rate limiting and 36009007 a request timeout ("Please try again"):
-// https://partner.tiktokshop.com/docv2/page/678e3a45786253031531b942
-const TEMPORARY_CODES = ['36009002', '36009007'];
-
-// 36009004 is reused for several request-validation failures; these "Message keyword index for 36009004"
-// keywords mean our own request or app setup is wrong, not the shop's authorization:
-// https://partner.tiktokshop.com/docv2/page/678e3a45786253031531b942
-const SETUP_ERROR_CODE = '36009004';
-const SETUP_ERROR_KEYWORDS = ['missing credentials', 'invalid credentials', 'signature', 'invalid app_key', 'timestamp'];
 
 interface DueConnection {
   id: string;
@@ -127,7 +117,7 @@ export class TikTokTokenRefreshService implements OnApplicationBootstrap {
       return;
     }
 
-    if (this.isSetupError(err)) {
+    if (isTikTokSetupError(err)) {
       await this.recordFailure(connection, readRefreshTokenEnc, err.message, err.code, startedAt);
       return;
     }
@@ -184,15 +174,8 @@ export class TikTokTokenRefreshService implements OnApplicationBootstrap {
 
   // invalid_response follows a 2xx answer whose token fields are missing, so it is a refusal despite having no status.
   private isTemporary(err: TikTokApiError): boolean {
-    if (TEMPORARY_CODES.includes(err.code)) return true;
+    if (TIKTOK_TEMPORARY_CODES.includes(err.code)) return true;
     if (err.status === undefined) return err.code !== 'invalid_response';
     return err.status === 429 || err.status >= 500;
-  }
-
-  // The runtime wording is unverified; the docs show parameter names in backticks.
-  private isSetupError(err: TikTokApiError): boolean {
-    if (err.code !== SETUP_ERROR_CODE) return false;
-    const message = err.message.toLowerCase().replace(/`/g, '');
-    return SETUP_ERROR_KEYWORDS.some((keyword) => message.includes(keyword));
   }
 }

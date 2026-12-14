@@ -53,13 +53,9 @@ export class TikTokShopAdapter implements IChannelAdapter {
   readonly channel = SalesChannel.TIKTOK_SHOP;
   readonly client: TikTokShopClient;
   private readonly logger = new Logger(TikTokShopAdapter.name);
-  private readonly appKey: string;
-  private readonly appSecret: string;
 
   constructor(config: ConfigService) {
     this.client = new TikTokShopClient(config);
-    this.appKey = config.get<string>('TIKTOK_APP_KEY', '');
-    this.appSecret = config.get<string>('TIKTOK_APP_SECRET', '');
   }
 
   getAuthorizationUrl(state: string): string {
@@ -200,16 +196,9 @@ export class TikTokShopAdapter implements IChannelAdapter {
   }
 
   verifyWebhookSignature(rawBody: string, signatureHeader: string | undefined): boolean {
-    if (!this.appSecret) return true; // Sandbox/local mode
+    if (!this.client.isConfigured) return true; // Sandbox/local mode
     if (!signatureHeader) return false;
-    const expected = crypto
-      .createHmac('sha256', this.appSecret)
-      .update(`${this.appKey}${rawBody}`)
-      .digest('hex');
-    const expectedBuf = Buffer.from(expected);
-    const actualBuf = Buffer.from(signatureHeader);
-    if (expectedBuf.length !== actualBuf.length) return false;
-    return crypto.timingSafeEqual(expectedBuf, actualBuf);
+    return this.client.webhookSignatureMatches(rawBody, signatureHeader);
   }
 
   normalizeWebhookPayload(payload: any): NormalizedExternalOrder | null {
