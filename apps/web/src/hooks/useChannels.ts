@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { SalesChannel } from '@oms/shared';
 import { apiClient } from '@/lib/api';
 
-export interface ShopeeConnection {
+export interface MarketplaceConnection {
   id: string;
   channel: string;
   shopId: string;
@@ -75,11 +75,27 @@ export function useChannels(onDataChanged: () => void, onToast: (msg: string) =>
   }, [onToast]);
 
   const completeShopeeConnect = useCallback(async (code: string, shopId: string, state: string) => {
-    const res = await apiClient.post<ShopeeConnection>('/channels/shopee/callback', {
+    const res = await apiClient.post<MarketplaceConnection>('/channels/shopee/callback', {
       code,
       shopId,
       state,
     });
+    return res.data;
+  }, []);
+
+  const startTikTokConnect = useCallback(async () => {
+    setBusy('tiktok-connect');
+    try {
+      const res = await apiClient.post<{ url: string }>('/channels/tiktok/authorize');
+      window.location.assign(res.data.url);
+    } catch (err: any) {
+      onToast(err.message || 'Connect failed');
+      setBusy(null);
+    }
+  }, [onToast]);
+
+  const completeTikTokConnect = useCallback(async (code: string, state: string) => {
+    const res = await apiClient.post<MarketplaceConnection>('/channels/tiktok/callback', { code, state });
     return res.data;
   }, []);
 
@@ -196,6 +212,8 @@ export function useChannels(onDataChanged: () => void, onToast: (msg: string) =>
     connectStore,
     startShopeeConnect,
     completeShopeeConnect,
+    startTikTokConnect,
+    completeTikTokConnect,
     triggerChannelAction,
     setAutoPushStock,
     mapSku,
