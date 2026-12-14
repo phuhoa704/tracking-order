@@ -421,3 +421,68 @@ describe('TikTokShopAdapter sandbox mode', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
+
+describe('TikTokShopAdapter token refresh', () => {
+  const NOW = new Date('2027-01-01T00:00:00.000Z');
+  let fetchSpy: jest.SpyInstance;
+
+  beforeEach(() => {
+    jest.spyOn(Date, 'now').mockReturnValue(NOW.getTime());
+    fetchSpy = jest.spyOn(global, 'fetch');
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('refreshes a live shop on the token server with key and secret', async () => {
+    fetchSpy.mockResolvedValue(jsonResponse({ code: 0, data: TOKEN_DATA, request_id: 'r3' }));
+    const adapter = new TikTokShopAdapter(configOf(CREDENTIALS));
+
+    const tokens = await adapter.refreshAccessToken('ref-0', 'shop-1');
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const { url, init } = lastCall(fetchSpy);
+    expect(`${url.origin}${url.pathname}`).toBe('https://auth.tiktok-shops.com/api/v2/token/refresh');
+    expect(init.method).toBe('GET');
+    expect(queryOf(url)).toEqual({
+      app_key: DOCS_APP_KEY,
+      app_secret: DOCS_APP_SECRET,
+      refresh_token: 'ref-0',
+      grant_type: 'refresh_token',
+    });
+    expect(tokens).toEqual({
+      accessToken: 'acc-1',
+      refreshToken: 'ref-1',
+      expiresAt: new Date(1660556783000),
+      shopId: 'shop-1',
+      shopName: 'Shop VN',
+    });
+    for (const value of [tokens.accessToken, tokens.refreshToken, tokens.shopName]) {
+      expect(value.startsWith('tt_')).toBe(false);
+    }
+  });
+
+  it('names the shop TikTok Shop when seller_name is blank', async () => {
+    fetchSpy.mockResolvedValue(jsonResponse({ code: 0, data: { ...TOKEN_DATA, seller_name: '  ' } }));
+    const adapter = new TikTokShopAdapter(configOf(CREDENTIALS));
+
+    const tokens = await adapter.refreshAccessToken('ref-0', 'shop-1');
+
+    expect(tokens.shopName).toBe('TikTok Shop');
+    expect(tokens.accessToken).toBe('acc-1');
+  });
+
+  it('answers sandbox tokens without calling TikTok when key and secret are missing', async () => {
+    const adapter = new TikTokShopAdapter(configOf({}));
+
+    const tokens = await adapter.refreshAccessToken('ref-0', 'shop-1');
+
+    expect(tokens.accessToken).toMatch(/^tt_access_/);
+    expect(tokens.refreshToken).toMatch(/^tt_refresh_/);
+    expect(tokens.expiresAt).toEqual(new Date(NOW.getTime() + 7 * 24 * 60 * 60 * 1000));
+    expect(tokens.shopId).toBe('shop-1');
+    expect(tokens.shopName).toBe('TikTok Shop #shop-1');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});

@@ -5,6 +5,7 @@ import { AUTO_PUSH_INVENTORY_JOB, CHANNEL_SYNC_QUEUE, ChannelSyncService } from 
 import { ListingImportService } from './listing-import.service';
 import { SHOPEE_ORDER_SYNC_JOB } from './shopee-order-sync-scheduler.service';
 import { SHOPEE_TOKEN_REFRESH_JOB, ShopeeTokenRefreshService } from './shopee-token-refresh.service';
+import { TIKTOK_TOKEN_REFRESH_JOB, TikTokTokenRefreshService } from './tiktok-token-refresh.service';
 import { WEBHOOK_REQUEUE_JOB } from './webhook-requeue-scheduler.service';
 
 @Processor(CHANNEL_SYNC_QUEUE)
@@ -15,6 +16,7 @@ export class ChannelSyncProcessor extends WorkerHost {
     private readonly syncService: ChannelSyncService,
     private readonly tokenRefresh: ShopeeTokenRefreshService,
     private readonly listingImport: ListingImportService,
+    private readonly tiktokTokenRefresh: TikTokTokenRefreshService,
   ) {
     super();
   }
@@ -62,6 +64,10 @@ export class ChannelSyncProcessor extends WorkerHost {
 
       case SHOPEE_TOKEN_REFRESH_JOB:
         await this.tokenRefresh.refreshDueTokens();
+        return;
+
+      case TIKTOK_TOKEN_REFRESH_JOB:
+        await this.tiktokTokenRefresh.refreshDueTokens();
         return;
 
       default:

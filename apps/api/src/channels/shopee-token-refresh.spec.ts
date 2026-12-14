@@ -16,6 +16,7 @@ import {
   TOKEN_REFRESH_FAILED_SUMMARY,
   tokenRefreshFailureOf,
 } from './shopee-token-refresh.service';
+import { TikTokTokenRefreshService } from './tiktok-token-refresh.service';
 
 type Row = Record<string, any>;
 
@@ -576,6 +577,7 @@ describe('ShopeeTokenRefreshService', () => {
         syncService as unknown as ChannelSyncService,
         tokenRefresh as unknown as ShopeeTokenRefreshService,
         { importListings: jest.fn() } as unknown as ListingImportService,
+        { refreshDueTokens: jest.fn() } as unknown as TikTokTokenRefreshService,
       );
 
       await processor.process({ name: 'refresh-shopee-tokens', id: 'job-1', data: {} } as Job);

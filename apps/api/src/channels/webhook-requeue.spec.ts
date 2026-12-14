@@ -19,6 +19,7 @@ import { WebhooksController } from './channels.controller';
 import { CryptoService } from './crypto.service';
 import { ListingImportService } from './listing-import.service';
 import { ShopeeTokenRefreshService } from './shopee-token-refresh.service';
+import { TikTokTokenRefreshService } from './tiktok-token-refresh.service';
 import {
   WEBHOOK_REQUEUE_JOB,
   WEBHOOK_REQUEUE_SCHEDULER,
@@ -488,6 +489,7 @@ describe('Pending webhook events queued again', () => {
         syncService as unknown as ChannelSyncService,
         tokenRefresh as unknown as ShopeeTokenRefreshService,
         listingImport as unknown as ListingImportService,
+        { refreshDueTokens: jest.fn() } as unknown as TikTokTokenRefreshService,
       );
 
       await processor.process({ name: 'requeue-pending-webhooks', id: 'job-1', data: {} } as Job);
