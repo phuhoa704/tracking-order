@@ -14,8 +14,15 @@ export class CryptoService {
     const shopeeConfigured =
       (config.get<string>('SHOPEE_PARTNER_ID', '') ?? '').trim() !== '' ||
       (config.get<string>('SHOPEE_PARTNER_KEY', '') ?? '').trim() !== '';
-    if (shopeeConfigured && (configuredKey === '' || configuredKey === EXAMPLE_ENCRYPTION_KEY)) {
-      throw new Error('ENCRYPTION_KEY must be set to a secret value when Shopee credentials are configured');
+    const tiktokConfigured =
+      (config.get<string>('TIKTOK_APP_KEY', '') ?? '').trim() !== '' ||
+      (config.get<string>('TIKTOK_APP_SECRET', '') ?? '').trim() !== '';
+    if ((shopeeConfigured || tiktokConfigured) && (configuredKey === '' || configuredKey === EXAMPLE_ENCRYPTION_KEY)) {
+      throw new Error(
+        shopeeConfigured
+          ? 'ENCRYPTION_KEY must be set to a secret value when Shopee credentials are configured'
+          : 'ENCRYPTION_KEY must be set to a secret value when TikTok Shop credentials are configured',
+      );
     }
     this.key = crypto.createHash('sha256').update(rawKey).digest();
   }
