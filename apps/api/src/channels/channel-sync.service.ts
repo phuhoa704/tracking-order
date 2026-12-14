@@ -28,7 +28,7 @@ import {
 } from './adapters/channel-adapter.interface';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
 import { oneLine } from './adapters/shopee-values';
-import { TikTokShopAdapter } from './adapters/tiktok.adapter';
+import { TikTokShopAdapter, tiktokOrderStatusChange } from './adapters/tiktok.adapter';
 import { LazadaAdapter } from './adapters/lazada.adapter';
 
 export const CHANNEL_SYNC_QUEUE = 'channel-sync';
@@ -912,6 +912,7 @@ export class ChannelSyncService {
     if (!event || event.status === WebhookStatus.PROCESSED) return;
 
     try {
+      if (event.provider === SalesChannel.TIKTOK_SHOP && (await this.handleLiveTikTokWebhook(event))) return;
       const adapter = this.getAdapter(event.provider);
       const normalized = adapter.normalizeWebhookPayload(event.payload);
       if (!normalized) {
@@ -1010,6 +1011,62 @@ export class ChannelSyncService {
       );
       throw safeJobError(err);
     }
+  }
+
+  // The live order webhook carries only the order id and status, so the shop's order sync reads the order from TikTok.
+  private async handleLiveTikTokWebhook(event: {
+    id: string;
+    shopId: string | null;
+    externalEventId: string;
+    payload: Prisma.JsonValue;
+  }): Promise<boolean> {
+    if (!event.shopId) return false;
+    const payload = event.payload as Record<string, unknown> | null;
+    if (typeof payload?.[SIMULATED_CONNECTION_KEY] === 'string') return false;
+    const conn = await this.prisma.channelConnection.findFirst({
+      where: { channel: SalesChannel.TIKTOK_SHOP, shopId: event.shopId, isSandbox: false },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (!conn) return false;
+
+    const change = tiktokOrderStatusChange(event.payload);
+    const ignoredReason = !change
+      ? 'Only TikTok order status changes are handled'
+      : !this.tiktokAdapter.client.isConfigured
+        ? 'TikTok Shop credentials are not configured'
+        : conn.status !== ConnectionStatus.CONNECTED
+          ? 'Shop is not connected'
+          : null;
+    if (!change || ignoredReason) {
+      await this.prisma.webhookEvent.update({
+        where: { id: event.id },
+        data: {
+          status: WebhookStatus.IGNORED,
+          errorMessage: ignoredReason,
+          processedAt: new Date(),
+          attempts: { increment: 1 },
+        },
+      });
+      return true;
+    }
+
+    await this.enqueueOrderSync(conn.organizationId, conn.id);
+    await this.prisma.webhookEvent.update({
+      where: { id: event.id },
+      data: { status: WebhookStatus.PROCESSED, processedAt: new Date(), attempts: { increment: 1 } },
+    });
+    await this.prisma.syncJobLog.create({
+      data: {
+        organizationId: conn.organizationId,
+        channelConnectionId: conn.id,
+        jobType: 'PROCESS_WEBHOOK',
+        status: SyncJobStatus.COMPLETED,
+        summary: `Webhook ${event.externalEventId}: order ${change.orderId} changed to ${change.orderStatus}; order sync queued`,
+        startedAt: new Date(),
+        finishedAt: new Date(),
+      },
+    });
+    return true;
   }
 
   private async ingestNormalizedOrder(
