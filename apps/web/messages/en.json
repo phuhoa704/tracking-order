@@ -170,7 +170,15 @@
     "autoPushStockOn": "Auto push stock: On",
     "autoPushStockOff": "Auto push stock: Off",
     "autoPushStockTurnedOn": "Auto push stock turned on for {shop}",
-    "autoPushStockTurnedOff": "Auto push stock turned off for {shop}"
+    "autoPushStockTurnedOff": "Auto push stock turned off for {shop}",
+    "connectTikTok": "Connect TikTok Shop",
+    "tiktokConnecting": "Connecting your TikTok Shop…",
+    "tiktokConnected": "TikTok Shop {name} connected",
+    "tiktokCallbackFailed": "Could not connect the TikTok Shop",
+    "tiktokCallbackMissing": "TikTok Shop did not return an authorization code. Start again from Channels.",
+    "tiktokCallbackDenied": "The TikTok Shop authorization was not approved. Start again from Channels.",
+    "tiktokExpiredNotice": "TikTok Shop authorization expired. An Owner or Manager must reconnect the shop.",
+    "tiktokRefreshFailedNotice": "TikTok Shop token refresh failed ({error}) at {time}. The next check tries again."
   },
   "fulfillment": {
     "pendingTitle": "Pending Waybill Creation",

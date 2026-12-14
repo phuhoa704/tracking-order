@@ -77,6 +77,8 @@ function project(row: Row, select?: Row): Row {
 function matches(row: Row, where: Row = {}): boolean {
   if (where.id !== undefined && row.id !== where.id) return false;
   if (typeof where.organizationId === 'string' && row.organizationId !== where.organizationId) return false;
+  if (where.channel !== undefined && row.channel !== where.channel) return false;
+  if (where.isSandbox !== undefined && row.isSandbox !== where.isSandbox) return false;
   return true;
 }
 
@@ -220,7 +222,7 @@ describe('PATCH /channels/:id/auto-push-stock', () => {
     expectNoTokenKeys(body);
     expect(prisma.channelConnection.updateMany).toHaveBeenCalledTimes(1);
     expect(prisma.channelConnection.updateMany).toHaveBeenCalledWith({
-      where: { id: 'live-shopee', organizationId: ORG },
+      where: { id: 'live-shopee', organizationId: ORG, channel: SalesChannel.SHOPEE, isSandbox: false },
       data: { autoPushStock: true },
     });
     expect(prisma.channelConnection.upsert).not.toHaveBeenCalled();
@@ -243,6 +245,9 @@ describe('PATCH /channels/:id/auto-push-stock', () => {
         where: { id, organizationId: ORG },
         data: { autoPushStock: false },
       });
+      for (const [args] of prisma.channelConnection.updateMany.mock.calls) {
+        expect(Object.keys(args.where).sort()).toEqual(['id', 'organizationId']);
+      }
       expect(rowOf(id).autoPushStock).toBe(false);
     },
   );
@@ -321,6 +326,34 @@ describe('PATCH /channels/:id/auto-push-stock', () => {
 
     expect(res.status).toBe(400);
     expect((await res.json()).message).toBe(NOT_FOUND_MESSAGE);
+  });
+
+  it('answers 400 live Shopee only and keeps the switch off when the shop is written as sandbox between the check and the write', async () => {
+    prisma.channelConnection.findFirst.mockImplementationOnce(async () => {
+      rowOf('live-shopee').isSandbox = true;
+      return { id: 'live-shopee', channel: SalesChannel.SHOPEE, isSandbox: false };
+    });
+
+    const res = await setSwitch('owner', 'live-shopee', { enabled: true });
+
+    expect(res.status).toBe(400);
+    expect((await res.json()).message).toBe(LIVE_SHOPEE_ONLY_MESSAGE);
+    expect(prisma.channelConnection.updateMany).toHaveBeenCalledTimes(1);
+    expect(rowOf('live-shopee').autoPushStock).toBe(false);
+    expect(scheduleShopAutomaticStockPush).not.toHaveBeenCalled();
+  });
+
+  it('answers 400 not found when the shop is deleted between the check and the write', async () => {
+    prisma.channelConnection.findFirst.mockImplementationOnce(async () => {
+      prisma.state.rows = prisma.state.rows.filter((r) => r.id !== 'live-shopee');
+      return { id: 'live-shopee', channel: SalesChannel.SHOPEE, isSandbox: false };
+    });
+
+    const res = await setSwitch('owner', 'live-shopee', { enabled: true });
+
+    expect(res.status).toBe(400);
+    expect((await res.json()).message).toBe(NOT_FOUND_MESSAGE);
+    expect(scheduleShopAutomaticStockPush).not.toHaveBeenCalled();
   });
 
   it('answers 400 not found when the connection is gone before it is read back', async () => {

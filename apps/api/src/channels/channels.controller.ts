@@ -32,6 +32,7 @@ import { tokenRefreshFailureOf } from './shopee-token-refresh.service';
 
 export const CHANNEL_MANAGER_ROLES: Role[] = [Role.OWNER, Role.MANAGER];
 export const SHOP_HELD_ELSEWHERE_MESSAGE = 'This shop is already connected by another organization';
+const LIVE_TIKTOK_CONNECT_MESSAGE = 'Live TikTok shops are connected with Connect TikTok Shop';
 
 // Mutable string[] on purpose: Prisma's `notIn` rejects a readonly tuple.
 export const SYNC_LOG_JOB_TYPES: string[] = [
@@ -159,6 +160,11 @@ export class ChannelsController {
   @Post('connect')
   @Roles(CHANNEL_MANAGER_ROLES)
   async connect(@CurrentUser() user: AuthUser, @Body() dto: ConnectChannelDto) {
+    const isSandbox = dto.isSandbox ?? true;
+    if (dto.channel === SalesChannel.TIKTOK_SHOP && !isSandbox) {
+      throw new BadRequestException(LIVE_TIKTOK_CONNECT_MESSAGE);
+    }
+
     const heldElsewhere = await this.prisma.channelConnection.findFirst({
       where: {
         channel: dto.channel,
@@ -172,9 +178,11 @@ export class ChannelsController {
     }
 
     const adapter = this.syncService.getAdapter(dto.channel);
-    const tokenResult = await adapter.exchangeAuthCode(dto.authCode || 'sandbox_code', dto.shopId);
+    const tokenResult =
+      isSandbox && adapter.sandboxConnectTokens
+        ? adapter.sandboxConnectTokens(dto.shopId)
+        : await adapter.exchangeAuthCode(dto.authCode || 'sandbox_code', dto.shopId);
 
-    const isSandbox = dto.isSandbox ?? true;
     try {
       return await this.prisma.channelConnection.upsert({
         where: {
@@ -230,10 +238,19 @@ export class ChannelsController {
     }
 
     const { count } = await this.prisma.channelConnection.updateMany({
-      where,
+      where: dto.enabled ? { ...where, channel: SalesChannel.SHOPEE, isSandbox: false } : where,
       data: { autoPushStock: dto.enabled },
     });
-    if (count === 0) throw new BadRequestException('Channel connection not found');
+    if (count === 0) {
+      const current = await this.prisma.channelConnection.findFirst({
+        where,
+        select: { channel: true, isSandbox: true },
+      });
+      if (current && (current.channel !== SalesChannel.SHOPEE || current.isSandbox)) {
+        throw new BadRequestException('Auto push stock needs a live Shopee shop');
+      }
+      throw new BadRequestException('Channel connection not found');
+    }
 
     const updated = await this.prisma.channelConnection.findFirst({
       where,
@@ -400,7 +417,7 @@ export class ChannelsController {
       },
     });
 
-    await this.syncService.enqueueWebhookProcessing(event.id);
+    await this.syncService.enqueueSimulatedWebhook(event.id);
     return { queued: true, webhookEventId: event.id, externalEventId };
   }
 
@@ -552,7 +569,7 @@ export class WebhooksController {
       return { ok: true, deduplicated: true, webhookEventId: stored.id };
     }
 
-    await this.syncService.enqueueWebhookProcessing(event.id);
+    await this.syncService.queueReceivedWebhook(event.id);
     return { ok: true, deduplicated: false, webhookEventId: event.id };
   }
 }

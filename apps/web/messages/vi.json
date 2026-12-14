@@ -170,7 +170,15 @@
     "autoPushStockOn": "Tự động đẩy tồn kho: Bật",
     "autoPushStockOff": "Tự động đẩy tồn kho: Tắt",
     "autoPushStockTurnedOn": "Đã bật tự động đẩy tồn kho cho {shop}",
-    "autoPushStockTurnedOff": "Đã tắt tự động đẩy tồn kho cho {shop}"
+    "autoPushStockTurnedOff": "Đã tắt tự động đẩy tồn kho cho {shop}",
+    "connectTikTok": "Kết nối TikTok Shop",
+    "tiktokConnecting": "Đang kết nối TikTok Shop…",
+    "tiktokConnected": "Đã kết nối TikTok Shop {name}",
+    "tiktokCallbackFailed": "Không thể kết nối TikTok Shop",
+    "tiktokCallbackMissing": "TikTok Shop không trả về mã ủy quyền. Hãy bắt đầu lại từ trang Kênh bán.",
+    "tiktokCallbackDenied": "Ủy quyền TikTok Shop chưa được chấp thuận. Hãy bắt đầu lại từ trang Kênh bán.",
+    "tiktokExpiredNotice": "Ủy quyền TikTok Shop đã hết hạn. Chủ sở hữu (Owner) hoặc Quản lý (Manager) cần kết nối lại gian hàng.",
+    "tiktokRefreshFailedNotice": "Làm mới token TikTok Shop thất bại ({error}) lúc {time}. Lần kiểm tra tiếp theo sẽ thử lại."
   },
   "fulfillment": {
     "pendingTitle": "Đơn chờ tạo vận đơn",

@@ -1,4 +1,10 @@
-import { BadRequestException, ConflictException, Injectable, Logger } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue, UnrecoverableError } from 'bullmq';
 import {
@@ -45,6 +51,13 @@ export function listingImportDeduplicationId(channelConnectionId: string): strin
   return `import-listings-${channelConnectionId}`;
 }
 
+export function webhookProcessingDeduplicationId(webhookEventId: string): string {
+  return `process-webhook-${webhookEventId}`;
+}
+
+export const WEBHOOK_REQUEUE_AFTER_MS = 5 * 60_000;
+export const WEBHOOK_REQUEUE_PAGE_SIZE = 500;
+
 export function pushInventoryDeduplicationId(channelConnectionId: string): string {
   return `push-inventory-${channelConnectionId}`;
 }
@@ -52,6 +65,7 @@ export function pushInventoryDeduplicationId(channelConnectionId: string): strin
 export const AUTO_PUSH_INVENTORY_JOB = 'auto-push-inventory';
 export const AUTO_PUSH_DELAY_MS = 60_000;
 export const AUTO_PUSH_SCHEDULE_TIME_LIMIT_MS = 2_000;
+export const JOB_QUEUE_UNAVAILABLE = 'Job queue is unavailable. Try again in a minute.';
 
 export function autoPushInventoryDeduplicationId(channelConnectionId: string): string {
   return `auto-push-inventory-${channelConnectionId}`;
@@ -72,7 +86,7 @@ export function isUniqueConstraintError(err: unknown): boolean {
 }
 
 const ERROR_TEXT_MAX = 300;
-const MESSAGE_SAFE_ERRORS = new Set(['Error', 'ShopeeApiError', 'UnrecoverableError']);
+const MESSAGE_SAFE_ERRORS = new Set(['Error', 'ShopeeApiError', 'TikTokApiError', 'UnrecoverableError']);
 
 // Prisma messages quote the query arguments (recipient name, phone, address), so only their name and code are kept.
 export function safeErrorText(err: unknown): string {
@@ -93,6 +107,19 @@ export function safeErrorText(err: unknown): string {
 // BullMQ keeps a thrown error's message and stack in Redis, so jobs hand it only the safe text.
 export function safeJobError(err: unknown): Error {
   return err instanceof UnrecoverableError ? err : new Error(safeErrorText(err));
+}
+
+function errorName(err: unknown): string {
+  return oneLine(err instanceof Error ? err.name || 'Error' : 'UnknownError');
+}
+
+// A failure record that cannot be written must not replace the job's own safe error.
+export async function recordJobFailure(logger: Logger, subject: string, write: () => Promise<unknown>): Promise<void> {
+  try {
+    await write();
+  } catch (err) {
+    logger.error(`Could not record the failure of ${subject}: ${errorName(err)}`);
+  }
 }
 
 export type IngestResult =
@@ -161,6 +188,36 @@ function isUsablePhone(phone: string | null | undefined): phone is string {
   return !!phone && phone.trim() !== '' && !phone.includes('*');
 }
 
+const FILLABLE_ORDER_FIELDS = [
+  'recipientName',
+  'recipientPhone',
+  'shippingAddress',
+  'provinceName',
+  'districtName',
+  'wardName',
+  'trackingNumber',
+] as const;
+type FillableOrderField = (typeof FILLABLE_ORDER_FIELDS)[number];
+type EmptyFieldFill = Partial<Record<FillableOrderField, string>>;
+
+function isBlank(value: string | null | undefined): boolean {
+  return value === null || value === undefined || value.trim() === '';
+}
+
+// A later sync fills an existing order's empty recipient and tracking number and never
+// replaces a value the order already holds (TikTok hides the recipient until the order leaves ON_HOLD).
+function emptyFieldFill(
+  order: { [K in FillableOrderField]?: string | null },
+  ext: NormalizedExternalOrder,
+): EmptyFieldFill {
+  const fill: EmptyFieldFill = {};
+  for (const field of FILLABLE_ORDER_FIELDS) {
+    const value = ext[field];
+    if (value !== undefined && !isBlank(value) && isBlank(order[field])) fill[field] = value;
+  }
+  return fill;
+}
+
 @Injectable()
 export class ChannelSyncService {
   private readonly logger = new Logger(ChannelSyncService.name);
@@ -192,19 +249,24 @@ export class ChannelSyncService {
       },
     });
 
-    const job = await this.syncQueue.add(
-      'sync-orders',
-      { logId: log.id, organizationId, channelConnectionId },
-      {
-        jobId: log.id,
-        deduplication: { id: orderSyncDeduplicationId(channelConnectionId) },
-        attempts: 3,
-        backoff: { type: 'exponential', delay: 2000 },
-        removeOnComplete: true,
-        removeOnFail: 20,
-        ...(scheduledDelayMs !== undefined && scheduledDelayMs > 0 ? { delay: scheduledDelayMs } : {}),
-      },
-    );
+    const add = () =>
+      this.syncQueue.add(
+        'sync-orders',
+        { logId: log.id, organizationId, channelConnectionId },
+        {
+          jobId: log.id,
+          deduplication: { id: orderSyncDeduplicationId(channelConnectionId) },
+          attempts: 3,
+          backoff: { type: 'exponential', delay: 2000 },
+          removeOnComplete: true,
+          removeOnFail: 20,
+          ...(scheduledDelayMs !== undefined && scheduledDelayMs > 0 ? { delay: scheduledDelayMs } : {}),
+        },
+      );
+    const job =
+      scheduledDelayMs === undefined
+        ? await this.queueWithinTimeLimit(`job log ${log.id}`, add, () => this.failUnqueuedLog(log.id))
+        : await add();
 
     if (job.id === log.id) return log;
 
@@ -215,20 +277,32 @@ export class ChannelSyncService {
   }
 
   private async startPendingOrderSyncNow(channelConnectionId: string, jobId: string): Promise<void> {
-    try {
-      const pending = await this.syncQueue.getJob(jobId);
-      if (pending && (await pending.isDelayed())) await pending.promote();
-    } catch (err) {
-      const name = err instanceof Error ? err.name : 'UnknownError';
-      this.logger.warn(`Pending order sync of connection ${channelConnectionId} could not be started now: ${name}`);
-    }
+    const failure = `Pending order sync of connection ${channelConnectionId} could not be started now`;
+    await this.withTimeLimit(async (expired) => {
+      try {
+        const pending = await this.syncQueue.getJob(jobId);
+        if (pending && !expired() && (await pending.isDelayed()) && !expired()) await pending.promote();
+      } catch (err) {
+        if (expired()) return;
+        const name = err instanceof Error ? err.name : 'UnknownError';
+        this.logger.warn(`${failure}: ${name}`);
+      }
+    }, failure);
   }
 
   async enqueueScheduledOrderSyncs(): Promise<void> {
     if (!this.shopeeAdapter.client.isConfigured) return;
+    await this.enqueueScheduledShopSyncs(SalesChannel.SHOPEE);
+  }
 
+  async enqueueScheduledTikTokOrderSyncs(): Promise<void> {
+    if (!this.tiktokAdapter.client.isConfigured) return;
+    await this.enqueueScheduledShopSyncs(SalesChannel.TIKTOK_SHOP);
+  }
+
+  private async enqueueScheduledShopSyncs(channel: SalesChannel): Promise<void> {
     const connections = await this.prisma.channelConnection.findMany({
-      where: { channel: SalesChannel.SHOPEE, isSandbox: false, status: ConnectionStatus.CONNECTED },
+      where: { channel, isSandbox: false, status: ConnectionStatus.CONNECTED },
       select: { id: true, organizationId: true },
       orderBy: { id: 'asc' },
     });
@@ -271,17 +345,22 @@ export class ChannelSyncService {
       },
     });
 
-    const job = await this.syncQueue.add(
-      'import-listings',
-      { logId: log.id, organizationId, channelConnectionId: conn.id },
-      {
-        jobId: log.id,
-        deduplication: { id: listingImportDeduplicationId(conn.id) },
-        attempts: 3,
-        backoff: { type: 'exponential', delay: 2000 },
-        removeOnComplete: true,
-        removeOnFail: 20,
-      },
+    const job = await this.queueWithinTimeLimit(
+      `job log ${log.id}`,
+      () =>
+        this.syncQueue.add(
+          'import-listings',
+          { logId: log.id, organizationId, channelConnectionId: conn.id },
+          {
+            jobId: log.id,
+            deduplication: { id: listingImportDeduplicationId(conn.id) },
+            attempts: 3,
+            backoff: { type: 'exponential', delay: 2000 },
+            removeOnComplete: true,
+            removeOnFail: 20,
+          },
+        ),
+      () => this.failUnqueuedLog(log.id),
     );
 
     if (job.id === log.id) return log;
@@ -294,6 +373,15 @@ export class ChannelSyncService {
   }
 
   async enqueueInventoryPush(organizationId: string, channelConnectionId?: string, variantId?: string) {
+    return this.createInventoryPush(organizationId, channelConnectionId, variantId, true);
+  }
+
+  private async createInventoryPush(
+    organizationId: string,
+    channelConnectionId: string | undefined,
+    variantId: string | undefined,
+    bounded: boolean,
+  ) {
     const log = await this.prisma.syncJobLog.create({
       data: {
         organizationId,
@@ -314,13 +402,17 @@ export class ChannelSyncService {
       removeOnComplete: true,
       removeOnFail: 20,
     };
-    const job = channelConnectionId
-      ? await this.syncQueue.add(
-          'push-inventory',
-          { logId: log.id, organizationId, channelConnectionId },
-          { ...options, deduplication: { id: pushInventoryDeduplicationId(channelConnectionId) } },
-        )
-      : await this.syncQueue.add('push-inventory', { logId: log.id, organizationId, variantId }, options);
+    const add = () =>
+      channelConnectionId
+        ? this.syncQueue.add(
+            'push-inventory',
+            { logId: log.id, organizationId, channelConnectionId },
+            { ...options, deduplication: { id: pushInventoryDeduplicationId(channelConnectionId) } },
+          )
+        : this.syncQueue.add('push-inventory', { logId: log.id, organizationId, variantId }, options);
+    const job = bounded
+      ? await this.queueWithinTimeLimit(`job log ${log.id}`, add, () => this.failUnqueuedLog(log.id))
+      : await add();
 
     if (job.id === log.id) return log;
 
@@ -361,7 +453,7 @@ export class ChannelSyncService {
 
   async queueStockAdjustmentBroadcast(organizationId: string, variantId: string): Promise<void> {
     await this.withTimeLimit(async () => {
-      await this.enqueueInventoryPush(organizationId, undefined, variantId);
+      await this.createInventoryPush(organizationId, undefined, variantId, false);
     }, 'Stock broadcast could not be queued');
   }
 
@@ -380,8 +472,16 @@ export class ChannelSyncService {
     );
   }
 
-  // The queue connection is not blocking, so while Redis is down an add waits through ioredis retries.
   private async withTimeLimit(work: (expired: () => boolean) => Promise<void>, failure: string): Promise<void> {
+    try {
+      await this.raceTimeLimit(work);
+    } catch (err) {
+      this.logger.warn(`${failure}: ${scheduleFailureReason(err)}`);
+    }
+  }
+
+  // The queue connection is not blocking, so while Redis is down an add waits through ioredis retries.
+  private async raceTimeLimit<T>(work: (expired: () => boolean) => Promise<T>): Promise<T> {
     let timer: NodeJS.Timeout | undefined;
     let timedOut = false;
     const timeLimit = new Promise<never>((_resolve, reject) => {
@@ -391,19 +491,99 @@ export class ChannelSyncService {
       }, AUTO_PUSH_SCHEDULE_TIME_LIMIT_MS);
     });
     try {
-      await Promise.race([work(() => timedOut), timeLimit]);
-    } catch (err) {
-      this.logger.warn(`${failure}: ${scheduleFailureReason(err)}`);
+      return await Promise.race([work(() => timedOut), timeLimit]);
     } finally {
       clearTimeout(timer);
     }
   }
 
+  // A late add settles into the finished race: its job runs on the FAILED record and nothing else reads it.
+  private async queueWithinTimeLimit<T>(
+    subject: string,
+    add: () => Promise<T>,
+    recordFailure: () => Promise<unknown>,
+  ): Promise<T> {
+    try {
+      return await this.raceTimeLimit(() => add());
+    } catch (err) {
+      this.logger.warn(`Could not queue ${subject}: ${scheduleFailureReason(err)}`);
+      await recordJobFailure(this.logger, subject, recordFailure);
+      throw new ServiceUnavailableException(JOB_QUEUE_UNAVAILABLE);
+    }
+  }
+
+  private failUnqueuedLog(logId: string) {
+    return this.prisma.syncJobLog.updateMany({
+      where: { id: logId, status: SyncJobStatus.QUEUED },
+      data: { status: SyncJobStatus.FAILED, errorMessage: JOB_QUEUE_UNAVAILABLE, finishedAt: new Date() },
+    });
+  }
+
+  // Simple-mode deduplication holds the id while the event's job waits or runs, so a requeue never adds a second job.
   async enqueueWebhookProcessing(webhookEventId: string) {
     await this.syncQueue.add(
       'process-webhook',
       { webhookEventId },
-      { attempts: 3, backoff: { type: 'exponential', delay: 2000 }, removeOnComplete: true, removeOnFail: 20 },
+      {
+        attempts: 3,
+        backoff: { type: 'exponential', delay: 2000 },
+        removeOnComplete: true,
+        removeOnFail: 20,
+        deduplication: { id: webhookProcessingDeduplicationId(webhookEventId) },
+      },
+    );
+  }
+
+  // An event whose add fails or times out stays PENDING and is queued again by requeuePendingWebhookEvents.
+  async queueReceivedWebhook(webhookEventId: string): Promise<void> {
+    await this.withTimeLimit(
+      () => this.enqueueWebhookProcessing(webhookEventId),
+      `Could not queue webhook event ${webhookEventId}`,
+    );
+  }
+
+  async requeuePendingWebhookEvents(): Promise<void> {
+    const cutoff = new Date(Date.now() - WEBHOOK_REQUEUE_AFTER_MS);
+    let lastId: string | undefined;
+    for (;;) {
+      let page: { id: string }[];
+      try {
+        page = await this.prisma.webhookEvent.findMany({
+          where: {
+            status: WebhookStatus.PENDING,
+            createdAt: { lte: cutoff },
+            ...(lastId ? { id: { gt: lastId } } : {}),
+          },
+          select: { id: true },
+          orderBy: { id: 'asc' },
+          take: WEBHOOK_REQUEUE_PAGE_SIZE,
+        });
+      } catch (err) {
+        this.logger.error(`Pending webhook events could not be read: ${errorName(err)}`);
+        return;
+      }
+      for (const event of page) {
+        try {
+          await this.enqueueWebhookProcessing(event.id);
+        } catch (err) {
+          this.logger.error(`Pending webhook event ${event.id} could not be queued again: ${errorName(err)}`);
+          return;
+        }
+      }
+      if (page.length < WEBHOOK_REQUEUE_PAGE_SIZE) return;
+      lastId = page[page.length - 1].id;
+    }
+  }
+
+  async enqueueSimulatedWebhook(webhookEventId: string): Promise<void> {
+    await this.queueWithinTimeLimit(
+      `webhook event ${webhookEventId}`,
+      () => this.enqueueWebhookProcessing(webhookEventId),
+      () =>
+        this.prisma.webhookEvent.updateMany({
+          where: { id: webhookEventId, status: WebhookStatus.PENDING },
+          data: { status: WebhookStatus.FAILED, errorMessage: JOB_QUEUE_UNAVAILABLE },
+        }),
     );
   }
 
@@ -489,14 +669,16 @@ export class ChannelSyncService {
     } catch (err) {
       const errorMessage = safeErrorText(err);
       this.logger.error(`Order sync failed (${logId}): ${errorMessage}`);
-      await this.prisma.syncJobLog.update({
-        where: { id: logId },
-        data: {
-          status: SyncJobStatus.FAILED,
-          errorMessage,
-          finishedAt: new Date(),
-        },
-      });
+      await recordJobFailure(this.logger, `job log ${logId}`, () =>
+        this.prisma.syncJobLog.update({
+          where: { id: logId },
+          data: {
+            status: SyncJobStatus.FAILED,
+            errorMessage,
+            finishedAt: new Date(),
+          },
+        }),
+      );
       throw safeJobError(err);
     } finally {
       // Orders saved before a failure stay saved, and a retry finds them unchanged, so they are pushed now.
@@ -518,14 +700,16 @@ export class ChannelSyncService {
     } catch (err) {
       const errorMessage = safeErrorText(err);
       this.logger.error(`Inventory push failed (${logId}): ${errorMessage}`);
-      await this.prisma.syncJobLog.update({
-        where: { id: logId },
-        data: {
-          status: SyncJobStatus.FAILED,
-          errorMessage,
-          finishedAt: new Date(),
-        },
-      });
+      await recordJobFailure(this.logger, `job log ${logId}`, () =>
+        this.prisma.syncJobLog.update({
+          where: { id: logId },
+          data: {
+            status: SyncJobStatus.FAILED,
+            errorMessage,
+            finishedAt: new Date(),
+          },
+        }),
+      );
       throw safeJobError(err);
     }
   }
@@ -596,11 +780,14 @@ export class ChannelSyncService {
     } catch (err) {
       const errorMessage = safeErrorText(err);
       this.logger.error(`Automatic stock push of connection ${channelConnectionId} failed: ${errorMessage}`);
-      if (logId) {
-        await this.prisma.syncJobLog.update({
-          where: { id: logId },
-          data: { status: SyncJobStatus.FAILED, errorMessage, finishedAt: new Date() },
-        });
+      const failedLogId = logId;
+      if (failedLogId) {
+        await recordJobFailure(this.logger, `job log ${failedLogId}`, () =>
+          this.prisma.syncJobLog.update({
+            where: { id: failedLogId },
+            data: { status: SyncJobStatus.FAILED, errorMessage, finishedAt: new Date() },
+          }),
+        );
       }
       throw safeJobError(err);
     }
@@ -792,14 +979,16 @@ export class ChannelSyncService {
         },
       });
     } catch (err) {
-      await this.prisma.webhookEvent.update({
-        where: { id: event.id },
-        data: {
-          status: WebhookStatus.FAILED,
-          errorMessage: safeErrorText(err),
-          attempts: { increment: 1 },
-        },
-      });
+      await recordJobFailure(this.logger, `webhook event ${event.id}`, () =>
+        this.prisma.webhookEvent.update({
+          where: { id: event.id },
+          data: {
+            status: WebhookStatus.FAILED,
+            errorMessage: safeErrorText(err),
+            attempts: { increment: 1 },
+          },
+        }),
+      );
       throw safeJobError(err);
     }
   }
@@ -941,14 +1130,43 @@ export class ChannelSyncService {
         where: { orderId: order.id, note, changedBy: null },
         orderBy: { createdAt: 'desc' },
       });
-      if (lastSynced && lastSynced.toState === ext.status) return { kind: 'unchanged' };
+      const fill = emptyFieldFill(order, ext);
+      const statusUnchanged = lastSynced?.toState === ext.status;
+      if (statusUnchanged && Object.keys(fill).length === 0) return { kind: 'unchanged' };
 
-      const steps = await moveOrderStock(tx, order, ext.status, { refuseShortage: false });
+      const steps = statusUnchanged ? [] : await moveOrderStock(tx, order, ext.status, { refuseShortage: false });
+
+      const phone = fill.recipientPhone;
+      const customer =
+        phone !== undefined && isUsablePhone(phone) && !order.customerId
+          ? await tx.customer.upsert({
+              where: { organizationId_phone: { organizationId, phone } },
+              update: {
+                fullName: fill.recipientName ?? order.recipientName,
+                address: fill.shippingAddress ?? order.shippingAddress,
+                totalOrders: { increment: 1 },
+              },
+              create: {
+                organizationId,
+                fullName: fill.recipientName ?? order.recipientName,
+                phone,
+                address: fill.shippingAddress ?? order.shippingAddress,
+                totalOrders: 1,
+              },
+            })
+          : null;
+
       await tx.order.update({
         where: { id: order.id },
         data: {
-          status: ext.status,
-          statusHistory: { create: { fromState: order.status, toState: ext.status, note } },
+          ...fill,
+          ...(customer ? { customerId: customer.id } : {}),
+          ...(statusUnchanged
+            ? {}
+            : {
+                status: ext.status,
+                statusHistory: { create: { fromState: order.status, toState: ext.status, note } },
+              }),
         },
       });
       return { kind: 'updated', movedVariantIds: steps.length > 0 ? order.items.map((i) => i.variantId) : [] };

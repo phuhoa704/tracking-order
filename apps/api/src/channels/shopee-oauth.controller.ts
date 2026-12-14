@@ -12,7 +12,6 @@ import {
 import { InjectQueue } from '@nestjs/bullmq';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Queue } from 'bullmq';
-import * as crypto from 'crypto';
 import { IsNotEmpty, IsString, Matches } from 'class-validator';
 import { ConnectionStatus, SalesChannel } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
@@ -23,22 +22,11 @@ import { CHANNEL_SYNC_QUEUE, isUniqueConstraintError } from './channel-sync.serv
 import { CHANNEL_MANAGER_ROLES, SHOP_HELD_ELSEWHERE_MESSAGE } from './channels.controller';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
 import { ShopeeApiError } from './adapters/shopee-client';
+import { newOAuthState, saveOAuthState, takeOAuthState } from './oauth-state';
 
 const STATE_KEY_PREFIX = 'oauth:shopee:state:';
-const STATE_TTL_SECONDS = 600;
 const NOT_CONFIGURED_MESSAGE = 'Shopee credentials are not configured';
 const INVALID_STATE_MESSAGE = 'Shopee authorization expired or invalid. Start again from Channels.';
-
-// BullMQ types its client as IRedisClient, which omits GETDEL and SET NX; at runtime it is the ioredis client.
-interface StateStore {
-  set(key: string, value: string, ex: 'EX', seconds: number, nx: 'NX'): Promise<'OK' | null>;
-  getdel(key: string): Promise<string | null>;
-}
-
-interface StoredState {
-  organizationId?: unknown;
-  userId?: unknown;
-}
 
 export class ShopeeCallbackDto {
   @IsString()
@@ -67,22 +55,16 @@ export class ShopeeOAuthService {
 
   async createAuthorizeUrl(user: AuthUser): Promise<{ url: string }> {
     this.assertConfigured();
-    const state = crypto.randomBytes(32).toString('hex');
-    const value = JSON.stringify({ organizationId: user.organizationId, userId: user.userId });
-    const stored = await (await this.stateStore()).set(
-      `${STATE_KEY_PREFIX}${state}`,
-      value,
-      'EX',
-      STATE_TTL_SECONDS,
-      'NX',
-    );
-    if (stored !== 'OK') throw new Error('Could not store the Shopee authorization state');
+    const state = newOAuthState();
+    await saveOAuthState(this.queue, STATE_KEY_PREFIX, state, user);
     return { url: this.shopee.getAuthorizationUrl(state) };
   }
 
   async completeCallback(user: AuthUser, dto: ShopeeCallbackDto) {
     this.assertConfigured();
-    await this.consumeState(user, dto.state);
+    if (!(await takeOAuthState(this.queue, STATE_KEY_PREFIX, dto.state, user))) {
+      throw new BadRequestException(INVALID_STATE_MESSAGE);
+    }
 
     const heldElsewhere = await this.prisma.channelConnection.findFirst({
       where: {
@@ -146,25 +128,6 @@ export class ShopeeOAuthService {
     }
   }
 
-  private async consumeState(user: AuthUser, state: string): Promise<void> {
-    const raw = await (await this.stateStore()).getdel(`${STATE_KEY_PREFIX}${state}`);
-    let stored: StoredState | null = null;
-    if (raw) {
-      try {
-        stored = JSON.parse(raw) as StoredState;
-      } catch {
-        stored = null;
-      }
-    }
-    if (
-      !stored ||
-      stored.organizationId !== user.organizationId ||
-      stored.userId !== user.userId
-    ) {
-      throw new BadRequestException(INVALID_STATE_MESSAGE);
-    }
-  }
-
   private async shopName(accessToken: string, shopId: string): Promise<string> {
     try {
       return await this.shopee.getShopName(accessToken, shopId);
@@ -179,10 +142,6 @@ export class ShopeeOAuthService {
     if (!this.shopee.client.isConfigured) {
       throw new BadRequestException(NOT_CONFIGURED_MESSAGE);
     }
-  }
-
-  private async stateStore(): Promise<StateStore> {
-    return (await this.queue.client) as unknown as StateStore;
   }
 }
 

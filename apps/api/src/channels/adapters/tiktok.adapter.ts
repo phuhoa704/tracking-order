@@ -8,6 +8,35 @@ import {
   OAuthTokenResult,
   StockPushItem,
 } from './channel-adapter.interface';
+import { TikTokApiError, TikTokShopClient } from './tiktok-client';
+import { fetchTikTokOrders } from './tiktok-orders';
+import { oneLine } from './shopee-values';
+
+// Vietnam's country code: https://partner.tiktokshop.com/docv2/page/678e3a47bae28f030a8c7523
+export const TIKTOK_VIETNAM_REGION = 'VN';
+const AUTHORIZED_SHOPS_PATH = '/authorization/202309/shops';
+const SANDBOX_SHOP_ID = '7495102883';
+
+export interface TikTokAuthorizedShop {
+  id: string;
+  name: string;
+  region: string;
+  sellerType: string;
+  cipher: string;
+  vietnamese: boolean;
+}
+
+interface TikTokShopEntry {
+  id?: unknown;
+  name?: unknown;
+  region?: unknown;
+  seller_type?: unknown;
+  cipher?: unknown;
+}
+
+function textOf(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
 
 const TIKTOK_STATUS_MAP: Record<string, OrderStatus> = {
   UNPAID: OrderStatus.NEW,
@@ -22,21 +51,23 @@ const TIKTOK_STATUS_MAP: Record<string, OrderStatus> = {
 @Injectable()
 export class TikTokShopAdapter implements IChannelAdapter {
   readonly channel = SalesChannel.TIKTOK_SHOP;
+  readonly client: TikTokShopClient;
   private readonly logger = new Logger(TikTokShopAdapter.name);
   private readonly appKey: string;
   private readonly appSecret: string;
 
   constructor(config: ConfigService) {
+    this.client = new TikTokShopClient(config);
     this.appKey = config.get<string>('TIKTOK_APP_KEY', '');
     this.appSecret = config.get<string>('TIKTOK_APP_SECRET', '');
   }
 
   getAuthorizationUrl(state: string): string {
-    return `https://services.tiktokshop.com/open/authorize?service_id=${this.appKey || 'SANDBOX'}&state=${state}`;
+    return this.client.authorizationUrl(state);
   }
 
-  async exchangeAuthCode(code: string, shopId = '7495102883'): Promise<OAuthTokenResult> {
-    this.logger.log(`Exchanging TikTok Shop auth code (${code.slice(0, 6)}...) for shop ${shopId}`);
+  /** Tokens for a sandbox shop; never calls TikTok. */
+  sandboxConnectTokens(shopId = SANDBOX_SHOP_ID): OAuthTokenResult {
     return {
       accessToken: `tt_access_${crypto.randomBytes(12).toString('hex')}`,
       refreshToken: `tt_refresh_${crypto.randomBytes(12).toString('hex')}`,
@@ -46,22 +77,65 @@ export class TikTokShopAdapter implements IChannelAdapter {
     };
   }
 
-  async refreshAccessToken(_refreshToken: string, shopId: string): Promise<OAuthTokenResult> {
+  async exchangeAuthCode(code: string, shopId?: string): Promise<OAuthTokenResult> {
+    if (!this.client.isConfigured) return this.sandboxConnectTokens(shopId);
+    const tokens = await this.client.getAccessToken(code);
     return {
-      accessToken: `tt_access_${crypto.randomBytes(12).toString('hex')}`,
-      refreshToken: `tt_refresh_${crypto.randomBytes(12).toString('hex')}`,
-      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      expiresAt: tokens.expiresAt,
+      shopId: shopId ?? '',
+      shopName: oneLine(tokens.sellerName) || 'TikTok Shop',
+    };
+  }
+
+  // No shop_cipher on this call; it answers each shop's id, name, region, seller_type and cipher:
+  // https://partner.tiktokshop.com/docv2/page/6507ead7b99d5302be949ba9
+  // https://partner.tiktokshop.com/docv2/page/67da496835f1b904aea9f063
+  async getAuthorizedShops(accessToken: string): Promise<TikTokAuthorizedShop[]> {
+    const data = await this.client.request<{ shops?: unknown } | undefined>('GET', AUTHORIZED_SHOPS_PATH, accessToken);
+    const shops = data?.shops;
+    if (!Array.isArray(shops)) {
+      throw new TikTokApiError(AUTHORIZED_SHOPS_PATH, 'invalid_response', 'shops missing');
+    }
+    const result: TikTokAuthorizedShop[] = [];
+    for (const entry of shops as TikTokShopEntry[]) {
+      if (!entry || typeof entry !== 'object') continue;
+      const id = textOf(entry.id).trim();
+      if (!id) continue;
+      const name = oneLine(textOf(entry.name));
+      const region = textOf(entry.region);
+      result.push({
+        id,
+        name: name || `TikTok Shop ${id}`,
+        region,
+        sellerType: textOf(entry.seller_type),
+        cipher: textOf(entry.cipher),
+        vietnamese: region.trim().toUpperCase() === TIKTOK_VIETNAM_REGION,
+      });
+    }
+    return result;
+  }
+
+  async refreshAccessToken(refreshToken: string, shopId: string): Promise<OAuthTokenResult> {
+    if (!this.client.isConfigured) return this.sandboxConnectTokens(shopId);
+    const tokens = await this.client.refreshAccessToken(refreshToken);
+    return {
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      expiresAt: tokens.expiresAt,
       shopId,
-      shopName: `TikTok Shop #${shopId}`,
+      shopName: oneLine(tokens.sellerName) || 'TikTok Shop',
     };
   }
 
   async fetchRecentOrders(
-    _accessToken: string,
+    accessToken: string,
     shopId: string,
     isSandbox: boolean,
+    since?: Date,
   ): Promise<NormalizedExternalOrder[]> {
-    if (isSandbox || !this.appKey) {
+    if (isSandbox || !this.client.isConfigured) {
       const rand = Math.floor(1000 + Math.random() * 9000);
       return [
         {
@@ -94,8 +168,22 @@ export class TikTokShopAdapter implements IChannelAdapter {
       ];
     }
 
-    this.logger.log(`Fetching live TikTok Shop orders for shop ${shopId}`);
-    return [];
+    if (!accessToken) throw new Error('TikTok shop has no access token');
+    const cipher = await this.shopCipher(accessToken, shopId);
+    const orders = await fetchTikTokOrders(this.client, accessToken, cipher, since, this.logger);
+    this.logger.log(`Fetched ${orders.length} TikTok Shop orders for shop ${oneLine(shopId)}`);
+    return orders;
+  }
+
+  // Order endpoints need the shop's cipher (shop_cipher), answered only by Get Authorized Shops:
+  // https://partner.tiktokshop.com/docv2/page/650aa8094a0bb702c06df242
+  private async shopCipher(accessToken: string, shopId: string): Promise<string> {
+    const shop = (await this.getAuthorizedShops(accessToken)).find((entry) => entry.id === shopId);
+    if (!shop) throw new Error('TikTok Shop authorization does not cover this shop. Reconnect the shop.');
+    if (!shop.cipher) {
+      throw new TikTokApiError(AUTHORIZED_SHOPS_PATH, 'invalid_response', 'shop cipher missing');
+    }
+    return shop.cipher;
   }
 
   async pushInventory(
@@ -104,12 +192,11 @@ export class TikTokShopAdapter implements IChannelAdapter {
     items: StockPushItem[],
     isSandbox: boolean,
   ): Promise<{ updated: number; mode: 'LIVE' | 'SANDBOX' }> {
-    if (isSandbox || !this.appKey) {
+    if (isSandbox || !this.client.isConfigured) {
       this.logger.log(`[SANDBOX] Pushed ${items.length} SKU stock updates to TikTok Shop ${shopId}`);
       return { updated: items.length, mode: 'SANDBOX' };
     }
-    this.logger.log(`[LIVE] Pushed ${items.length} SKU stock updates to TikTok Shop ${shopId}`);
-    return { updated: items.length, mode: 'LIVE' };
+    throw new Error('TikTok Shop stock push is not available yet');
   }
 
   verifyWebhookSignature(rawBody: string, signatureHeader: string | undefined): boolean {

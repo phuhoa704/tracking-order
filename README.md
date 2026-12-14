@@ -20,7 +20,9 @@ Monorepo built with **Next.js 15** (App Router), **NestJS 11**, **Prisma + Postg
    pnpm db:deploy
    pnpm db:seed
    ```
-   `.env` must set `JWT_SECRET` (the API does not start without it, nor, with `NODE_ENV=production` or once Shopee credentials are set, with the `.env.example` value or a secret shorter than 32 characters).
+   `.env` must set `JWT_SECRET` (the API does not start without it, nor, with `NODE_ENV=production` or once Shopee or TikTok Shop credentials are set, with the `.env.example` value or a secret shorter than 32 characters).
+
+   **TikTok Shop.** Set `TIKTOK_APP_KEY` and `TIKTOK_APP_SECRET` together (the API does not start with only one of them) and `TIKTOK_SERVICE_ID` (the app's Service ID, not the app key), all from the app's page in Partner Center (App & Service). Set the app's redirect URL in Partner Center to `<web URL>/channels/callback/tiktok`; it is not an `.env` value. With the app key and secret set, `ENCRYPTION_KEY` must be your own secret (not the `.env.example` value), or the API does not start. Without the app key and secret, every TikTok shop stays in sandbox mode.
 
    **Existing database.** A database created earlier with `pnpm db:push` has no migration history. Mark it as being at the first migration once:
    ```bash
@@ -44,7 +46,7 @@ Monorepo built with **Next.js 15** (App Router), **NestJS 11**, **Prisma + Postg
 
 ## Production deploy
 
-Production deploys must set `NODE_ENV=production` for the API. The API refuses a `JWT_SECRET` shorter than 32 characters, or the `.env.example` value, only when `NODE_ENV` is `production` or Shopee credentials are set; without `NODE_ENV=production` a short secret is accepted.
+Production deploys must set `NODE_ENV=production` for the API. The API refuses a `JWT_SECRET` shorter than 32 characters, or the `.env.example` value, only when `NODE_ENV` is `production` or Shopee or TikTok Shop credentials are set; without `NODE_ENV=production` a short secret is accepted.
 
 ## Carrier webhooks
 
