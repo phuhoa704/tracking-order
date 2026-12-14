@@ -435,7 +435,11 @@ describe('webhook receive field coercion', () => {
     await controller.receiveTikTok(req, { event_id: { a: 1 }, shop_id: [1], data: { order_id: 'TT-1' } });
     await controller.receiveLazada(req, { msg_id: 99, shop_id: false });
 
-    expect(created[0]).toMatchObject({ provider: SalesChannel.TIKTOK_SHOP, externalEventId: 'TT-1', shopId: undefined });
+    expect(created[0]).toMatchObject({
+      provider: SalesChannel.TIKTOK_SHOP,
+      externalEventId: EMPTY_OBJECT_BODY_ID,
+      shopId: undefined,
+    });
     expect(created[1]).toMatchObject({ provider: SalesChannel.LAZADA, externalEventId: '99', shopId: undefined });
   });
 });

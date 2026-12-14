@@ -11,6 +11,10 @@ export const TIKTOK_AUTH_HOST = 'https://auth.tiktok-shops.com';
 // Seller authorization link outside the US: https://partner.tiktokshop.com/docv2/page/67dcce3875141c049b7349a7
 export const TIKTOK_AUTHORIZE_URL = 'https://services.tiktokshop.com/open/authorize';
 
+// The webhook signature comes in the Authorization header, with no Bearer prefix:
+// https://partner.tiktokshop.com/docv2/page/64f1997e93f5dc028e357341
+export const TIKTOK_WEBHOOK_SIGNATURE_HEADER = 'authorization';
+
 const REQUEST_TIMEOUT_MS = 15000;
 const TOKEN_GET_PATH = '/api/v2/token/get';
 const TOKEN_REFRESH_PATH = '/api/v2/token/refresh';

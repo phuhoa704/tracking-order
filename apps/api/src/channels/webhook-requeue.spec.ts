@@ -73,13 +73,25 @@ type RouteSetup = ReturnType<typeof routeSetup>;
 
 const RAW = '{"shop_id":"shop-1","event_id":"E-1"}';
 
-const ROUTES: [string, (t: RouteSetup) => Promise<unknown>][] = [
-  ['POST /webhooks/shopee', (t) => t.controller.receiveShopee({ rawBody: Buffer.from(RAW) } as any, JSON.parse(RAW))],
-  ['POST /webhooks/tiktok', (t) => t.controller.receiveTikTok({ rawBody: Buffer.from(RAW) } as any, JSON.parse(RAW))],
-  ['POST /webhooks/lazada', (t) => t.controller.receiveLazada({ rawBody: Buffer.from(RAW) } as any, JSON.parse(RAW))],
-];
-
 const ANSWER = { ok: true, deduplicated: false, webhookEventId: 'evt-1' };
+
+const ROUTES: [string, (t: RouteSetup) => Promise<unknown>, unknown][] = [
+  [
+    'POST /webhooks/shopee',
+    (t) => t.controller.receiveShopee({ rawBody: Buffer.from(RAW) } as any, JSON.parse(RAW)),
+    ANSWER,
+  ],
+  [
+    'POST /webhooks/tiktok',
+    (t) => t.controller.receiveTikTok({ rawBody: Buffer.from(RAW) } as any, JSON.parse(RAW)),
+    undefined,
+  ],
+  [
+    'POST /webhooks/lazada',
+    (t) => t.controller.receiveLazada({ rawBody: Buffer.from(RAW) } as any, JSON.parse(RAW)),
+    ANSWER,
+  ],
+];
 
 function stall(): Promise<never> {
   return new Promise<never>(() => undefined);
@@ -132,14 +144,14 @@ describe('Marketplace webhook routes bounded by the job queue time limit', () =>
     return outcome;
   }
 
-  describe.each(ROUTES)('%s', (_route, post) => {
+  describe.each(ROUTES)('%s', (_route, post, expected) => {
     it('answers 200 at 2000 ms and leaves the event PENDING when the queue add stalls', async () => {
       const t = routeSetup();
       t.queue.add.mockImplementation(stall);
 
       const answer = await answerAfterTimeLimit(post(t));
 
-      expect(answer).toEqual(ANSWER);
+      expect(answer).toEqual(expected);
       expectNoEventWrite(t);
       expect(warn.mock.calls).toEqual([['Could not queue webhook event evt-1: timed out']]);
       expect(error).not.toHaveBeenCalled();
@@ -157,7 +169,7 @@ describe('Marketplace webhook routes bounded by the job queue time limit', () =>
 
       const answer = await post(t);
 
-      expect(answer).toEqual(ANSWER);
+      expect(answer).toEqual(expected);
       expectNoEventWrite(t);
       expect(warn.mock.calls).toEqual([[`Could not queue webhook event evt-1: ${name}`]]);
       expect(error).not.toHaveBeenCalled();
@@ -179,7 +191,7 @@ describe('Marketplace webhook routes bounded by the job queue time limit', () =>
           }),
       );
 
-      expect(await answerAfterTimeLimit(post(t))).toEqual(ANSWER);
+      expect(await answerAfterTimeLimit(post(t))).toEqual(expected);
       finish(settle);
       await jest.advanceTimersByTimeAsync(AUTO_PUSH_SCHEDULE_TIME_LIMIT_MS);
 
@@ -195,7 +207,7 @@ describe('Marketplace webhook routes bounded by the job queue time limit', () =>
 
       const answer = await post(t);
 
-      expect(answer).toEqual(ANSWER);
+      expect(answer).toEqual(expected);
       expect(t.queue.add).toHaveBeenCalledTimes(1);
       expect(t.queue.add).toHaveBeenCalledWith('process-webhook', { webhookEventId: 'evt-1' }, expect.anything());
       expectNoEventWrite(t);

@@ -13,7 +13,7 @@ import { TikTokApiError, TikTokShopClient } from './tiktok-client';
 import { fetchTikTokOrders } from './tiktok-orders';
 import { TikTokListing, fetchTikTokListings } from './tiktok-listings';
 import { pushTikTokStock } from './tiktok-stock';
-import { oneLine } from './shopee-values';
+import { oneLine, shopeeId } from './shopee-values';
 
 // Vietnam's country code: https://partner.tiktokshop.com/docv2/page/678e3a47bae28f030a8c7523
 export const TIKTOK_VIETNAM_REGION = 'VN';
@@ -41,15 +41,51 @@ function textOf(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
 
+// The order status change webhook's order_status values:
+// https://partner.tiktokshop.com/docv2/page/650300b8a57708028b430b4a
 const TIKTOK_STATUS_MAP: Record<string, OrderStatus> = {
   UNPAID: OrderStatus.NEW,
+  ON_HOLD: OrderStatus.NEW,
   AWAITING_SHIPMENT: OrderStatus.CONFIRMED,
   AWAITING_COLLECTION: OrderStatus.READY_TO_SHIP,
   IN_TRANSIT: OrderStatus.SHIPPING,
   DELIVERED: OrderStatus.DELIVERED,
   COMPLETED: OrderStatus.DELIVERED,
-  CANCELLED: OrderStatus.CANCELLED,
+  CANCEL: OrderStatus.CANCELLED,
 };
+
+function webhookOrderStatus(status: unknown): OrderStatus {
+  return typeof status === 'string' && Object.hasOwn(TIKTOK_STATUS_MAP, status)
+    ? TIKTOK_STATUS_MAP[status]
+    : OrderStatus.NEW;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// tts_notification_id is the documented idempotency key: https://partner.tiktokshop.com/docv2/page/64f1997e93f5dc028e357341
+// Only a string is taken: 19-digit ids lose digits as JS numbers.
+export function tiktokWebhookEventId(body: unknown): string {
+  if (!isRecord(body)) return '';
+  const notificationId = typeof body.tts_notification_id === 'string' ? oneLine(body.tts_notification_id) : '';
+  if (!notificationId) return '';
+  const shopId = shopeeId(body.shop_id);
+  return shopId ? `${shopId}:${notificationId}` : notificationId;
+}
+
+// Order status change is type 1 with data.order_id and data.order_status:
+// https://partner.tiktokshop.com/docv2/page/650300b8a57708028b430b4a
+export function tiktokOrderStatusChange(payload: unknown): { orderId: string; orderStatus: string } | null {
+  if (!isRecord(payload)) return null;
+  if (payload.type !== 1 && payload.type !== '1') return null;
+  const data = payload.data;
+  if (!isRecord(data)) return null;
+  const orderId = typeof data.order_id === 'string' ? oneLine(data.order_id) : '';
+  const orderStatus = typeof data.order_status === 'string' ? oneLine(data.order_status) : '';
+  if (!orderId || !orderStatus) return null;
+  return { orderId, orderStatus };
+}
 
 @Injectable()
 export class TikTokShopAdapter implements IChannelAdapter {
@@ -57,8 +93,11 @@ export class TikTokShopAdapter implements IChannelAdapter {
   readonly client: TikTokShopClient;
   private readonly logger = new Logger(TikTokShopAdapter.name);
 
+  private readonly production: boolean;
+
   constructor(config: ConfigService) {
     this.client = new TikTokShopClient(config);
+    this.production = (config.get<string>('NODE_ENV', '') ?? '').trim().toLowerCase() === 'production';
   }
 
   getAuthorizationUrl(state: string): string {
@@ -214,7 +253,8 @@ export class TikTokShopAdapter implements IChannelAdapter {
   }
 
   verifyWebhookSignature(rawBody: string, signatureHeader: string | undefined): boolean {
-    if (!this.client.isConfigured) return true; // Sandbox/local mode
+    // Without the app secret the webhook cannot be verified, so it is accepted only outside production.
+    if (!this.client.isConfigured) return !this.production;
     if (!signatureHeader) return false;
     return this.client.webhookSignatureMatches(rawBody, signatureHeader);
   }
@@ -227,7 +267,7 @@ export class TikTokShopAdapter implements IChannelAdapter {
     return {
       externalOrderId: String(orderId),
       channel: SalesChannel.TIKTOK_SHOP,
-      status: TIKTOK_STATUS_MAP[data.order_status] ?? OrderStatus.NEW,
+      status: webhookOrderStatus(data.order_status),
       paymentMethod: data.payment_method === 'PREPAID' ? PaymentMethod.PREPAID : PaymentMethod.COD,
       recipientName: data.recipient_name || 'Khách TikTok Shop',
       recipientPhone: data.recipient_phone || '0980000000',
