@@ -4,6 +4,8 @@ import { UnrecoverableError } from 'bullmq';
 import { ConnectionStatus, Prisma, SalesChannel, StockMovementType, SyncJobStatus } from '@oms/database';
 import { ShopeeApiError } from './adapters/shopee-client';
 import { ShopeeListing } from './adapters/shopee-listings';
+import { TikTokApiError } from './adapters/tiktok-client';
+import { TikTokListing } from './adapters/tiktok-listings';
 import { ChannelSyncService, listingImportDeduplicationId } from './channel-sync.service';
 import { ListingImportService } from './listing-import.service';
 
@@ -12,6 +14,7 @@ type Row = Record<string, any>;
 const ORG = 'org-a';
 const OTHER_ORG = 'org-b';
 const TOKEN = 'plain-access-token-xyz';
+const REFUSAL = 'Import listings needs a live Shopee or TikTok shop';
 
 function makeStore() {
   return {
@@ -160,13 +163,17 @@ function setup(conn: Row = {}) {
   const prisma = createPrisma(db);
   const crypto = { decrypt: jest.fn(() => TOKEN) };
   const shopee = { fetchListings: jest.fn(async () => [] as ShopeeListing[]) };
-  const importer = new ListingImportService(prisma as any, crypto as any, shopee as any);
+  const tiktok = { fetchListings: jest.fn(async () => [] as TikTokListing[]) };
+  const importer = new ListingImportService(prisma as any, crypto as any, shopee as any, tiktok as any);
   const queue = { add: jest.fn(async (_name: string, _data: Row, opts: Row) => ({ id: opts.jobId })) };
   const sync = new ChannelSyncService(prisma as any, crypto as any, shopee as any, {} as any, {} as any, queue as any);
 
   let runs = 0;
   const run = async (rows?: ShopeeListing[], organizationId = ORG) => {
-    if (rows) shopee.fetchListings.mockResolvedValue(rows);
+    if (rows) {
+      shopee.fetchListings.mockResolvedValue(rows);
+      tiktok.fetchListings.mockResolvedValue(rows);
+    }
     const log = { id: `import-log-${++runs}`, jobType: 'IMPORT_LISTINGS', status: SyncJobStatus.QUEUED };
     db.logs.push(log);
     await importer.importListings(log.id, organizationId, 'conn-1');
@@ -174,7 +181,7 @@ function setup(conn: Row = {}) {
   };
   const catalogSize = () =>
     [db.products, db.variants, db.levels, db.movements, db.listings].map((rows) => rows.length);
-  return { db, prisma, shopee, crypto, sync, queue, run, catalogSize };
+  return { db, prisma, shopee, tiktok, crypto, sync, queue, run, catalogSize };
 }
 
 let logged: jest.SpyInstance[];
@@ -189,8 +196,11 @@ const loggerOutput = () => logged.flatMap((spy) => spy.mock.calls.map((c) => Str
 
 describe('queueing a listing import', () => {
   it.each([
-    ['a sandbox shop', { isSandbox: true }, 'Import listings needs a live Shopee shop'],
-    ['a TikTok shop', { channel: SalesChannel.TIKTOK_SHOP }, 'Import listings needs a live Shopee shop'],
+    ['a sandbox shop', { isSandbox: true }, REFUSAL],
+    ['a sandbox TikTok shop', { channel: SalesChannel.TIKTOK_SHOP, isSandbox: true }, REFUSAL],
+    ['a Lazada shop', { channel: SalesChannel.LAZADA }, REFUSAL],
+    ['an expired TikTok shop', { channel: SalesChannel.TIKTOK_SHOP, status: ConnectionStatus.EXPIRED }, 'Shop authorization expired. Reconnect the shop.'],
+    ['a disconnected TikTok shop', { channel: SalesChannel.TIKTOK_SHOP, status: ConnectionStatus.DISCONNECTED }, 'Shop is disconnected.'],
     ['an expired shop', { status: ConnectionStatus.EXPIRED }, 'Shop authorization expired. Reconnect the shop.'],
     ['a disconnected shop', { status: ConnectionStatus.DISCONNECTED }, 'Shop is disconnected.'],
   ])('refuses %s with 400 and creates no log or job', async (_label, conn, message) => {
@@ -292,6 +302,7 @@ describe('importing listings', () => {
     });
     expect(t.crypto.decrypt).toHaveBeenCalledWith('enc');
     expect(t.shopee.fetchListings).toHaveBeenCalledWith(TOKEN, '88201944');
+    expect(t.tiktok.fetchListings).not.toHaveBeenCalled();
 
     const resolved = await (t.sync as any).resolveVariant(ORG, 'conn-1', 'tee-blk-m');
     expect(resolved.id).toBe(t.db.variants[0].id);
@@ -403,7 +414,7 @@ describe('importing listings', () => {
     );
     const log = { id: 'log-fail', status: SyncJobStatus.QUEUED } as Row;
     t.db.logs.push(log);
-    const error = await new ListingImportService(t.prisma as any, { decrypt: () => TOKEN } as any, t.shopee as any)
+    const error = await new ListingImportService(t.prisma as any, { decrypt: () => TOKEN } as any, t.shopee as any, t.tiktok as any)
       .importListings('log-fail', ORG, 'conn-1')
       .catch((e: unknown) => e);
     expect(error).toBeInstanceOf(Error);
@@ -423,7 +434,7 @@ describe('importing listings', () => {
     t.db.warehouses.length = 0;
     t.shopee.fetchListings.mockResolvedValue([listing('800', undefined, 'NEW')]);
     t.db.logs.push({ id: 'log-wh', status: SyncJobStatus.QUEUED });
-    const error = await new ListingImportService(t.prisma as any, t.crypto as any, t.shopee as any)
+    const error = await new ListingImportService(t.prisma as any, t.crypto as any, t.shopee as any, t.tiktok as any)
       .importListings('log-wh', ORG, 'conn-1')
       .catch((e: unknown) => e);
     expect(error).toBeInstanceOf(UnrecoverableError);
@@ -436,13 +447,18 @@ describe('importing listings', () => {
   it.each([
     ['an expired shop', { status: ConnectionStatus.EXPIRED }, ORG, 'Shop authorization expired. Reconnect the shop.'],
     ['a disconnected shop', { status: ConnectionStatus.DISCONNECTED }, ORG, 'Shop is disconnected.'],
-    ['a sandbox shop', { isSandbox: true }, ORG, 'Import listings needs a live Shopee shop'],
-    ['a non-Shopee shop', { channel: SalesChannel.LAZADA }, ORG, 'Import listings needs a live Shopee shop'],
+    ['a sandbox shop', { isSandbox: true }, ORG, REFUSAL],
+    ['a Lazada shop', { channel: SalesChannel.LAZADA }, ORG, REFUSAL],
+    ['a sandbox TikTok shop', { channel: SalesChannel.TIKTOK_SHOP, isSandbox: true }, ORG, REFUSAL],
+    ['an expired TikTok shop', { channel: SalesChannel.TIKTOK_SHOP, status: ConnectionStatus.EXPIRED }, ORG, 'Shop authorization expired. Reconnect the shop.'],
+    ['a disconnected TikTok shop', { channel: SalesChannel.TIKTOK_SHOP, status: ConnectionStatus.DISCONNECTED }, ORG, 'Shop is disconnected.'],
+    ['a TikTok shop of another organization', { channel: SalesChannel.TIKTOK_SHOP }, OTHER_ORG, 'Channel connection not found'],
     ['another organization', {}, OTHER_ORG, 'Channel connection not found'],
   ])('fails the log without calling Shopee or throwing for %s', async (_label, conn, organizationId, message) => {
     const t = setup(conn);
     const log = await t.run([listing('900', undefined, 'X')], organizationId);
     expect(t.shopee.fetchListings).not.toHaveBeenCalled();
+    expect(t.tiktok.fetchListings).not.toHaveBeenCalled();
     expect(t.crypto.decrypt).not.toHaveBeenCalled();
     expect(log).toMatchObject({ status: SyncJobStatus.FAILED, errorMessage: message });
     expect(t.catalogSize()).toEqual([0, 0, 0, 0, 0]);
@@ -463,7 +479,7 @@ describe('importing listings', () => {
     t.prisma.product.create.mockRejectedValueOnce(failure);
     t.db.logs.push({ id: 'log-db', status: SyncJobStatus.QUEUED });
     t.shopee.fetchListings.mockResolvedValue([listing('810', undefined, 'NEW-1')]);
-    const error = await new ListingImportService(t.prisma as any, t.crypto as any, t.shopee as any)
+    const error = await new ListingImportService(t.prisma as any, t.crypto as any, t.shopee as any, t.tiktok as any)
       .importListings('log-db', ORG, 'conn-1')
       .catch((e: unknown) => e);
     expect(error).not.toBe(failure);
@@ -513,7 +529,7 @@ describe('importing listings', () => {
       );
       t.db.logs.push({ id: 'log-db', status: SyncJobStatus.QUEUED });
       t.shopee.fetchListings.mockResolvedValue([listing('820', undefined, 'NEW-2')]);
-      const error = await new ListingImportService(t.prisma as any, t.crypto as any, t.shopee as any)
+      const error = await new ListingImportService(t.prisma as any, t.crypto as any, t.shopee as any, t.tiktok as any)
         .importListings('log-db', ORG, 'conn-1')
         .catch((e: unknown) => e);
       expect(error).toBeInstanceOf(Error);
@@ -529,7 +545,7 @@ describe('importing listings', () => {
       failFailedWrite(t);
       t.db.warehouses.length = 0;
       t.db.logs.push({ id: 'log-db', status: SyncJobStatus.QUEUED });
-      const run = new ListingImportService(t.prisma as any, t.crypto as any, t.shopee as any).importListings(
+      const run = new ListingImportService(t.prisma as any, t.crypto as any, t.shopee as any, t.tiktok as any).importListings(
         'log-db',
         ORG,
         'conn-1',
@@ -548,5 +564,160 @@ describe('importing listings', () => {
     expect(JSON.stringify(log)).not.toContain(TOKEN);
     expect(loggerOutput()).not.toContain(TOKEN);
     expect(loggerOutput()).toContain('Created 1 product(s)');
+  });
+});
+
+describe('importing TikTok Shop listings', () => {
+  const TIKTOK = { channel: SalesChannel.TIKTOK_SHOP, shopId: '7495102883' };
+
+  function sku(product: string, skuId: string, sellerSku: string, extra: Partial<TikTokListing> = {}): TikTokListing {
+    return {
+      externalItemId: product,
+      externalModelId: skuId,
+      sellerSku,
+      itemName: `Bottle ${product}`,
+      modelName: '',
+      price: 245000,
+      stock: 4,
+      ...extra,
+    };
+  }
+
+  it('queues one log and one deduplicated job for a live connected TikTok shop', async () => {
+    const { db, sync, queue } = setup(TIKTOK);
+    const log = (await sync.enqueueListingImport(ORG, db.connections[0] as any))!;
+    expect(log).toMatchObject({ channelConnectionId: 'conn-1', jobType: 'IMPORT_LISTINGS', status: SyncJobStatus.QUEUED });
+    expect(queue.add).toHaveBeenCalledTimes(1);
+    expect(queue.add).toHaveBeenCalledWith(
+      'import-listings',
+      { logId: log.id, organizationId: ORG, channelConnectionId: 'conn-1' },
+      expect.objectContaining({ jobId: log.id, deduplication: { id: 'import-listings-conn-1' } }),
+    );
+    expect(db.logs).toEqual([log]);
+
+    queue.add.mockClear();
+    expect(await sync.enqueueListingImport(ORG, db.connections[0] as any)).toMatchObject({ id: log.id });
+    expect(queue.add).not.toHaveBeenCalled();
+  });
+
+  it('creates products, variants, stock and listings from the TikTok adapter only', async () => {
+    const t = setup(TIKTOK);
+    const log = await t.run([
+      sku('1729', '11', 'btl-red-m', { modelName: 'Red / M', stock: 7 }),
+      sku('1729', '12', 'BTL-RED-L', { stock: 0 }),
+      sku('1730', '21', 'cap-1', { itemName: '', price: 90000 }),
+    ]);
+
+    expect(t.tiktok.fetchListings).toHaveBeenCalledWith(TOKEN, '7495102883');
+    expect(t.shopee.fetchListings).not.toHaveBeenCalled();
+    expect(t.db.products.map((p) => [p.organizationId, p.name])).toEqual([
+      [ORG, 'Bottle 1729'],
+      [ORG, 'TikTok product 1730'],
+    ]);
+    expect(t.db.variants.map((v) => [v.sku, v.name, v.sellPrice, v.costPrice, v.weightGrams])).toEqual([
+      ['BTL-RED-M', 'Red / M', 245000, 0, 200],
+      ['BTL-RED-L', 'BTL-RED-L', 245000, 0, 200],
+      ['CAP-1', 'cap-1', 90000, 0, 200],
+    ]);
+    expect(t.db.levels.map((l) => [l.warehouseId, l.onHand])).toEqual([
+      ['wh-main', 7],
+      ['wh-main', 0],
+      ['wh-main', 4],
+    ]);
+    expect(t.db.movements).toEqual([
+      expect.objectContaining({ variantId: t.db.variants[0].id, type: StockMovementType.ADJUSTMENT, quantity: 7, note: 'Imported from TikTok Shop' }),
+      expect.objectContaining({ variantId: t.db.variants[2].id, quantity: 4, note: 'Imported from TikTok Shop' }),
+    ]);
+    expect(t.db.listings.map((l) => [l.externalItemId, l.externalModelId, l.externalSku, l.externalName])).toEqual([
+      ['1729', '11', 'btl-red-m', 'Bottle 1729 / Red / M'],
+      ['1729', '12', 'BTL-RED-L', 'Bottle 1729'],
+      ['1730', '21', 'cap-1', null],
+    ]);
+    expect(log).toMatchObject({
+      status: SyncJobStatus.COMPLETED,
+      summary: 'Created 2 product(s) and 3 variant(s), mapped 0 existing SKU(s), 0 already mapped, 0 need manual mapping',
+    });
+  });
+
+  it('maps a SKU of one organization variant, refreshes an existing listing, skips a foreign one and is idempotent', async () => {
+    const t = setup(TIKTOK);
+    seedVariant(t.db, 'v-own', 'BTL-BLK');
+    seedVariant(t.db, 'v-foreign', 'BTL-BLK', OTHER_ORG);
+    seedVariant(t.db, 'v-mapped', 'OLD-SKU');
+    seedVariant(t.db, 'v-alien', 'ALIEN', OTHER_ORG);
+    t.db.listings.push(
+      { id: 'l-old', channelConnectionId: 'conn-1', variantId: 'v-mapped', externalSku: 'HAND-SKU', externalItemId: 'manual', externalModelId: null, externalName: null },
+      { id: 'l-alien', channelConnectionId: 'conn-1', variantId: 'v-alien', externalSku: 'ALIEN', externalItemId: 'x', externalModelId: 'y', externalName: 'Old' },
+    );
+    const rows = [
+      sku('1800', '31', 'btl-blk', { modelName: 'Black' }),
+      sku('1801', '41', 'hand-sku', { modelName: 'Blue' }),
+      sku('1802', '51', 'alien'),
+    ];
+    const first = await t.run(rows);
+
+    expect(t.db.listings.find((l) => l.externalSku === 'btl-blk')).toMatchObject({ variantId: 'v-own', externalItemId: '1800', externalModelId: '31' });
+    expect(t.db.listings.find((l) => l.id === 'l-old')).toMatchObject({ variantId: 'v-mapped', externalItemId: '1801', externalModelId: '41', externalName: 'Bottle 1801 / Blue' });
+    expect(t.db.listings.find((l) => l.id === 'l-alien')).toMatchObject({ variantId: 'v-alien', externalItemId: 'x', externalModelId: 'y' });
+    expect(t.db.listings.some((l) => l.variantId === 'v-foreign')).toBe(false);
+    expect(t.db.levels.find((l) => l.variantId === 'v-own')!.onHand).toBe(9);
+    expect(first.summary).toBe(
+      'Created 0 product(s) and 0 variant(s), mapped 1 existing SKU(s), 1 already mapped, 1 need manual mapping. ' +
+        'Need manual mapping: Bottle 1802 (product 1802, SKU 51): SKU alien mapped to a variant outside this organization. ' +
+        'Set a seller SKU on TikTok Shop and import again, or map them by hand.',
+    );
+
+    const after = t.catalogSize();
+    const second = await t.run(rows);
+    expect(t.catalogSize()).toEqual(after);
+    expect(second.summary).toMatch(/^Created 0 product\(s\) and 0 variant\(s\), mapped 0 existing SKU\(s\), 2 already mapped, 1 need/);
+  });
+
+  it('lists TikTok SKUs without, sharing or with an ambiguous seller SKU in TikTok words without writing them', async () => {
+    const t = setup(TIKTOK);
+    seedVariant(t.db, 'v-a', 'DUP-CAT');
+    seedVariant(t.db, 'v-b', 'dup-cat');
+    const before = t.catalogSize();
+    const log = await t.run([
+      sku('1900', '61', '', { modelName: 'Red' }),
+      sku('1900', '62', 'TWIN'),
+      sku('1901', '71', 'twin', { itemName: '' }),
+      sku('1902', '81', 'dup-cat'),
+    ]);
+
+    expect(t.catalogSize()).toEqual(before);
+    expect(log.summary).toBe(
+      'Created 0 product(s) and 0 variant(s), mapped 0 existing SKU(s), 0 already mapped, 4 need manual mapping. ' +
+        'Need manual mapping: Bottle 1900 / Red (product 1900, SKU 61): no seller SKU, ' +
+        'Bottle 1900 (product 1900, SKU 62): SKU TWIN on several TikTok Shop SKUs, ' +
+        '(product 1901, SKU 71): SKU twin on several TikTok Shop SKUs, ' +
+        'Bottle 1902 (product 1902, SKU 81): SKU dup-cat on several catalog variants. ' +
+        'Set a seller SKU on TikTok Shop and import again, or map them by hand.',
+    );
+    expect(log.payload.needsMapping[0]).toEqual({ externalItemId: '1900', externalModelId: '61', name: 'Bottle 1900 / Red', reason: 'no seller SKU' });
+    expect(Object.keys(log.payload.needsMapping[3]).sort()).toEqual(['externalItemId', 'externalModelId', 'name', 'reason']);
+  });
+
+  it('writes nothing, fails the log without secrets and rethrows when the TikTok fetch fails', async () => {
+    const t = setup(TIKTOK);
+    const before = t.catalogSize();
+    t.tiktok.fetchListings.mockRejectedValue(
+      new TikTokApiError('/product/202502/products/search', '36009003', 'Internal error [redacted]'),
+    );
+    t.db.logs.push({ id: 'log-tt', status: SyncJobStatus.QUEUED });
+    const error = await new ListingImportService(t.prisma as any, t.crypto as any, t.shopee as any, t.tiktok as any)
+      .importListings('log-tt', ORG, 'conn-1')
+      .catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(t.catalogSize()).toEqual(before);
+    const log = t.db.logs[0];
+    expect(log.status).toBe(SyncJobStatus.FAILED);
+    expect(log.errorMessage).toContain('/product/202502/products/search');
+    expect(log.errorMessage).toContain('36009003');
+    expect(log.errorMessage).not.toContain(TOKEN);
+    expect((error as Error).message).toBe(log.errorMessage);
+    expect(loggerOutput()).not.toContain(TOKEN);
+    expect(t.shopee.fetchListings).not.toHaveBeenCalled();
   });
 });
