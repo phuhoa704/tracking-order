@@ -35,6 +35,7 @@ export function ChannelsView() {
     busy,
     connectStore,
     startShopeeConnect,
+    startTikTokConnect,
     triggerChannelAction,
     setAutoPushStock,
     mapSku,
@@ -172,7 +173,7 @@ export function ChannelsView() {
                 )}
                 {conn.tokenRefreshFailure && (
                   <p className="mt-1 text-xs text-error">
-                    {t('refreshFailedNotice', {
+                    {t(conn.channel === 'TIKTOK_SHOP' ? 'tiktokRefreshFailedNotice' : 'refreshFailedNotice', {
                       error: conn.tokenRefreshFailure.errorMessage ?? 'UnknownError',
                       time: formatVNDateTime(conn.tokenRefreshFailure.createdAt),
                     })}
@@ -186,12 +187,24 @@ export function ChannelsView() {
 
             {conn.status === 'EXPIRED' ? (
               <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-border/70 pt-3.5">
-                <p className="text-xs text-error">{t('expiredNotice')}</p>
+                <p className="text-xs text-error">
+                  {t(conn.channel === 'TIKTOK_SHOP' ? 'tiktokExpiredNotice' : 'expiredNotice')}
+                </p>
                 {canManageChannels && conn.channel === 'SHOPEE' && (
                   <button
                     type="button"
                     disabled={busy === 'shopee-connect'}
                     onClick={startShopeeConnect}
+                    className="btn-primary px-2.5 py-1.5 text-xs"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" /> {t('reconnect')}
+                  </button>
+                )}
+                {canManageChannels && conn.channel === 'TIKTOK_SHOP' && !conn.isSandbox && (
+                  <button
+                    type="button"
+                    disabled={busy === 'tiktok-connect'}
+                    onClick={startTikTokConnect}
                     className="btn-primary px-2.5 py-1.5 text-xs"
                   >
                     <RotateCcw className="h-3.5 w-3.5" /> {t('reconnect')}
@@ -247,14 +260,24 @@ export function ChannelsView() {
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
           <form onSubmit={handleConnect} className="card-surface p-6 space-y-4">
             <h2 className="text-[15px] font-semibold text-foreground">{t('connectTitle')}</h2>
-            <button
-              type="button"
-              disabled={busy === 'shopee-connect'}
-              onClick={startShopeeConnect}
-              className="btn-primary px-4 py-2 text-xs"
-            >
-              <Store className="h-3.5 w-3.5" /> {t('connectShopee')}
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={busy === 'shopee-connect'}
+                onClick={startShopeeConnect}
+                className="btn-primary px-4 py-2 text-xs"
+              >
+                <Store className="h-3.5 w-3.5" /> {t('connectShopee')}
+              </button>
+              <button
+                type="button"
+                disabled={busy === 'tiktok-connect'}
+                onClick={startTikTokConnect}
+                className="btn-primary px-4 py-2 text-xs"
+              >
+                <Store className="h-3.5 w-3.5" /> {t('connectTikTok')}
+              </button>
+            </div>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <select
                 value={newChannel}
