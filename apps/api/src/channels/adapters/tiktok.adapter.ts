@@ -9,6 +9,7 @@ import {
   StockPushItem,
 } from './channel-adapter.interface';
 import { TikTokApiError, TikTokShopClient } from './tiktok-client';
+import { fetchTikTokOrders } from './tiktok-orders';
 import { oneLine } from './shopee-values';
 
 // Vietnam's country code: https://partner.tiktokshop.com/docv2/page/678e3a47bae28f030a8c7523
@@ -129,9 +130,10 @@ export class TikTokShopAdapter implements IChannelAdapter {
   }
 
   async fetchRecentOrders(
-    _accessToken: string,
+    accessToken: string,
     shopId: string,
     isSandbox: boolean,
+    since?: Date,
   ): Promise<NormalizedExternalOrder[]> {
     if (isSandbox || !this.client.isConfigured) {
       const rand = Math.floor(1000 + Math.random() * 9000);
@@ -166,7 +168,22 @@ export class TikTokShopAdapter implements IChannelAdapter {
       ];
     }
 
-    throw new Error('TikTok Shop order fetch is not available yet');
+    if (!accessToken) throw new Error('TikTok shop has no access token');
+    const cipher = await this.shopCipher(accessToken, shopId);
+    const orders = await fetchTikTokOrders(this.client, accessToken, cipher, since, this.logger);
+    this.logger.log(`Fetched ${orders.length} TikTok Shop orders for shop ${oneLine(shopId)}`);
+    return orders;
+  }
+
+  // Order endpoints need the shop's cipher (shop_cipher), answered only by Get Authorized Shops:
+  // https://partner.tiktokshop.com/docv2/page/650aa8094a0bb702c06df242
+  private async shopCipher(accessToken: string, shopId: string): Promise<string> {
+    const shop = (await this.getAuthorizedShops(accessToken)).find((entry) => entry.id === shopId);
+    if (!shop) throw new Error('TikTok Shop authorization does not cover this shop. Reconnect the shop.');
+    if (!shop.cipher) {
+      throw new TikTokApiError(AUTHORIZED_SHOPS_PATH, 'invalid_response', 'shop cipher missing');
+    }
+    return shop.cipher;
   }
 
   async pushInventory(
