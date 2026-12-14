@@ -20,6 +20,9 @@ An Owner or Manager connects a real Vietnamese TikTok Shop to OMS; its orders ar
 - A TikTok code that was already used or has expired answers "TikTok authorization code expired or already used. Start again from Channels."; any other TikTok failure answers "TikTok Shop authorization failed: <TikTok error code>". Nothing is stored and the seller starts again.
 - Without TikTok app key and secret, Connect TikTok Shop answers "TikTok Shop credentials are not configured"; with them but without the service id, it answers "TikTok Shop service id is not configured" and no authorization starts.
 - A live TikTok shop is connected only through Connect TikTok Shop, with the tokens TikTok issues: adding a TikTok shop by hand (shop id and name) always makes a sandbox shop that never calls TikTok, and asking for a live one that way is refused with "Live TikTok shops are connected with Connect TikTok Shop".
+- On /channels, Owners and Managers see Connect TikTok Shop next to Connect Shopee shop; it sends them to TikTok's authorization page, or shows why it cannot start (TikTok Shop not configured). Other roles do not see it.
+- TikTok sends the seller back to /channels/callback/tiktok, which finishes the connection once and returns to /channels with "TikTok Shop <name> connected"; when it fails it shows the reason and a link back to Channels. A refusal on TikTok's side, or a return without an authorization code, connects nothing and asks to start again from Channels.
+- An expired live TikTok shop shows "TikTok Shop authorization expired. An Owner or Manager must reconnect the shop." and, for Owners and Managers, Reconnect, which starts the same authorization; a sandbox TikTok shop has no Reconnect.
 
 ## Acceptance criteria
 | ID | Criterion | Task |
@@ -35,8 +38,13 @@ An Owner or Manager connects a real Vietnamese TikTok Shop to OMS; its orders ar
 | 9 | No Vietnamese shop, more than one, a shop held by another organization, or a TikTok failure connects nothing and answers a message without secrets | T-047 |
 | 10 | Without app key and secret, or without the service id, Connect TikTok Shop answers that TikTok Shop is not configured and starts nothing | T-047 |
 | 11 | A TikTok shop added by hand is always sandbox and never calls TikTok; a live TikTok shop only ever holds tokens issued by TikTok | T-047 |
+| 12 | Owners and Managers see Connect TikTok Shop on /channels and are sent to TikTok's authorization page; a refusal to start is shown as a message; other roles do not see it | T-048 |
+| 13 | The TikTok callback page finishes the connection once and returns to /channels with a success message, or shows the reason with a way back to Channels | T-048 |
+| 14 | A refused authorization or a return without a code connects nothing and asks to start again from Channels | T-048 |
+| 15 | An expired live TikTok shop shows a TikTok expiry notice and Reconnect for Owners and Managers; the texts exist in English and Vietnamese | T-048 |
 
 ## API and data
 - POST /api/channels/tiktok/authorize → { url } (Owner, Manager).
 - POST /api/channels/tiktok/callback { code, state } → the connection: id, channel, shopId, shopName, status, isSandbox, tokenExpiresAt (Owner, Manager).
 - No new column: shopId is the TikTok shop id; the shop cipher is not stored. Settings: TIKTOK_APP_KEY, TIKTOK_APP_SECRET, TIKTOK_SERVICE_ID (.env.example, README.md).
+- Web: /channels (Connect TikTok Shop, Reconnect on expired live TikTok shops) and /channels/callback/tiktok (posts code and state to POST /api/channels/tiktok/callback).
