@@ -239,15 +239,18 @@ export function ChannelsView() {
                     <Webhook className="h-3.5 w-3.5 text-secondary" /> {t('simulateWebhook')}
                   </button>
                 )}
-                {canManageChannels && conn.channel === 'SHOPEE' && !conn.isSandbox && conn.status === 'CONNECTED' && (
-                  <button
-                    disabled={busy === `${conn.id}:import-listings`}
-                    onClick={() => triggerChannelAction(conn.id, 'import-listings')}
-                    className="btn-secondary px-2.5 py-1.5 text-xs"
-                  >
-                    <PackagePlus className="h-3.5 w-3.5 text-secondary" /> {t('importListings')}
-                  </button>
-                )}
+                {canManageChannels &&
+                  (conn.channel === 'SHOPEE' || conn.channel === 'TIKTOK_SHOP') &&
+                  !conn.isSandbox &&
+                  conn.status === 'CONNECTED' && (
+                    <button
+                      disabled={busy === `${conn.id}:import-listings`}
+                      onClick={() => triggerChannelAction(conn.id, 'import-listings')}
+                      className="btn-secondary px-2.5 py-1.5 text-xs"
+                    >
+                      <PackagePlus className="h-3.5 w-3.5 text-secondary" /> {t('importListings')}
+                    </button>
+                  )}
                 {renderAutoPushStock(conn)}
               </div>
             )}

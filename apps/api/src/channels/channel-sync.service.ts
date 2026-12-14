@@ -160,7 +160,8 @@ export function listingImportRefusal(conn: {
   isSandbox: boolean;
   status: ConnectionStatus;
 }): string | null {
-  if (conn.channel !== SalesChannel.SHOPEE || conn.isSandbox) return 'Import listings needs a live Shopee shop';
+  const importable = conn.channel === SalesChannel.SHOPEE || conn.channel === SalesChannel.TIKTOK_SHOP;
+  if (!importable || conn.isSandbox) return 'Import listings needs a live Shopee or TikTok shop';
   if (conn.status === ConnectionStatus.EXPIRED) return 'Shop authorization expired. Reconnect the shop.';
   if (conn.status !== ConnectionStatus.CONNECTED) return 'Shop is disconnected.';
   return null;

@@ -1,10 +1,10 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { UnrecoverableError } from 'bullmq';
-import { StockMovementType, SyncJobStatus } from '@oms/database';
+import { SalesChannel, StockMovementType, SyncJobStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { CryptoService } from './crypto.service';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
-import { ShopeeListing } from './adapters/shopee-listings';
+import { TikTokShopAdapter } from './adapters/tiktok.adapter';
 import {
   capList,
   listingImportRefusal,
@@ -14,6 +14,50 @@ import {
 } from './channel-sync.service';
 
 export const IMPORTED_STOCK_NOTE = 'Imported from Shopee';
+export const TIKTOK_IMPORTED_STOCK_NOTE = 'Imported from TikTok Shop';
+
+interface ImportedListing {
+  externalItemId: string;
+  externalModelId?: string;
+  sellerSku: string;
+  itemName: string;
+  modelName: string;
+  price: number;
+  stock: number;
+  weightGrams?: number;
+}
+
+interface ChannelTexts {
+  stockNote: string;
+  productName: (itemId: string) => string;
+  itemLabel: string;
+  modelLabel: string;
+  sharedSku: (sku: string) => string;
+  advice: string;
+}
+
+const SHOPEE_TEXTS: ChannelTexts = {
+  stockNote: IMPORTED_STOCK_NOTE,
+  productName: (itemId) => `Shopee item ${itemId}`,
+  itemLabel: 'item',
+  modelLabel: 'model',
+  sharedSku: (sku) => `SKU ${sku} on several Shopee models`,
+  advice: 'Set a seller SKU on Shopee and import again, or map them by hand.',
+};
+
+const TIKTOK_TEXTS: ChannelTexts = {
+  stockNote: TIKTOK_IMPORTED_STOCK_NOTE,
+  productName: (itemId) => `TikTok product ${itemId}`,
+  itemLabel: 'product',
+  modelLabel: 'SKU',
+  sharedSku: (sku) => `SKU ${sku} on several TikTok Shop SKUs`,
+  advice: 'Set a seller SKU on TikTok Shop and import again, or map them by hand.',
+};
+
+const CHANNEL_TEXTS: Partial<Record<SalesChannel, ChannelTexts>> = {
+  [SalesChannel.SHOPEE]: SHOPEE_TEXTS,
+  [SalesChannel.TIKTOK_SHOP]: TIKTOK_TEXTS,
+};
 
 interface NeedsMapping {
   externalItemId: string;
@@ -23,16 +67,19 @@ interface NeedsMapping {
 }
 
 type Plan =
-  | { kind: 'refresh'; row: ShopeeListing; listingId: string; product: { id: string; organizationId: string } }
-  | { kind: 'map'; row: ShopeeListing; variantId: string; product: { id: string; organizationId: string } }
-  | { kind: 'create'; row: ShopeeListing };
+  | { kind: 'refresh'; row: ImportedListing; listingId: string; product: { id: string; organizationId: string } }
+  | { kind: 'map'; row: ImportedListing; variantId: string; product: { id: string; organizationId: string } }
+  | { kind: 'create'; row: ImportedListing };
 
-function listingName(row: ShopeeListing): string {
+function listingName(row: ImportedListing): string {
   return [row.itemName, row.modelName].filter((part) => part !== '').join(' / ');
 }
 
-function mappingLabel(entry: NeedsMapping): string {
-  const ids = [`item ${entry.externalItemId}`, entry.externalModelId ? `model ${entry.externalModelId}` : '']
+function mappingLabel(entry: NeedsMapping, texts: ChannelTexts): string {
+  const ids = [
+    `${texts.itemLabel} ${entry.externalItemId}`,
+    entry.externalModelId ? `${texts.modelLabel} ${entry.externalModelId}` : '',
+  ]
     .filter((part) => part !== '')
     .join(', ');
   return `${entry.name ? `${entry.name} ` : ''}(${ids}): ${entry.reason}`;
@@ -46,6 +93,7 @@ export class ListingImportService {
     private readonly prisma: PrismaService,
     private readonly crypto: CryptoService,
     private readonly shopeeAdapter: ShopeeAdapter,
+    private readonly tiktokAdapter: TikTokShopAdapter,
   ) {}
 
   async importListings(logId: string, organizationId: string, channelConnectionId: string): Promise<void> {
@@ -73,7 +121,11 @@ export class ListingImportService {
       if (!warehouse) throw new UnrecoverableError('Organization has no warehouse');
 
       const accessToken = conn.accessTokenEnc ? this.crypto.decrypt(conn.accessTokenEnc) : '';
-      const listings = await this.shopeeAdapter.fetchListings(accessToken, conn.shopId);
+      const texts = CHANNEL_TEXTS[conn.channel] ?? SHOPEE_TEXTS;
+      const listings: ImportedListing[] =
+        conn.channel === SalesChannel.TIKTOK_SHOP
+          ? await this.tiktokAdapter.fetchListings(accessToken, conn.shopId)
+          : await this.shopeeAdapter.fetchListings(accessToken, conn.shopId);
 
       const skuCount = new Map<string, number>();
       for (const row of listings) {
@@ -81,7 +133,7 @@ export class ListingImportService {
         if (key) skuCount.set(key, (skuCount.get(key) ?? 0) + 1);
       }
 
-      const byItem = new Map<string, ShopeeListing[]>();
+      const byItem = new Map<string, ImportedListing[]>();
       for (const row of listings) {
         const rows = byItem.get(row.externalItemId) ?? [];
         rows.push(row);
@@ -89,7 +141,7 @@ export class ListingImportService {
       }
 
       const needsMapping: NeedsMapping[] = [];
-      const manual = (row: ShopeeListing, reason: string) =>
+      const manual = (row: ImportedListing, reason: string) =>
         needsMapping.push({
           externalItemId: row.externalItemId,
           externalModelId: row.externalModelId ?? null,
@@ -110,7 +162,7 @@ export class ListingImportService {
             continue;
           }
           if ((skuCount.get(sku.toUpperCase()) ?? 0) > 1) {
-            manual(row, `SKU ${sku} on several Shopee models`);
+            manual(row, texts.sharedSku(sku));
             continue;
           }
           const listing = await this.prisma.channelListing.findFirst({
@@ -167,7 +219,7 @@ export class ListingImportService {
             } else {
               if (!productId) {
                 const product = await tx.product.create({
-                  data: { organizationId, name: row.itemName || `Shopee item ${itemId}` },
+                  data: { organizationId, name: row.itemName || texts.productName(itemId) },
                 });
                 productId = product.id;
                 newProduct = true;
@@ -195,7 +247,7 @@ export class ListingImportService {
                     variantId,
                     type: StockMovementType.ADJUSTMENT,
                     quantity: onHand,
-                    note: IMPORTED_STOCK_NOTE,
+                    note: texts.stockNote,
                   },
                 });
               }
@@ -219,8 +271,8 @@ export class ListingImportService {
       const summary =
         needsMapping.length === 0
           ? counts
-          : `${counts}. Need manual mapping: ${capList(needsMapping.map(mappingLabel))}. ` +
-            'Set a seller SKU on Shopee and import again, or map them by hand.';
+          : `${counts}. Need manual mapping: ${capList(needsMapping.map((entry) => mappingLabel(entry, texts)))}. ` +
+            texts.advice;
       this.logger.log(`Listing import ${logId}: ${counts}`);
       await this.prisma.syncJobLog.update({
         where: { id: logId },

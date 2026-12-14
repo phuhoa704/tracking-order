@@ -10,6 +10,7 @@ import {
 } from './channel-adapter.interface';
 import { TikTokApiError, TikTokShopClient } from './tiktok-client';
 import { fetchTikTokOrders } from './tiktok-orders';
+import { TikTokListing, fetchTikTokListings } from './tiktok-listings';
 import { oneLine } from './shopee-values';
 
 // Vietnam's country code: https://partner.tiktokshop.com/docv2/page/678e3a47bae28f030a8c7523
@@ -171,7 +172,16 @@ export class TikTokShopAdapter implements IChannelAdapter {
     return orders;
   }
 
-  // Order endpoints need the shop's cipher (shop_cipher), answered only by Get Authorized Shops:
+  async fetchListings(accessToken: string, shopId: string): Promise<TikTokListing[]> {
+    if (!this.client.isConfigured) throw new Error('TikTok Shop credentials are not configured');
+    if (!accessToken) throw new Error('TikTok shop has no access token');
+    const cipher = await this.shopCipher(accessToken, shopId);
+    const listings = await fetchTikTokListings(this.client, accessToken, cipher);
+    this.logger.log(`Fetched ${listings.length} TikTok Shop listings for shop ${oneLine(shopId)}`);
+    return listings;
+  }
+
+  // Order and product endpoints need the shop's cipher (shop_cipher), answered only by Get Authorized Shops:
   // https://partner.tiktokshop.com/docv2/page/650aa8094a0bb702c06df242
   private async shopCipher(accessToken: string, shopId: string): Promise<string> {
     const shop = (await this.getAuthorizedShops(accessToken)).find((entry) => entry.id === shopId);
