@@ -20,6 +20,13 @@ const BROADCAST_WARNING = 'Stock broadcast could not be queued';
 const SCHEDULE_WARNING = 'Automatic stock push could not be scheduled';
 const SHOP_FILTER_KEYS = ['organizationId', 'channel', 'isSandbox', 'status', 'autoPushStock'];
 
+function filterHolds(value: unknown, filter: unknown): boolean {
+  if (filter !== null && typeof filter === 'object' && Array.isArray((filter as Row).in)) {
+    return (filter as Row).in.includes(value);
+  }
+  return value === filter;
+}
+
 const user: AuthUser = { userId: 'u-1', email: 'owner@example.com', organizationId: ORG, role: 'OWNER' };
 
 function setup() {
@@ -98,7 +105,7 @@ function setup() {
       findMany: jest.fn(async ({ where }: Row) => {
         const some = where.listings.some;
         return db.connections
-          .filter((c) => SHOP_FILTER_KEYS.every((k) => c[k] === where[k]))
+          .filter((c) => SHOP_FILTER_KEYS.every((k) => filterHolds(c[k], where[k])))
           .filter((c) =>
             db.listings.some(
               (l) =>
@@ -201,6 +208,27 @@ describe('automatic stock push after a stock adjustment', () => {
     ]);
     expect(t.db.movements).toEqual([
       expect.objectContaining({ variantId: 'v-1', type: StockMovementType.ADJUSTMENT, quantity: 3 }),
+    ]);
+    expect(loggerOutput).toEqual([]);
+  });
+
+  it('also schedules the push of a live TikTok shop with the switch on that lists the adjusted variant', async () => {
+    const t = setup();
+    t.db.connections.push({
+      id: 'tiktok-live',
+      organizationId: ORG,
+      channel: SalesChannel.TIKTOK_SHOP,
+      isSandbox: false,
+      status: ConnectionStatus.CONNECTED,
+      autoPushStock: true,
+    });
+    t.db.listings.push({ channelConnectionId: 'tiktok-live', variantId: 'v-1' });
+
+    await t.controller.adjustStock(user, 'v-1', { delta: 3 });
+
+    expect(t.queue.add.mock.calls.filter(([name]) => name === AUTO_PUSH_INVENTORY_JOB)).toEqual([
+      [AUTO_PUSH_INVENTORY_JOB, { organizationId: ORG, channelConnectionId: 'shop-live' }, expect.any(Object)],
+      [AUTO_PUSH_INVENTORY_JOB, { organizationId: ORG, channelConnectionId: 'tiktok-live' }, expect.any(Object)],
     ]);
     expect(loggerOutput).toEqual([]);
   });

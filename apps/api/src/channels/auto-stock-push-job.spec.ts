@@ -25,6 +25,14 @@ const OTHER_ORG = 'org-b';
 const REDIS_URL = 'redis://user:pw@10.0.0.5:6379';
 const SCHEDULE_WARNING = 'Automatic stock push could not be scheduled';
 const SHOP_FILTER_KEYS = ['organizationId', 'channel', 'isSandbox', 'status', 'autoPushStock'];
+const AUTO_PUSH_SHOP_CHANNELS = { in: [SalesChannel.SHOPEE, SalesChannel.TIKTOK_SHOP] };
+
+function filterHolds(value: unknown, filter: unknown): boolean {
+  if (filter !== null && typeof filter === 'object' && Array.isArray((filter as Row).in)) {
+    return (filter as Row).in.includes(value);
+  }
+  return value === filter;
+}
 
 function jobOptions(id: string) {
   return {
@@ -50,7 +58,7 @@ function shop(id: string, overrides: Row = {}): Row {
   };
 }
 
-function setup(options: { configured?: boolean } = {}) {
+function setup(options: { configured?: boolean; tiktokConfigured?: boolean } = {}) {
   const db = {
     connections: [shop('conn-x')] as Row[],
     variants: [
@@ -84,7 +92,7 @@ function setup(options: { configured?: boolean } = {}) {
       findMany: jest.fn(async ({ where }: Row) => {
         const some = where.listings.some;
         return db.connections
-          .filter((c) => SHOP_FILTER_KEYS.every((k) => c[k] === where[k]))
+          .filter((c) => SHOP_FILTER_KEYS.every((k) => filterHolds(c[k], where[k])))
           .filter((c) =>
             db.listings.some(
               (l) =>
@@ -124,11 +132,15 @@ function setup(options: { configured?: boolean } = {}) {
     client: { isConfigured: options.configured ?? true },
     pushInventory: jest.fn(async () => ({ failed: [] as Row[] })),
   };
+  const tiktok = {
+    client: { isConfigured: options.tiktokConfigured ?? true },
+    pushInventory: jest.fn(async () => ({ failed: [] as Row[] })),
+  };
   const service = new ChannelSyncService(
     prisma as unknown as PrismaService,
     crypto as unknown as CryptoService,
     shopee as unknown as ShopeeAdapter,
-    {} as TikTokShopAdapter,
+    tiktok as unknown as TikTokShopAdapter,
     {} as LazadaAdapter,
     queue as unknown as Queue,
   );
@@ -148,7 +160,7 @@ function setup(options: { configured?: boolean } = {}) {
   };
   const addLevel = (variantId: string, warehouseId: string, onHand: number, reserved: number) =>
     db.levels.push({ variantId, warehouseId, onHand, reserved });
-  return { db, prisma, queue, crypto, shopee, service, addListing, addLevel };
+  return { db, prisma, queue, crypto, shopee, tiktok, service, addListing, addLevel };
 }
 
 let warn: jest.SpyInstance;
@@ -166,7 +178,7 @@ afterEach(() => {
 });
 
 describe('scheduling an automatic stock push', () => {
-  it('adds one coalescing job per live connected Shopee shop with the switch on that lists a changed variant', async () => {
+  it('adds one coalescing job per live connected Shopee or TikTok shop with the switch on that lists a changed variant', async () => {
     const t = setup();
     t.db.connections = [
       shop('s-2'),
@@ -174,12 +186,30 @@ describe('scheduling an automatic stock push', () => {
       shop('off', { autoPushStock: false }),
       shop('sandbox', { isSandbox: true }),
       shop('tiktok', { channel: SalesChannel.TIKTOK_SHOP }),
+      shop('tiktok-sandbox', { channel: SalesChannel.TIKTOK_SHOP, isSandbox: true }),
+      shop('tiktok-expired', { channel: SalesChannel.TIKTOK_SHOP, status: ConnectionStatus.EXPIRED }),
+      shop('tiktok-off', { channel: SalesChannel.TIKTOK_SHOP, autoPushStock: false }),
+      shop('lazada', { channel: SalesChannel.LAZADA }),
       shop('expired', { status: ConnectionStatus.EXPIRED }),
       shop('disconnected', { status: ConnectionStatus.DISCONNECTED }),
       shop('unlisted'),
       shop('foreign', { organizationId: OTHER_ORG }),
+      shop('foreign-tiktok', { organizationId: OTHER_ORG, channel: SalesChannel.TIKTOK_SHOP }),
     ];
-    for (const id of ['s-1', 'off', 'sandbox', 'tiktok', 'expired', 'disconnected', 'foreign']) {
+    for (const id of [
+      's-1',
+      'off',
+      'sandbox',
+      'tiktok',
+      'tiktok-sandbox',
+      'tiktok-expired',
+      'tiktok-off',
+      'lazada',
+      'expired',
+      'disconnected',
+      'foreign',
+      'foreign-tiktok',
+    ]) {
       t.addListing(`l-${id}`, 'v-1', null, id);
     }
     t.addListing('l-s-2', 'v-2', null, 's-2');
@@ -191,7 +221,7 @@ describe('scheduling an automatic stock push', () => {
     expect(t.prisma.channelConnection.findMany).toHaveBeenCalledWith({
       where: {
         organizationId: ORG,
-        channel: SalesChannel.SHOPEE,
+        channel: AUTO_PUSH_SHOP_CHANNELS,
         isSandbox: false,
         status: ConnectionStatus.CONNECTED,
         autoPushStock: true,
@@ -203,6 +233,7 @@ describe('scheduling an automatic stock push', () => {
     expect(t.queue.add.mock.calls).toEqual([
       [AUTO_PUSH_INVENTORY_JOB, { organizationId: ORG, channelConnectionId: 's-1' }, jobOptions('s-1')],
       [AUTO_PUSH_INVENTORY_JOB, { organizationId: ORG, channelConnectionId: 's-2' }, jobOptions('s-2')],
+      [AUTO_PUSH_INVENTORY_JOB, { organizationId: ORG, channelConnectionId: 'tiktok' }, jobOptions('tiktok')],
     ]);
     expect(autoPushInventoryDeduplicationId('s-1')).toBe('auto-push-inventory-s-1');
     expect(t.prisma.syncJobLog.create).not.toHaveBeenCalled();
@@ -331,23 +362,34 @@ describe('running an automatic stock push', () => {
     changed(t);
     Object.assign(t.db.connections[0], values);
   };
-  it.each<[string, (t: ReturnType<typeof setup>) => void, boolean?]>([
+  const tiktokWith = (values: Row) => connWith({ channel: SalesChannel.TIKTOK_SHOP, ...values });
+  it.each<[string, (t: ReturnType<typeof setup>) => void, Row?]>([
     ['every listing is unchanged', (t) => { t.addListing('L1', 'v-1', 2); t.addLevel('v-1', 'wh-1', 2, 0); }],
     ['the shop has no listing', () => undefined],
     ['the switch is off', connWith({ autoPushStock: false })],
     ['the shop is sandbox', connWith({ isSandbox: true })],
-    ['the shop is TikTok Shop', connWith({ channel: SalesChannel.TIKTOK_SHOP })],
     ['the shop is Lazada', connWith({ channel: SalesChannel.LAZADA })],
     ['the shop is EXPIRED', connWith({ status: ConnectionStatus.EXPIRED })],
     ['the shop is DISCONNECTED', connWith({ status: ConnectionStatus.DISCONNECTED })],
     ['the connection belongs to another organization', connWith({ organizationId: OTHER_ORG })],
     ['the connection is gone', (t) => { changed(t); t.db.connections = []; }],
-    ['Shopee credentials are not configured', changed, false],
-  ])('sends and writes nothing when %s', async (_label, arrange, configured = true) => {
-    const t = setup({ configured });
+    ['Shopee credentials are not configured', changed, { configured: false }],
+    ['Shopee credentials are not configured while TikTok is', changed, { configured: false, tiktokConfigured: true }],
+    ['the TikTok shop is sandbox', tiktokWith({ isSandbox: true })],
+    ['the TikTok shop is EXPIRED', tiktokWith({ status: ConnectionStatus.EXPIRED })],
+    ['the TikTok shop is DISCONNECTED', tiktokWith({ status: ConnectionStatus.DISCONNECTED })],
+    ['the TikTok shop switch is off', tiktokWith({ autoPushStock: false })],
+    [
+      'TikTok credentials are not configured while Shopee is',
+      tiktokWith({}),
+      { configured: true, tiktokConfigured: false },
+    ],
+  ])('sends and writes nothing when %s', async (_label, arrange, options = {}) => {
+    const t = setup(options);
     arrange(t);
     await expect(t.service.executeAutomaticStockPush(ORG, 'conn-x')).resolves.toBeUndefined();
     expect(t.shopee.pushInventory).not.toHaveBeenCalled();
+    expect(t.tiktok.pushInventory).not.toHaveBeenCalled();
     expect(t.crypto.decrypt).not.toHaveBeenCalled();
     expect(t.prisma.syncJobLog.create).not.toHaveBeenCalled();
     expect(t.prisma.channelListing.update).not.toHaveBeenCalled();
@@ -389,6 +431,97 @@ describe('running an automatic stock push', () => {
     expect(error.mock.calls).toEqual([[`Automatic stock push of connection conn-x failed: ${text}`]]);
     const rejection = (await outcome.catch((e) => e)).message;
     expect(JSON.stringify([error.mock.calls, t.db.logs, rejection])).not.toContain('0901234567');
+  });
+
+  it('pushes only the changed listings of a live TikTok shop through the TikTok adapter', async () => {
+    const t = setup();
+    Object.assign(t.db.connections[0], { channel: SalesChannel.TIKTOK_SHOP });
+    const l1 = t.addListing('L1', 'v-1', null);
+    const l2 = t.addListing('L2', 'v-2', 4);
+    const l3 = t.addListing('L3', 'v-1', 99);
+    t.addLevel('v-1', 'wh-1', 5, 1);
+    t.addLevel('v-2', 'wh-1', 6, 2);
+
+    await t.service.executeAutomaticStockPush(ORG, 'conn-x');
+
+    expect(t.shopee.pushInventory).not.toHaveBeenCalled();
+    expect(t.tiktok.pushInventory).toHaveBeenCalledTimes(1);
+    const [token, shopId, items, sandbox] = t.tiktok.pushInventory.mock.calls[0] as unknown as [
+      string,
+      string,
+      Row[],
+      boolean,
+    ];
+    expect([token, shopId, sandbox]).toEqual(['access-token', 'shop-conn-x', false]);
+    expect(t.crypto.decrypt).toHaveBeenCalledWith('enc-live');
+    expect(items.map((i) => [i.externalSku, i.availableStock])).toEqual([['SKU-L1', 4], ['SKU-L3', 4]]);
+    expect([l1.lastPushedStock, l3.lastPushedStock, l2.lastPushedStock]).toEqual([4, 4, 4]);
+    expect(l1.lastPushedAt).toBeInstanceOf(Date);
+    expect(l3.lastPushedAt).toBeInstanceOf(Date);
+    expect(l2.lastPushedAt).toBeNull();
+    expect(t.db.logs).toHaveLength(1);
+    expect(t.db.logs[0]).toMatchObject({
+      organizationId: ORG,
+      channelConnectionId: 'conn-x',
+      jobType: 'PUSH_INVENTORY',
+      payload: { automatic: true },
+      status: SyncJobStatus.COMPLETED,
+      summary: 'Automatic push: pushed stock for 2 mapped listing(s)',
+    });
+  });
+
+  it('keeps a listing TikTok refuses and ends the log FAILED naming TikTok Shop', async () => {
+    const t = setup();
+    Object.assign(t.db.connections[0], { channel: SalesChannel.TIKTOK_SHOP });
+    const l1 = t.addListing('1', 'v-1', null);
+    const l2 = t.addListing('2', 'v-2', 1);
+    t.addLevel('v-2', 'wh-1', 5, 0);
+    t.tiktok.pushInventory.mockResolvedValueOnce({ failed: [{ externalSku: 'SKU-2', reason: 'sku not found' }] });
+
+    await t.service.executeAutomaticStockPush(ORG, 'conn-x');
+
+    expect(t.shopee.pushInventory).not.toHaveBeenCalled();
+    expect([l1.lastPushedStock, l2.lastPushedStock]).toEqual([0, 1]);
+    expect(t.db.logs[0]).toMatchObject({
+      payload: { automatic: true },
+      status: SyncJobStatus.FAILED,
+      summary: 'Automatic push: pushed stock for 1 of 2 mapped listing(s)',
+      errorMessage: 'TikTok Shop did not take stock for 1 listing(s): SKU-2 (sku not found)',
+    });
+  });
+
+  it('ends the log FAILED and rejects without a retry when the TikTok push throws', async () => {
+    const t = setup();
+    Object.assign(t.db.connections[0], { channel: SalesChannel.TIKTOK_SHOP });
+    const l1 = t.addListing('1', 'v-1', null);
+    t.tiktok.pushInventory.mockRejectedValueOnce(new Error('TikTok Update Inventory failed'));
+
+    const outcome = t.service.executeAutomaticStockPush(ORG, 'conn-x');
+
+    await expect(outcome).rejects.toThrow(new Error('TikTok Update Inventory failed'));
+    expect(t.tiktok.pushInventory).toHaveBeenCalledTimes(1);
+    expect(l1.lastPushedStock).toBeNull();
+    expect(t.db.logs).toHaveLength(1);
+    expect(t.db.logs[0]).toMatchObject({ status: SyncJobStatus.FAILED, errorMessage: 'TikTok Update Inventory failed' });
+    expect(t.db.logs[0].finishedAt).toBeInstanceOf(Date);
+  });
+
+  it('pushes a live Shopee shop with an empty TikTok adapter', async () => {
+    const t = setup();
+    const service = new ChannelSyncService(
+      t.prisma as unknown as PrismaService,
+      t.crypto as unknown as CryptoService,
+      t.shopee as unknown as ShopeeAdapter,
+      {} as TikTokShopAdapter,
+      {} as LazadaAdapter,
+      t.queue as unknown as Queue,
+    );
+    t.addListing('L1', 'v-1', null);
+
+    await service.executeAutomaticStockPush(ORG, 'conn-x');
+
+    expect(t.shopee.pushInventory).toHaveBeenCalledTimes(1);
+    expect(t.db.logs[0]).toMatchObject({ status: SyncJobStatus.COMPLETED });
   });
 
   it('writes no log and rejects with the safe text when the connection read fails', async () => {

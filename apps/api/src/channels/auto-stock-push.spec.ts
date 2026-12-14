@@ -15,7 +15,8 @@ const ORG = 'org-a';
 const OTHER_ORG = 'org-b';
 const FORBIDDEN_MESSAGE = 'Your role may not perform this action';
 const NOT_FOUND_MESSAGE = 'Channel connection not found';
-const LIVE_SHOPEE_ONLY_MESSAGE = 'Auto push stock needs a live Shopee shop';
+const LIVE_SHOP_ONLY_MESSAGE = 'Auto push stock needs a live Shopee or TikTok shop';
+const AUTO_PUSH_WRITE_CHANNELS = { in: [SalesChannel.SHOPEE, SalesChannel.TIKTOK_SHOP] };
 const TOKEN_KEYS = ['accessTokenEnc', 'refreshTokenEnc'];
 
 const MEMBERS: Record<string, Role> = {
@@ -55,6 +56,9 @@ function seedConnections(): Row[] {
     connection('live-shopee'),
     connection('sandbox-shopee', { isSandbox: true }),
     connection('tiktok', { channel: SalesChannel.TIKTOK_SHOP }),
+    connection('sandbox-tiktok', { channel: SalesChannel.TIKTOK_SHOP, isSandbox: true }),
+    connection('expired-tiktok', { channel: SalesChannel.TIKTOK_SHOP, status: ConnectionStatus.EXPIRED }),
+    connection('disconnected-tiktok', { channel: SalesChannel.TIKTOK_SHOP, status: ConnectionStatus.DISCONNECTED }),
     connection('lazada', { channel: SalesChannel.LAZADA }),
     connection('expired-shopee', { status: ConnectionStatus.EXPIRED }),
     connection('disconnected-shopee', { status: ConnectionStatus.DISCONNECTED }),
@@ -77,7 +81,9 @@ function project(row: Row, select?: Row): Row {
 function matches(row: Row, where: Row = {}): boolean {
   if (where.id !== undefined && row.id !== where.id) return false;
   if (typeof where.organizationId === 'string' && row.organizationId !== where.organizationId) return false;
-  if (where.channel !== undefined && row.channel !== where.channel) return false;
+  if (Array.isArray(where.channel?.in)) {
+    if (!where.channel.in.includes(row.channel)) return false;
+  } else if (where.channel !== undefined && row.channel !== where.channel) return false;
   if (where.isSandbox !== undefined && row.isSandbox !== where.isSandbox) return false;
   return true;
 }
@@ -222,14 +228,47 @@ describe('PATCH /channels/:id/auto-push-stock', () => {
     expectNoTokenKeys(body);
     expect(prisma.channelConnection.updateMany).toHaveBeenCalledTimes(1);
     expect(prisma.channelConnection.updateMany).toHaveBeenCalledWith({
-      where: { id: 'live-shopee', organizationId: ORG, channel: SalesChannel.SHOPEE, isSandbox: false },
+      where: { id: 'live-shopee', organizationId: ORG, channel: AUTO_PUSH_WRITE_CHANNELS, isSandbox: false },
       data: { autoPushStock: true },
     });
     expect(prisma.channelConnection.upsert).not.toHaveBeenCalled();
     expect(rowOf('live-shopee').autoPushStock).toBe(true);
   });
 
-  it.each(['live-shopee', 'sandbox-shopee', 'tiktok', 'lazada', 'expired-shopee', 'disconnected-shopee'])(
+  it.each(MANAGERS)('%s turns the switch on for a live TikTok shop with one organization-filtered write', async (user) => {
+    const res = await setSwitch(user, 'tiktok', { enabled: true });
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toMatchObject({
+      id: 'tiktok',
+      channel: SalesChannel.TIKTOK_SHOP,
+      shopId: 'shop-tiktok',
+      shopName: 'Shop tiktok',
+      status: ConnectionStatus.CONNECTED,
+      isSandbox: false,
+      autoPushStock: true,
+    });
+    expect(Object.keys(body).sort()).toEqual(Object.keys(CONNECTION_PUBLIC_SELECT).sort());
+    expectNoTokenKeys(body);
+    expect(prisma.channelConnection.updateMany).toHaveBeenCalledTimes(1);
+    expect(prisma.channelConnection.updateMany).toHaveBeenCalledWith({
+      where: { id: 'tiktok', organizationId: ORG, channel: AUTO_PUSH_WRITE_CHANNELS, isSandbox: false },
+      data: { autoPushStock: true },
+    });
+    expect(rowOf('tiktok').autoPushStock).toBe(true);
+  });
+
+  it.each([
+    'live-shopee',
+    'sandbox-shopee',
+    'tiktok',
+    'sandbox-tiktok',
+    'expired-tiktok',
+    'lazada',
+    'expired-shopee',
+    'disconnected-shopee',
+  ])(
     'turns the switch off for the %s connection, again when sent twice',
     async (id) => {
       rowOf(id).autoPushStock = true;
@@ -259,20 +298,20 @@ describe('PATCH /channels/:id/auto-push-stock', () => {
     expect(await res.json()).toMatchObject({ autoPushStock: true });
   });
 
-  it.each(['sandbox-shopee', 'tiktok', 'lazada'])(
+  it.each(['sandbox-shopee', 'sandbox-tiktok', 'lazada'])(
     'refuses to turn the switch on for the %s connection and writes nothing',
     async (id) => {
       const res = await setSwitch('owner', id, { enabled: true });
 
       expect(res.status).toBe(400);
-      expect((await res.json()).message).toBe(LIVE_SHOPEE_ONLY_MESSAGE);
+      expect((await res.json()).message).toBe(LIVE_SHOP_ONLY_MESSAGE);
       expect(prisma.channelConnection.updateMany).not.toHaveBeenCalled();
       expect(rowOf(id).autoPushStock).toBe(false);
     },
   );
 
-  it.each(['expired-shopee', 'disconnected-shopee'])(
-    'turns the switch on for the %s live Shopee connection whatever its status',
+  it.each(['expired-shopee', 'disconnected-shopee', 'expired-tiktok', 'disconnected-tiktok'])(
+    'turns the switch on for the %s live connection whatever its status',
     async (id) => {
       const res = await setSwitch('manager', id, { enabled: true });
 
@@ -295,6 +334,19 @@ describe('PATCH /channels/:id/auto-push-stock', () => {
     expect(prisma.channelConnection.updateMany).not.toHaveBeenCalled();
     expect(rowOf('live-shopee').autoPushStock).toBe(false);
     expect(rowOf('foreign-shopee').autoPushStock).toBe(false);
+  });
+
+  it.each(STAFF)('refuses %s with 403 for a live TikTok shop and reads or writes nothing', async (user) => {
+    for (const body of [{ enabled: true }, { enabled: false }]) {
+      const res = await setSwitch(user, 'tiktok', body);
+      expect(res.status).toBe(403);
+      expect((await res.json()).message).toBe(FORBIDDEN_MESSAGE);
+    }
+
+    expect(prisma.channelConnection.findFirst).not.toHaveBeenCalled();
+    expect(prisma.channelConnection.updateMany).not.toHaveBeenCalled();
+    expect(rowOf('tiktok').autoPushStock).toBe(false);
+    expect(scheduleShopAutomaticStockPush).not.toHaveBeenCalled();
   });
 
   it('refuses a token claiming OWNER when the membership is Order staff', async () => {
@@ -328,20 +380,26 @@ describe('PATCH /channels/:id/auto-push-stock', () => {
     expect((await res.json()).message).toBe(NOT_FOUND_MESSAGE);
   });
 
-  it('answers 400 live Shopee only and keeps the switch off when the shop is written as sandbox between the check and the write', async () => {
-    prisma.channelConnection.findFirst.mockImplementationOnce(async () => {
-      rowOf('live-shopee').isSandbox = true;
-      return { id: 'live-shopee', channel: SalesChannel.SHOPEE, isSandbox: false };
-    });
+  it.each([
+    ['live-shopee', SalesChannel.SHOPEE],
+    ['tiktok', SalesChannel.TIKTOK_SHOP],
+  ])(
+    'answers 400 live shop only and keeps the switch off when %s is written as sandbox between the check and the write',
+    async (id, channel) => {
+      prisma.channelConnection.findFirst.mockImplementationOnce(async () => {
+        rowOf(id).isSandbox = true;
+        return { id, channel, isSandbox: false };
+      });
 
-    const res = await setSwitch('owner', 'live-shopee', { enabled: true });
+      const res = await setSwitch('owner', id, { enabled: true });
 
-    expect(res.status).toBe(400);
-    expect((await res.json()).message).toBe(LIVE_SHOPEE_ONLY_MESSAGE);
-    expect(prisma.channelConnection.updateMany).toHaveBeenCalledTimes(1);
-    expect(rowOf('live-shopee').autoPushStock).toBe(false);
-    expect(scheduleShopAutomaticStockPush).not.toHaveBeenCalled();
-  });
+      expect(res.status).toBe(400);
+      expect((await res.json()).message).toBe(LIVE_SHOP_ONLY_MESSAGE);
+      expect(prisma.channelConnection.updateMany).toHaveBeenCalledTimes(1);
+      expect(rowOf(id).autoPushStock).toBe(false);
+      expect(scheduleShopAutomaticStockPush).not.toHaveBeenCalled();
+    },
+  );
 
   it('answers 400 not found when the shop is deleted between the check and the write', async () => {
     prisma.channelConnection.findFirst.mockImplementationOnce(async () => {
@@ -387,6 +445,9 @@ describe('scheduling when the switch is turned on', () => {
     ['manager', 'live-shopee'],
     ['owner', 'expired-shopee'],
     ['manager', 'disconnected-shopee'],
+    ['owner', 'tiktok'],
+    ['manager', 'tiktok'],
+    ['owner', 'expired-tiktok'],
   ])('%s turning the switch on for %s schedules one automatic push of that shop after the write', async (user, id) => {
     const res = await setSwitch(user, id, { enabled: true });
 
@@ -398,7 +459,7 @@ describe('scheduling when the switch is turned on', () => {
     );
   });
 
-  it.each(['live-shopee', 'expired-shopee', 'sandbox-shopee', 'tiktok'])(
+  it.each(['live-shopee', 'expired-shopee', 'sandbox-shopee', 'tiktok', 'sandbox-tiktok'])(
     'schedules nothing when the switch of %s is turned off',
     async (id) => {
       rowOf(id).autoPushStock = true;
@@ -409,7 +470,7 @@ describe('scheduling when the switch is turned on', () => {
 
   it.each([
     ['a sandbox shop', 'sandbox-shopee', { enabled: true }],
-    ['a TikTok Shop connection', 'tiktok', { enabled: true }],
+    ['a sandbox TikTok shop', 'sandbox-tiktok', { enabled: true }],
     ['a Lazada connection', 'lazada', { enabled: true }],
     ['an unknown id', 'missing', { enabled: true }],
     ["another organization's shop", 'foreign-shopee', { enabled: true }],

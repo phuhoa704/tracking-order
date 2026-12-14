@@ -63,6 +63,7 @@ export function pushInventoryDeduplicationId(channelConnectionId: string): strin
 }
 
 export const AUTO_PUSH_INVENTORY_JOB = 'auto-push-inventory';
+export const AUTO_PUSH_CHANNELS: readonly SalesChannel[] = [SalesChannel.SHOPEE, SalesChannel.TIKTOK_SHOP];
 export const AUTO_PUSH_DELAY_MS = 60_000;
 export const AUTO_PUSH_SCHEDULE_TIME_LIMIT_MS = 2_000;
 export const JOB_QUEUE_UNAVAILABLE = 'Job queue is unavailable. Try again in a minute.';
@@ -436,7 +437,7 @@ export class ChannelSyncService {
       const shops = await this.prisma.channelConnection.findMany({
         where: {
           organizationId,
-          channel: SalesChannel.SHOPEE,
+          channel: { in: [...AUTO_PUSH_CHANNELS] },
           isSandbox: false,
           status: ConnectionStatus.CONNECTED,
           autoPushStock: true,
@@ -740,17 +741,24 @@ export class ChannelSyncService {
     await this.finishPush(logId, tally, false, conn.channel);
   }
 
+  // Without the marketplace's credentials a push only simulates, so listings would be marked pushed with nothing sent.
+  private autoPushConfigured(channel: SalesChannel): boolean {
+    if (channel === SalesChannel.SHOPEE) return this.shopeeAdapter.client.isConfigured;
+    if (channel === SalesChannel.TIKTOK_SHOP) return this.tiktokAdapter.client.isConfigured;
+    return false;
+  }
+
   async executeAutomaticStockPush(organizationId: string, channelConnectionId: string): Promise<void> {
     let logId: string | undefined;
     try {
       const conn = await this.prisma.channelConnection.findFirst({ where: { id: channelConnectionId, organizationId } });
       if (
         !conn ||
+        !AUTO_PUSH_CHANNELS.includes(conn.channel) ||
         !conn.autoPushStock ||
-        conn.channel !== SalesChannel.SHOPEE ||
         conn.isSandbox ||
         conn.status !== ConnectionStatus.CONNECTED ||
-        !this.shopeeAdapter.client.isConfigured
+        !this.autoPushConfigured(conn.channel)
       ) {
         return;
       }
