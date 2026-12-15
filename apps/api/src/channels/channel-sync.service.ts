@@ -33,6 +33,7 @@ import { LazadaAdapter } from './adapters/lazada.adapter';
 
 export const CHANNEL_SYNC_QUEUE = 'channel-sync';
 export const SIMULATED_CONNECTION_KEY = 'simulatedConnectionId';
+const SIMULATED_WEBHOOK_SANDBOX_ONLY = 'Simulated webhooks are only available for sandbox connections';
 export const ORDER_SYNC_MAX_LOOKBACK_MS = 15 * 24 * 60 * 60_000;
 export const ORDER_SYNC_OVERLAP_MS = 10 * 60_000;
 export const ORDER_SYNC_SPREAD_MS = 5 * 60_000;
@@ -913,6 +914,7 @@ export class ChannelSyncService {
 
     try {
       if (event.provider === SalesChannel.TIKTOK_SHOP && (await this.handleLiveTikTokWebhook(event))) return;
+      if (event.provider === SalesChannel.SHOPEE && (await this.handleLiveShopeeWebhook(event))) return;
       const adapter = this.getAdapter(event.provider);
       const normalized = adapter.normalizeWebhookPayload(event.payload);
       if (!normalized) {
@@ -925,11 +927,12 @@ export class ChannelSyncService {
 
       const payload = event.payload as Record<string, unknown> | null;
       const simulatedConnectionId = payload?.[SIMULATED_CONNECTION_KEY];
+      const simulated = typeof simulatedConnectionId === 'string';
       const conn = !event.shopId
         ? null
-        : typeof simulatedConnectionId === 'string'
+        : simulated
           ? await this.prisma.channelConnection.findFirst({
-              where: { id: simulatedConnectionId, channel: event.provider, shopId: event.shopId },
+              where: { id: simulatedConnectionId, channel: event.provider, shopId: event.shopId, isSandbox: true },
             })
           : await this.prisma.channelConnection.findFirst({
               where: { channel: event.provider, shopId: event.shopId },
@@ -937,17 +940,14 @@ export class ChannelSyncService {
             });
 
       if (!conn) {
-        await this.prisma.webhookEvent.update({
-          where: { id: event.id },
-          data: {
-            status: WebhookStatus.IGNORED,
-            errorMessage: event.shopId
-              ? `No connected ${event.provider} shop ${event.shopId}`
-              : 'Webhook has no shop id',
-            processedAt: new Date(),
-            attempts: { increment: 1 },
-          },
-        });
+        await this.ignoreWebhookEvent(
+          event.id,
+          !event.shopId
+            ? 'Webhook has no shop id'
+            : simulated
+              ? SIMULATED_WEBHOOK_SANDBOX_ONLY
+              : `No connected ${event.provider} shop ${event.shopId}`,
+        );
         return;
       }
 
@@ -1038,21 +1038,64 @@ export class ChannelSyncService {
           ? 'Shop is not connected'
           : null;
     if (!change || ignoredReason) {
-      await this.prisma.webhookEvent.update({
-        where: { id: event.id },
-        data: {
-          status: WebhookStatus.IGNORED,
-          errorMessage: ignoredReason,
-          processedAt: new Date(),
-          attempts: { increment: 1 },
-        },
-      });
+      await this.ignoreWebhookEvent(event.id, ignoredReason);
       return true;
     }
 
     await this.enqueueOrderSync(conn.organizationId, conn.id);
+    await this.completeWebhookEvent(
+      event.id,
+      conn,
+      `Webhook ${event.externalEventId}: order ${change.orderId} changed to ${change.orderStatus}; order sync queued`,
+    );
+    return true;
+  }
+
+  // The Shopee push format is unverified, so the payload is not read; the shop's order sync reads the orders from Shopee.
+  private async handleLiveShopeeWebhook(event: {
+    id: string;
+    shopId: string | null;
+    externalEventId: string;
+    payload: Prisma.JsonValue;
+  }): Promise<boolean> {
+    if (!event.shopId) return false;
+    const payload = event.payload as Record<string, unknown> | null;
+    if (typeof payload?.[SIMULATED_CONNECTION_KEY] === 'string') return false;
+    const conn = await this.prisma.channelConnection.findFirst({
+      where: { channel: SalesChannel.SHOPEE, shopId: event.shopId, isSandbox: false },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (!conn) return false;
+
+    const ignoredReason = !this.shopeeAdapter.client.isConfigured
+      ? 'Shopee credentials are not configured'
+      : conn.status !== ConnectionStatus.CONNECTED
+        ? 'Shop is not connected'
+        : null;
+    if (ignoredReason) {
+      await this.ignoreWebhookEvent(event.id, ignoredReason);
+      return true;
+    }
+
+    await this.enqueueOrderSync(conn.organizationId, conn.id);
+    await this.completeWebhookEvent(event.id, conn, `Webhook ${event.externalEventId}: order sync queued`);
+    return true;
+  }
+
+  private async ignoreWebhookEvent(webhookEventId: string, errorMessage: string | null): Promise<void> {
     await this.prisma.webhookEvent.update({
-      where: { id: event.id },
+      where: { id: webhookEventId },
+      data: { status: WebhookStatus.IGNORED, errorMessage, processedAt: new Date(), attempts: { increment: 1 } },
+    });
+  }
+
+  private async completeWebhookEvent(
+    webhookEventId: string,
+    conn: { id: string; organizationId: string },
+    summary: string,
+  ): Promise<void> {
+    await this.prisma.webhookEvent.update({
+      where: { id: webhookEventId },
       data: { status: WebhookStatus.PROCESSED, processedAt: new Date(), attempts: { increment: 1 } },
     });
     await this.prisma.syncJobLog.create({
@@ -1061,12 +1104,11 @@ export class ChannelSyncService {
         channelConnectionId: conn.id,
         jobType: 'PROCESS_WEBHOOK',
         status: SyncJobStatus.COMPLETED,
-        summary: `Webhook ${event.externalEventId}: order ${change.orderId} changed to ${change.orderStatus}; order sync queued`,
+        summary,
         startedAt: new Date(),
         finishedAt: new Date(),
       },
     });
-    return true;
   }
 
   private async ingestNormalizedOrder(

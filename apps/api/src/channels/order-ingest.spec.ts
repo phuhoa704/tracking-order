@@ -281,7 +281,9 @@ function setup(conn: Row = {}) {
     await service.executeOrderSync(log.id, 'conn-1');
     return log as Row;
   };
+  // A live Shopee webhook only queues the shop's order sync; the payload is imported for sandbox shops.
   const webhook = async (order: NormalizedExternalOrder) => {
+    pick(db.connections, { id: 'conn-1' })!.isSandbox = true;
     const event = {
       id: `evt-${db.events.length + 1}`,
       provider: SalesChannel.SHOPEE,
@@ -1352,7 +1354,7 @@ describe('order ingest: automatic stock push', () => {
       ['an event without an order', { shopId: 'shop-1', payload: {} }],
       ['an event without a matching shop', { shopId: 'shop-unknown', payload: { order: extOrder('SN-1', ['SKU-A']) } }],
     ])('makes no call for %s', async (_label, fields) => {
-      const h = harness();
+      const h = harness({ ...TRACKED, isSandbox: true });
       const schedule = spySchedule(h);
       const event = { id: 'evt-x', provider: SalesChannel.SHOPEE, externalEventId: 'E-X', status: WebhookStatus.PENDING, ...fields };
       h.db.events.push(event);
