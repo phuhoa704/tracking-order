@@ -50,6 +50,8 @@ Monorepo built with **Next.js 15** (App Router), **NestJS 11**, **Prisma + Postg
 
 Production deploys must set `NODE_ENV=production` for the API. The API refuses a `JWT_SECRET` shorter than 32 characters, or the `.env.example` value, only when `NODE_ENV` is `production` or Shopee or TikTok Shop credentials are set; without `NODE_ENV=production` a short secret is accepted.
 
+With `NODE_ENV=production`, Shopee, TikTok Shop and Lazada webhooks are refused (401) while that marketplace's secret is unset (`SHOPEE_PARTNER_KEY`; `TIKTOK_APP_KEY` and `TIKTOK_APP_SECRET`; `LAZADA_APP_SECRET`), and a verified webhook of a live Shopee shop only queues that shop's order sync.
+
 ## Carrier webhooks
 
 GHN, GHTK and Viettel Post report tracking events to `POST /api/webhooks/ghn`, `/api/webhooks/ghtk` and `/api/webhooks/vtp`. Every call must carry the secret webhook token of a connection of that same carrier; a call without a valid token answers 401 `Invalid webhook token` and changes nothing. A connection without a webhook URL accepts no call (use Simulate tracking on /fulfillment for demos).

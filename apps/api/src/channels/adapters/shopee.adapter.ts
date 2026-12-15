@@ -23,10 +23,12 @@ export class ShopeeAdapter implements IChannelAdapter {
   private readonly partnerKey: string;
   private readonly redirectUrl: string;
   private readonly pushUrl: string;
+  private readonly production: boolean;
 
   constructor(config: ConfigService) {
     this.client = new ShopeeClient(config);
-    this.partnerKey = config.get<string>('SHOPEE_PARTNER_KEY', '');
+    this.partnerKey = (config.get<string>('SHOPEE_PARTNER_KEY', '') ?? '').trim();
+    this.production = (config.get<string>('NODE_ENV', '') ?? '').trim().toLowerCase() === 'production';
     this.redirectUrl = config.get<string>(
       'SHOPEE_REDIRECT_URL',
       'http://localhost:3000/channels/callback/shopee',
@@ -145,7 +147,8 @@ export class ShopeeAdapter implements IChannelAdapter {
   }
 
   verifyWebhookSignature(rawBody: string, signatureHeader: string | undefined): boolean {
-    if (!this.partnerKey) return true; // Sandbox/local mode accepts unsigned test webhooks
+    // Without the partner key the webhook cannot be verified, so it is accepted only outside production.
+    if (!this.partnerKey) return !this.production;
     if (!signatureHeader || !this.pushUrl) return false;
     const expected = crypto
       .createHmac('sha256', this.partnerKey)
