@@ -107,12 +107,26 @@ export function tiktokUpcomingAuthorizationExpiration(payload: unknown): { expir
   }
   const data = payload.data;
   if (!isRecord(data)) return { expiresAt: null };
-  const raw = data.expiration_time;
-  const seconds =
-    typeof raw === 'number' ? raw : typeof raw === 'string' && /^[0-9]+$/.test(raw) ? Number(raw) : Number.NaN;
-  if (!Number.isSafeInteger(seconds) || seconds <= 0) return { expiresAt: null };
+  const seconds = unixSeconds(data.expiration_time);
+  if (seconds === null) return { expiresAt: null };
   const expiresAt = new Date(seconds * 1000);
   return { expiresAt: Number.isNaN(expiresAt.getTime()) ? null : expiresAt };
+}
+
+// The body's top-level timestamp is "Unix timestamp, in seconds, when the notification was pushed"
+// (https://partner.tiktokshop.com/docv2/page/64f1997e93f5dc028e357341), an integer in the type 6 and type 7 samples
+// (https://partner.tiktokshop.com/docv2/page/65095746defece02be4d749d,
+// https://partner.tiktokshop.com/docv2/page/6509579c0fcef602bf11312c), and "Time when the webhook event was generated"
+// (https://partner.tiktokshop.com/docv2/page/reauthorize-shops). Whether a retry keeps the first value is unverified.
+export function tiktokWebhookTimestamp(payload: unknown): number | null {
+  if (!isRecord(payload)) return null;
+  return unixSeconds(payload.timestamp);
+}
+
+function unixSeconds(raw: unknown): number | null {
+  const seconds =
+    typeof raw === 'number' ? raw : typeof raw === 'string' && /^[0-9]+$/.test(raw) ? Number(raw) : Number.NaN;
+  return Number.isSafeInteger(seconds) && seconds > 0 ? seconds : null;
 }
 
 @Injectable()
