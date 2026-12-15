@@ -34,17 +34,21 @@ interface ChannelTexts {
   itemLabel: string;
   modelLabel: string;
   sharedSku: (sku: string) => string;
-  shownSku: (sku: string) => string;
-  unstorable?: string;
+  unstorable: string;
   advice: string;
 }
 
 // ProductVariant.sellPrice, InventoryLevel.onHand and StockMovement.quantity are PostgreSQL integer columns.
 const MAX_STORABLE_INT = 2_147_483_647;
+const SHOWN_NAME_MAX = 100;
 const SHOWN_SKU_MAX = 64;
 
 function storable(value: number): boolean {
   return Number.isInteger(value) && value >= 0 && value <= MAX_STORABLE_INT;
+}
+
+function shownText(value: string, max: number): string {
+  return Array.from(oneLine(value)).slice(0, max).join('');
 }
 
 const SHOPEE_TEXTS: ChannelTexts = {
@@ -53,7 +57,7 @@ const SHOPEE_TEXTS: ChannelTexts = {
   itemLabel: 'item',
   modelLabel: 'model',
   sharedSku: (sku) => `SKU ${sku} on several Shopee models`,
-  shownSku: (sku) => sku,
+  unstorable: 'Shopee stock or price cannot be stored',
   advice: 'Set a seller SKU on Shopee and import again, or map them by hand.',
 };
 
@@ -63,7 +67,6 @@ const TIKTOK_TEXTS: ChannelTexts = {
   itemLabel: 'product',
   modelLabel: 'SKU',
   sharedSku: (sku) => `SKU ${sku} on several TikTok Shop SKUs`,
-  shownSku: (sku) => Array.from(oneLine(sku)).slice(0, SHOWN_SKU_MAX).join(''),
   unstorable: 'TikTok stock or price cannot be stored',
   advice: 'Set a seller SKU on TikTok Shop and import again, or map them by hand.',
 };
@@ -157,9 +160,9 @@ export class ListingImportService {
       const needsMapping: NeedsMapping[] = [];
       const manual = (row: ImportedListing, reason: string) =>
         needsMapping.push({
-          externalItemId: row.externalItemId,
-          externalModelId: row.externalModelId ?? null,
-          name: listingName(row),
+          externalItemId: shownText(row.externalItemId, SHOWN_SKU_MAX),
+          externalModelId: row.externalModelId == null ? null : shownText(row.externalModelId, SHOWN_SKU_MAX),
+          name: shownText(listingName(row), SHOWN_NAME_MAX),
           reason,
         });
       let productsCreated = 0;
@@ -171,7 +174,7 @@ export class ListingImportService {
         const plans: Plan[] = [];
         for (const row of rows) {
           const sku = row.sellerSku;
-          if (texts.unstorable && (!storable(row.price) || !storable(row.stock))) {
+          if (!storable(row.price) || !storable(row.stock)) {
             manual(row, texts.unstorable);
             continue;
           }
@@ -180,7 +183,7 @@ export class ListingImportService {
             continue;
           }
           if ((skuCount.get(sku.toUpperCase()) ?? 0) > 1) {
-            manual(row, texts.sharedSku(texts.shownSku(sku)));
+            manual(row, texts.sharedSku(shownText(sku, SHOWN_SKU_MAX)));
             continue;
           }
           const listing = await this.prisma.channelListing.findFirst({
@@ -188,7 +191,7 @@ export class ListingImportService {
             include: { variant: { include: { product: true } } },
           });
           if (listing && listing.variant.product.organizationId !== organizationId) {
-            manual(row, `SKU ${texts.shownSku(sku)} mapped to a variant outside this organization`);
+            manual(row, `SKU ${shownText(sku, SHOWN_SKU_MAX)} mapped to a variant outside this organization`);
             continue;
           }
           if (listing) {
@@ -201,7 +204,7 @@ export class ListingImportService {
             take: 2,
           });
           if (variants.length > 1) {
-            manual(row, `SKU ${texts.shownSku(sku)} on several catalog variants`);
+            manual(row, `SKU ${shownText(sku, SHOWN_SKU_MAX)} on several catalog variants`);
             continue;
           }
           if (variants.length === 1) {

@@ -742,11 +742,14 @@ describe('importing TikTok Shop listings', () => {
     );
   });
 
-  it('keeps a Shopee import of the same prices and stock as before', async () => {
+  it('lists a Shopee listing whose price or stock OMS cannot store for manual mapping and still imports its storable sibling', async () => {
     const t = setup();
     seedVariant(t.db, 'v-mapped', 'OLD-SKU');
     seedVariant(t.db, 'v-own', 'BIG-VAR');
     t.db.listings.push({ id: 'l-big', channelConnectionId: 'conn-1', variantId: 'v-mapped', externalSku: 'BIG-LIST', externalItemId: 'manual', externalModelId: null, externalName: null });
+    const listingBefore = { ...t.db.listings[0] };
+    const variantBefore = { ...t.db.variants.find((v) => v.id === 'v-own')! };
+    const before = t.catalogSize();
 
     const log = await t.run([
       listing('2000', '1', 'big-list', { price: 2_147_483_648 }),
@@ -756,20 +759,71 @@ describe('importing TikTok Shop listings', () => {
       listing('2000', '5', 'MAX-OK', { price: 2_147_483_647, stock: 2_147_483_647 }),
     ]);
 
-    expect(log).toMatchObject({
-      status: SyncJobStatus.COMPLETED,
-      summary: 'Created 0 product(s) and 3 variant(s), mapped 1 existing SKU(s), 1 already mapped, 0 need manual mapping',
-    });
-    expect(t.db.listings.find((l) => l.id === 'l-big')).toMatchObject({ externalItemId: '2000', externalModelId: '1' });
-    expect(t.db.listings.find((l) => l.externalSku === 'big-var')).toMatchObject({ variantId: 'v-own' });
-    expect(t.db.variants.slice(2).map((v) => [v.sku, v.sellPrice])).toEqual([
-      ['INF', Infinity],
-      ['NEG', -1],
-      ['MAX-OK', 2_147_483_647],
+    expect(log.status).toBe(SyncJobStatus.COMPLETED);
+    expect(t.catalogSize()).toEqual(before.map((n) => n + 1));
+    expect(t.db.listings[0]).toEqual(listingBefore);
+    expect(t.db.variants.find((v) => v.id === 'v-own')).toEqual(variantBefore);
+    expect(t.db.listings.some((l) => l.variantId === 'v-own')).toBe(false);
+    expect(t.db.levels.find((l) => l.variantId === 'v-own')!.onHand).toBe(9);
+    const created = t.db.variants[t.db.variants.length - 1];
+    expect(created).toMatchObject({ sku: 'MAX-OK', sellPrice: 2_147_483_647 });
+    expect(t.db.products[t.db.products.length - 1]).toMatchObject({ id: created.productId, name: 'Shirt 2000' });
+    expect(t.db.levels[t.db.levels.length - 1]).toMatchObject({ variantId: created.id, onHand: 2_147_483_647 });
+    expect(t.db.movements).toEqual([
+      expect.objectContaining({ variantId: created.id, quantity: 2_147_483_647, note: 'Imported from Shopee' }),
     ]);
+    expect(t.db.listings[t.db.listings.length - 1]).toMatchObject({ variantId: created.id, externalSku: 'MAX-OK' });
+
+    const reason = 'Shopee stock or price cannot be stored';
+    expect(log.summary).toBe(
+      'Created 1 product(s) and 1 variant(s), mapped 0 existing SKU(s), 0 already mapped, 4 need manual mapping. ' +
+        `Need manual mapping: Shirt 2000 / Model 1 (item 2000, model 1): ${reason}, ` +
+        `Shirt 2000 / Model 2 (item 2000, model 2): ${reason}, ` +
+        `Shirt 2000 / Model 3 (item 2000, model 3): ${reason}, ` +
+        `Shirt 2000 / Model 4 (item 2000, model 4): ${reason}. ` +
+        'Set a seller SKU on Shopee and import again, or map them by hand.',
+    );
+    expect(log.payload.needsMapping).toEqual(
+      ['1', '2', '3', '4'].map((model) => ({
+        externalItemId: '2000',
+        externalModelId: model,
+        name: `Shirt 2000 / Model ${model}`,
+        reason,
+      })),
+    );
   });
 
-  it('names a seller SKU in the manual list on one line and cut to 64 characters, keeping Shopee SKUs as they are', async () => {
+  it.each([
+    ['Shopee', {}, 'item', 'model'],
+    ['TikTok', TIKTOK, 'product', 'SKU'],
+  ])('puts each name and id of the %s manual list on one line and cuts names to 100 and ids to 64 characters', async (_channel, conn, itemLabel, modelLabel) => {
+    const t = setup(conn);
+    const itemId = `${'9'.repeat(30)}\n${'8'.repeat(49)}`;
+    const modelId = `${'7'.repeat(40)}\n${'6'.repeat(39)}`;
+    expect([itemId, modelId].map((id) => Array.from(id).length)).toEqual([80, 80]);
+    const modelName = `${'M'.repeat(83)}\u{1F600}${'Z'.repeat(20)}`;
+
+    const log = await t.run([
+      listing(itemId, modelId, '', { itemName: 'Shirt\r\nRed\t\u0007Big', modelName }),
+      listing('300', '5', ''),
+    ]);
+
+    const name = `Shirt Red Big / ${'M'.repeat(83)}\u{1F600}`;
+    expect(Array.from(name)).toHaveLength(100);
+    const shownItem = `${'9'.repeat(30)} ${'8'.repeat(33)}`;
+    const shownModel = `${'7'.repeat(40)} ${'6'.repeat(23)}`;
+    expect(log.payload.needsMapping).toEqual([
+      { externalItemId: shownItem, externalModelId: shownModel, name, reason: 'no seller SKU' },
+      { externalItemId: '300', externalModelId: '5', name: 'Shirt 300 / Model 5', reason: 'no seller SKU' },
+    ]);
+    expect(log.summary).toContain(
+      `Need manual mapping: ${name} (${itemLabel} ${shownItem}, ${modelLabel} ${shownModel}): no seller SKU, ` +
+        `Shirt 300 / Model 5 (${itemLabel} 300, ${modelLabel} 5): no seller SKU. `,
+    );
+    expect(log.summary).not.toMatch(/[\r\n\t\u0007]/);
+  });
+
+  it('names a seller SKU in the manual list on one line and cut to 64 characters', async () => {
     const long = `${'A'.repeat(63)}\u{1F600}${'B'.repeat(16)}`;
     expect(Array.from(long)).toHaveLength(80);
     const t = setup(TIKTOK);
@@ -802,10 +856,30 @@ describe('importing TikTok Shop listings', () => {
     expect(log.summary).not.toMatch(/[\r\n\t\u0007]/);
 
     const shopee = setup();
-    const shopeeLog = await shopee.run([listing('2200', '1', 'SHOP\nTWIN'), listing('2201', undefined, 'shop\ntwin')]);
-    expect(shopeeLog.payload.needsMapping.map((entry: Row) => entry.reason)).toEqual([
-      'SKU SHOP\nTWIN on several Shopee models',
-      'SKU shop\ntwin on several Shopee models',
+    seedVariant(shopee.db, 'v-l1', long);
+    seedVariant(shopee.db, 'v-l2', long.toLowerCase());
+    const fullName = 'Long name '.repeat(12);
+    const keptSku = `KEEP-${'K'.repeat(75)}`;
+    expect([fullName, keptSku].map((value) => Array.from(value).length)).toEqual([120, 80]);
+    const shopeeLog = await shopee.run([
+      listing('2200', '1', 'SHOP\nTWIN'),
+      listing('2201', undefined, 'shop\ntwin'),
+      listing('2202', '2', long),
+      listing('2203', undefined, keptSku, { itemName: fullName }),
+    ]);
+    const shopeeReasons = [
+      'SKU SHOP TWIN on several Shopee models',
+      'SKU shop twin on several Shopee models',
+      `SKU ${shown} on several catalog variants`,
+    ];
+    expect(shopeeLog.payload.needsMapping.map((entry: Row) => entry.reason)).toEqual(shopeeReasons);
+    expect(shopeeLog.summary).toContain(
+      `Need manual mapping: Shirt 2200 / Model 1 (item 2200, model 1): ${shopeeReasons[0]}, ` +
+        `Shirt 2201 (item 2201): ${shopeeReasons[1]}, Shirt 2202 / Model 2 (item 2202, model 2): ${shopeeReasons[2]}. `,
+    );
+    expect(shopeeLog.summary).not.toMatch(/[\r\n\t\u0007]/);
+    expect(shopee.db.listings).toEqual([
+      expect.objectContaining({ externalItemId: '2203', externalSku: keptSku, externalName: fullName }),
     ]);
   });
 
