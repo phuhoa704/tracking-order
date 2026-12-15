@@ -227,6 +227,7 @@ describe('channel endpoints', () => {
           connectionRow({
             syncJobLogs: [refreshLog('2027-01-01T00:00:00.000Z')],
             refreshTokenExpiresAt: new Date('2027-06-01T00:00:00.000Z'),
+            lastAuthorizedAt: new Date('2026-12-01T00:00:00.000Z'),
           }),
           args.select,
         ),
@@ -262,7 +263,7 @@ describe('channel endpoints', () => {
       expect(refreshed.id).toBe('conn-b');
       expect(refreshed.tokenRefreshFailure).toBeNull();
       for (const item of [conn, refreshed]) {
-        for (const key of [...TOKEN_KEYS, 'syncJobLogs', 'payload', 'refreshTokenExpiresAt']) {
+        for (const key of [...TOKEN_KEYS, 'syncJobLogs', 'payload', 'refreshTokenExpiresAt', 'lastAuthorizedAt']) {
           expect(item).not.toHaveProperty(key);
         }
         expect(item.authorizationEndsAt).toBeNull();
@@ -384,6 +385,8 @@ describe('channel endpoints', () => {
       const conn = await res.json();
 
       expect(prisma.channelConnection.upsert.mock.calls[0][0].select).toEqual(CONNECTION_PUBLIC_SELECT);
+      expect(prisma.channelConnection.upsert.mock.calls[0][0].update).not.toHaveProperty('lastAuthorizedAt');
+      expect(prisma.channelConnection.upsert.mock.calls[0][0].create).not.toHaveProperty('lastAuthorizedAt');
       for (const key of [...TOKEN_KEYS, 'organizationId']) expect(conn).not.toHaveProperty(key);
       expect(conn).toMatchObject({
         id: 'conn-new',
@@ -464,6 +467,7 @@ describe('channel endpoints', () => {
             refreshTokenEnc: 'enc:tt_refresh_sandbox',
           });
           expect(part).not.toHaveProperty('refreshTokenExpiresAt');
+          expect(part).not.toHaveProperty('lastAuthorizedAt');
         }
         expect(JSON.stringify(await res.json())).not.toContain('tt_access_sandbox');
       });
