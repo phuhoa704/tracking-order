@@ -95,6 +95,26 @@ export function tiktokSellerDeauthorization(payload: unknown): boolean {
   return payload.type === 6 || payload.type === '6' || payload.event_type === 'SELLER_DEAUTHORIZATION';
 }
 
+// Upcoming authorization expiration is type 7 with data.expiration_time a string in seconds, sent 30 days before the end
+// and then daily (https://partner.tiktokshop.com/docv2/page/6509579c0fcef602bf11312c), or event_type
+// UPCOMING_AUTHORIZATION_EXPIRATION with expiration_time an integer in Unix epoch seconds and data.message not the source
+// of truth (https://partner.tiktokshop.com/docv2/page/reauthorize-shops). Which form a live delivery carries, and whether
+// expiration_time always equals the refresh token expiry, are unverified.
+export function tiktokUpcomingAuthorizationExpiration(payload: unknown): { expiresAt: Date | null } | null {
+  if (!isRecord(payload)) return null;
+  if (payload.type !== 7 && payload.type !== '7' && payload.event_type !== 'UPCOMING_AUTHORIZATION_EXPIRATION') {
+    return null;
+  }
+  const data = payload.data;
+  if (!isRecord(data)) return { expiresAt: null };
+  const raw = data.expiration_time;
+  const seconds =
+    typeof raw === 'number' ? raw : typeof raw === 'string' && /^[0-9]+$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) return { expiresAt: null };
+  const expiresAt = new Date(seconds * 1000);
+  return { expiresAt: Number.isNaN(expiresAt.getTime()) ? null : expiresAt };
+}
+
 @Injectable()
 export class TikTokShopAdapter implements IChannelAdapter {
   readonly channel = SalesChannel.TIKTOK_SHOP;

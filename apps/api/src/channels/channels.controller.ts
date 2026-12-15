@@ -40,6 +40,7 @@ import {
 import { TIKTOK_WEBHOOK_SIGNATURE_HEADER } from './adapters/tiktok-client';
 import { tiktokWebhookEventId } from './adapters/tiktok.adapter';
 import { tokenRefreshFailureOf } from './shopee-token-refresh.service';
+import { tiktokAuthorizationEndWarningOf } from './tiktok-token-refresh.service';
 
 export const CHANNEL_MANAGER_ROLES: Role[] = [Role.OWNER, Role.MANAGER];
 export const SHOP_HELD_ELSEWHERE_MESSAGE = 'This shop is already connected by another organization';
@@ -139,6 +140,7 @@ export class ChannelsController {
       where: { organizationId: user.organizationId },
       select: {
         ...CONNECTION_PUBLIC_SELECT,
+        refreshTokenExpiresAt: true,
         _count: { select: { listings: true } },
         listings: { orderBy: { createdAt: 'desc' } },
         syncJobLogs: {
@@ -159,13 +161,14 @@ export class ChannelsController {
             include: { product: { select: { name: true } } },
           });
     const variantById = new Map(variants.map((v) => [v.id, v]));
-    return connections.map(({ syncJobLogs, listings, ...rest }) => ({
+    return connections.map(({ syncJobLogs, listings, refreshTokenExpiresAt, ...rest }) => ({
       ...rest,
       listings: listings.map((listing) => {
         const variant = variantById.get(listing.variantId);
         return variant ? { ...listing, variant } : { ...listing, variantId: null, variant: null };
       }),
       tokenRefreshFailure: tokenRefreshFailureOf(rest, syncJobLogs?.[0]),
+      authorizationEndsAt: tiktokAuthorizationEndWarningOf({ ...rest, refreshTokenExpiresAt }),
     }));
   }
 

@@ -180,7 +180,8 @@
     "tiktokCallbackDenied": "The TikTok Shop authorization was not approved. Start again from Channels.",
     "tiktokAuthorizeLinkRefused": "The TikTok Shop authorization link is not on TikTok Shop's site, so it was not opened.",
     "tiktokExpiredNotice": "TikTok Shop authorization expired. An Owner or Manager must reconnect the shop.",
-    "tiktokRefreshFailedNotice": "TikTok Shop token refresh failed ({error}) at {time}. The next check tries again."
+    "tiktokRefreshFailedNotice": "TikTok Shop token refresh failed ({error}) at {time}. The next check tries again.",
+    "tiktokAuthorizationEndsNotice": "TikTok Shop authorization ends on {date}. An Owner or Manager must reconnect the shop before then."
   },
   "fulfillment": {
     "pendingTitle": "Pending Waybill Creation",
