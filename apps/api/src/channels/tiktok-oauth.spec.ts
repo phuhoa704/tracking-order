@@ -347,6 +347,12 @@ describe('completing the TikTok authorization', () => {
   it.each(MANAGERS)('connects the Vietnamese shop with encrypted tokens for %s', async (user) => {
     const state = await authorize(user);
     events.length = 0;
+    let exchangeAt = 0;
+    tokenReply = () => {
+      exchangeAt = Date.now();
+      return jsonResponse(TOKEN_ANSWER);
+    };
+    const sentAt = Date.now();
     const res = await callback(user, { code: AUTH_CODE, state });
     expect(res.status).toBe(201);
 
@@ -368,6 +374,11 @@ describe('completing the TikTok authorization', () => {
     expect(args.where).toEqual({
       organizationId_channel_shopId: { organizationId: ORG, channel: SalesChannel.TIKTOK_SHOP, shopId: VN_SHOP_ID },
     });
+    const authorizedAt = args.update.lastAuthorizedAt;
+    expect(authorizedAt).toBeInstanceOf(Date);
+    expect(authorizedAt.getTime()).toBeGreaterThanOrEqual(sentAt);
+    expect(authorizedAt.getTime()).toBeLessThanOrEqual(exchangeAt);
+    expect(args.create.lastAuthorizedAt).toEqual(authorizedAt);
     const written = {
       shopName: 'Shop VN',
       isSandbox: false,
@@ -376,6 +387,7 @@ describe('completing the TikTok authorization', () => {
       refreshTokenEnc: 'enc(ref-1)',
       tokenExpiresAt: new Date(1893456000000),
       refreshTokenExpiresAt: new Date(1924992000000),
+      lastAuthorizedAt: authorizedAt,
     };
     expect(args.update).toEqual(written);
     expect(args.create).toEqual({

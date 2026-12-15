@@ -80,6 +80,7 @@ export class TikTokOAuthService {
   // https://partner.tiktokshop.com/docv2/page/678e3a3292b0f40314a92d75
   // https://partner.tiktokshop.com/docv2/page/67da496835f1b904aea9f063
   async completeCallback(user: AuthUser, dto: TikTokCallbackDto) {
+    const authorizedAt = new Date();
     this.assertConfigured();
     if (!(await takeOAuthState(this.queue, STATE_KEY_PREFIX, dto.state, user))) {
       throw new BadRequestException(INVALID_STATE_MESSAGE);
@@ -118,6 +119,7 @@ export class TikTokOAuthService {
       refreshTokenEnc: this.crypto.encrypt(tokens.refreshToken),
       tokenExpiresAt: tokens.expiresAt,
       refreshTokenExpiresAt: tokens.refreshExpiresAt ?? null,
+      lastAuthorizedAt: authorizedAt,
     };
 
     try {
