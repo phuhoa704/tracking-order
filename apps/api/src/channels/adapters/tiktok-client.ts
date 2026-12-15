@@ -164,6 +164,16 @@ export class TikTokShopClient {
     accessToken: string,
     options: { query?: TikTokQuery; body?: unknown } = {},
   ): Promise<T> {
+    return (await this.requestWithRedaction<T>(method, path, accessToken, options)).data;
+  }
+
+  // A code 0 answer is not redacted, and only the client knows the request's sign and the app secret.
+  async requestWithRedaction<T>(
+    method: TikTokMethod,
+    path: string,
+    accessToken: string,
+    options: { query?: TikTokQuery; body?: unknown } = {},
+  ): Promise<{ data: T; redact: (value: string) => string }> {
     this.assertConfigured();
     if (!path.startsWith('/') || path.includes('?')) {
       throw new Error('TikTok Shop request path must start with / and carry no query');
@@ -190,7 +200,8 @@ export class TikTokShopClient {
     const shopCipher = options.query?.shop_cipher;
     const secrets = [accessToken, sign];
     if (typeof shopCipher === 'string' && shopCipher.length > 0) secrets.push(shopCipher);
-    return this.send<T>(path, `${TIKTOK_API_HOST}${path}?${query.toString()}`, init, secrets);
+    const data = await this.send<T>(path, `${TIKTOK_API_HOST}${path}?${query.toString()}`, init, secrets);
+    return { data, redact: (value: string) => this.redact(value, secrets) };
   }
 
   private async tokenGet(path: string, params: Record<string, string>, secret: string): Promise<TikTokTokens> {
