@@ -28,7 +28,12 @@ import {
 } from './adapters/channel-adapter.interface';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
 import { oneLine } from './adapters/shopee-values';
-import { TikTokShopAdapter, tiktokOrderStatusChange, tiktokSellerDeauthorization } from './adapters/tiktok.adapter';
+import {
+  TikTokShopAdapter,
+  tiktokOrderStatusChange,
+  tiktokSellerDeauthorization,
+  tiktokUpcomingAuthorizationExpiration,
+} from './adapters/tiktok.adapter';
 import { LazadaAdapter } from './adapters/lazada.adapter';
 
 export const CHANNEL_SYNC_QUEUE = 'channel-sync';
@@ -68,6 +73,7 @@ export const AUTO_PUSH_CHANNELS: readonly SalesChannel[] = [SalesChannel.SHOPEE,
 export const AUTO_PUSH_DELAY_MS = 60_000;
 export const AUTO_PUSH_SCHEDULE_TIME_LIMIT_MS = 2_000;
 export const JOB_QUEUE_UNAVAILABLE = 'Job queue is unavailable. Try again in a minute.';
+export const TIKTOK_EXPIRATION_TIME_INVALID = 'TikTok Shop authorization expiration time is missing or not valid';
 
 export function autoPushInventoryDeduplicationId(channelConnectionId: string): string {
   return `auto-push-inventory-${channelConnectionId}`;
@@ -1013,8 +1019,9 @@ export class ChannelSyncService {
     }
   }
 
-  // Lifecycle events change the connection; the live order webhook carries only the order id and status, so an order
-  // status change queues the shop's order sync, which reads the order from TikTok.
+  // Lifecycle events change the connection (a deauthorization erases the tokens, an upcoming expiration stores the
+  // authorization end); the live order webhook carries only the order id and status, so an order status change queues
+  // the shop's order sync, which reads the order from TikTok.
   private async handleLiveTikTokWebhook(event: {
     id: string;
     shopId: string | null;
@@ -1051,6 +1058,42 @@ export class ChannelSyncService {
         `Webhook ${event.externalEventId}: the seller removed the TikTok Shop authorization; reconnect the shop`,
       );
       this.logger.warn(`TikTok Shop connection ${conn.id}: authorization removed by the seller`);
+      return true;
+    }
+
+    const expiration = tiktokUpcomingAuthorizationExpiration(event.payload);
+    if (expiration) {
+      const expiresAt = expiration.expiresAt;
+      const ignored = !this.tiktokAdapter.client.isConfigured
+        ? 'TikTok Shop credentials are not configured'
+        : conn.status !== ConnectionStatus.CONNECTED
+          ? 'Shop is not connected'
+          : !expiresAt || expiresAt.getTime() <= Date.now()
+            ? TIKTOK_EXPIRATION_TIME_INVALID
+            : null;
+      if (ignored || !expiresAt) {
+        await this.ignoreWebhookEvent(event.id, ignored);
+        return true;
+      }
+      const { count } = await this.prisma.channelConnection.updateMany({
+        where: {
+          id: conn.id,
+          channel: SalesChannel.TIKTOK_SHOP,
+          isSandbox: false,
+          status: ConnectionStatus.CONNECTED,
+          refreshTokenEnc: conn.refreshTokenEnc,
+        },
+        data: { refreshTokenExpiresAt: expiresAt },
+      });
+      if (count === 0) {
+        await this.ignoreWebhookEvent(event.id, 'Shop is not connected');
+        return true;
+      }
+      await this.completeWebhookEvent(
+        event.id,
+        conn,
+        `Webhook ${event.externalEventId}: TikTok Shop authorization ends on ${expiresAt.toISOString()}`,
+      );
       return true;
     }
 

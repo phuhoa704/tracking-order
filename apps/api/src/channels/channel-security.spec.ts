@@ -223,7 +223,13 @@ describe('channel endpoints', () => {
         createdAt: failedAt,
       });
       prisma.channelConnection.findMany.mockImplementationOnce(async (args: Row) => [
-        applySelect(connectionRow({ syncJobLogs: [refreshLog('2027-01-01T00:00:00.000Z')] }), args.select),
+        applySelect(
+          connectionRow({
+            syncJobLogs: [refreshLog('2027-01-01T00:00:00.000Z')],
+            refreshTokenExpiresAt: new Date('2027-06-01T00:00:00.000Z'),
+          }),
+          args.select,
+        ),
         applySelect(
           connectionRow({ id: 'conn-b', syncJobLogs: [refreshLog('2026-12-31T00:00:00.000Z')] }),
           args.select,
@@ -237,6 +243,7 @@ describe('channel endpoints', () => {
       expect(args.include).toBeUndefined();
       expect(args.select).toEqual({
         ...CONNECTION_PUBLIC_SELECT,
+        refreshTokenExpiresAt: true,
         _count: { select: { listings: true } },
         listings: { orderBy: { createdAt: 'desc' } },
         syncJobLogs: {
@@ -255,7 +262,10 @@ describe('channel endpoints', () => {
       expect(refreshed.id).toBe('conn-b');
       expect(refreshed.tokenRefreshFailure).toBeNull();
       for (const item of [conn, refreshed]) {
-        for (const key of [...TOKEN_KEYS, 'syncJobLogs', 'payload']) expect(item).not.toHaveProperty(key);
+        for (const key of [...TOKEN_KEYS, 'syncJobLogs', 'payload', 'refreshTokenExpiresAt']) {
+          expect(item).not.toHaveProperty(key);
+        }
+        expect(item.authorizationEndsAt).toBeNull();
       }
       expect(conn).toMatchObject({
         id: 'conn-a',
@@ -276,6 +286,34 @@ describe('channel endpoints', () => {
       });
       for (const item of [conn, refreshed]) {
         for (const listing of item.listings) expect(listing.variant.product).not.toHaveProperty('organizationId');
+      }
+    });
+
+    it('answers the authorization end only for a live connected TikTok shop ending within 30 days', async () => {
+      const inTenDays = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000);
+      const inThirtyOneDays = new Date(Date.now() + 31 * 24 * 60 * 60 * 1000);
+      const tiktok = { channel: SalesChannel.TIKTOK_SHOP, isSandbox: false, status: ConnectionStatus.CONNECTED };
+      prisma.channelConnection.findMany.mockImplementationOnce(async (args: Row) =>
+        [
+          connectionRow({ ...tiktok, id: 'tt-soon', refreshTokenExpiresAt: inTenDays }),
+          connectionRow({ ...tiktok, id: 'tt-later', refreshTokenExpiresAt: inThirtyOneDays }),
+          connectionRow({ ...tiktok, id: 'tt-sandbox', isSandbox: true, refreshTokenExpiresAt: inTenDays }),
+          connectionRow({ id: 'shopee-soon', isSandbox: false, refreshTokenExpiresAt: inTenDays }),
+        ].map((row) => applySelect(row, args.select)),
+      );
+
+      const res = await call('GET', '/channels');
+      expect(res.status).toBe(200);
+      const items = await res.json();
+
+      expect(items.map((item: Row) => [item.id, item.authorizationEndsAt])).toEqual([
+        ['tt-soon', inTenDays.toISOString()],
+        ['tt-later', null],
+        ['tt-sandbox', null],
+        ['shopee-soon', null],
+      ]);
+      for (const item of items) {
+        for (const key of [...TOKEN_KEYS, 'refreshTokenExpiresAt']) expect(item).not.toHaveProperty(key);
       }
     });
 

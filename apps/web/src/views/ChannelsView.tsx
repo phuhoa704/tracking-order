@@ -180,6 +180,23 @@ export function ChannelsView() {
                     })}
                   </p>
                 )}
+                {conn.channel === 'TIKTOK_SHOP' && conn.authorizationEndsAt && (
+                  <div className="mt-1 flex flex-wrap items-center gap-2">
+                    <p className="text-xs text-error">
+                      {t('tiktokAuthorizationEndsNotice', { date: formatVNDateTime(conn.authorizationEndsAt) })}
+                    </p>
+                    {canManageChannels && (
+                      <button
+                        type="button"
+                        disabled={busy === 'tiktok-connect'}
+                        onClick={startTikTokConnect}
+                        className="btn-primary px-2.5 py-1.5 text-xs"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" /> {t('reconnect')}
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
               <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary-light text-primary">
                 <Store className="h-4 w-4" />
