@@ -25,6 +25,9 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 const NEW_EXPIRY = new Date(NOW.getTime() + 7 * DAY);
+const EARLIER_AUTH_END = new Date(NOW.getTime() + 200 * DAY);
+const NEW_AUTH_END = new Date(NOW.getTime() + 365 * DAY);
+const RECONNECT_AUTH_END = new Date(NOW.getTime() + 300 * DAY);
 const APP_KEY = 'tiktok-app-key';
 const APP_SECRET = 'tiktok-app-secret-value';
 const AUTH_HOST = 'https://auth.tiktok-shops.com/';
@@ -51,6 +54,7 @@ function connection(id: string, overrides: Row = {}): Row {
     accessTokenEnc: enc(`access-${id}`),
     refreshTokenEnc: enc(`refresh-${id}`),
     tokenExpiresAt: new Date(NOW.getTime() + 30 * MINUTE),
+    refreshTokenExpiresAt: EARLIER_AUTH_END,
     ...overrides,
   };
 }
@@ -111,6 +115,7 @@ function createTikTok(configured = true) {
       accessToken: `new-access-for-${refreshToken}`,
       refreshToken: `new-${refreshToken}`,
       expiresAt: NEW_EXPIRY,
+      refreshExpiresAt: NEW_AUTH_END,
       shopId,
       shopName: 'Shop VN',
     })),
@@ -183,6 +188,7 @@ describe('TikTokTokenRefreshService', () => {
         expect(row.accessTokenEnc).toBe(enc(`new-access-for-refresh-${id}`));
         expect(row.refreshTokenEnc).toBe(enc(`new-refresh-${id}`));
         expect(row.tokenExpiresAt).toEqual(NEW_EXPIRY);
+        expect(row.refreshTokenExpiresAt).toEqual(NEW_AUTH_END);
         expect(row.status).toBe(ConnectionStatus.CONNECTED);
       }
     });
@@ -242,6 +248,8 @@ describe('TikTokTokenRefreshService', () => {
       expect(rows[0].status).toBe(ConnectionStatus.EXPIRED);
       expect(rows[0].accessTokenEnc).toBe(enc('access-bad1'));
       expect(rows[0].refreshTokenEnc).toBe(enc('refresh-bad1'));
+      expect(rows[0].refreshTokenExpiresAt).toEqual(EARLIER_AUTH_END);
+      expect(rows[1].refreshTokenExpiresAt).toEqual(NEW_AUTH_END);
       expect(rows[1].status).toBe(ConnectionStatus.CONNECTED);
       expect(rows[1].refreshTokenEnc).toBe(enc('new-refresh-good2'));
       expect(prisma.logs).toHaveLength(1);
@@ -279,6 +287,7 @@ describe('TikTokTokenRefreshService', () => {
       await service.refreshDueTokens();
 
       expect(rows[0]).toEqual(before);
+      expect(rows[0].refreshTokenExpiresAt).toEqual(EARLIER_AUTH_END);
       expect(prisma.logs).toHaveLength(0);
       expect(Logger.prototype.warn).toHaveBeenCalledWith(
         `TikTok Shop token refresh of connection flaky will retry: ${error.code}`,
@@ -289,6 +298,7 @@ describe('TikTokTokenRefreshService', () => {
       expect(tiktok.refreshAccessToken).toHaveBeenCalledTimes(2);
       expect(rows[0].accessTokenEnc).toBe(enc('new-access-for-refresh-flaky'));
       expect(rows[0].refreshTokenEnc).toBe(enc('new-refresh-flaky'));
+      expect(rows[0].refreshTokenExpiresAt).toEqual(NEW_AUTH_END);
       expect(rows[0].status).toBe(ConnectionStatus.CONNECTED);
     });
   });
@@ -312,6 +322,7 @@ describe('TikTokTokenRefreshService', () => {
       await service.refreshDueTokens();
 
       expect(rows[0]).toEqual(before);
+      expect(rows[0].refreshTokenExpiresAt).toEqual(EARLIER_AUTH_END);
       expect(rows[1].refreshTokenEnc).toBe(enc('new-refresh-fine'));
       expect(rows[1].status).toBe(ConnectionStatus.CONNECTED);
       expect(prisma.logs).toHaveLength(1);
@@ -383,6 +394,7 @@ describe('TikTokTokenRefreshService', () => {
       await service.refreshDueTokens();
 
       expect(rows[0]).toEqual(before);
+      expect(rows[0].refreshTokenExpiresAt).toEqual(EARLIER_AUTH_END);
       expect(rows[1].refreshTokenEnc).toBe(enc('new-refresh-fine'));
       expect(rows[1].status).toBe(ConnectionStatus.CONNECTED);
       expect(prisma.logs).toHaveLength(1);
@@ -436,6 +448,7 @@ describe('TikTokTokenRefreshService', () => {
       row.accessTokenEnc = enc('reconnected-access');
       row.refreshTokenEnc = enc('reconnected-refresh');
       row.tokenExpiresAt = NEW_EXPIRY;
+      row.refreshTokenExpiresAt = RECONNECT_AUTH_END;
       row.status = ConnectionStatus.CONNECTED;
     }
 
@@ -448,6 +461,7 @@ describe('TikTokTokenRefreshService', () => {
           accessToken: `new-access-for-${refreshToken}`,
           refreshToken: `new-${refreshToken}`,
           expiresAt: new Date(NOW.getTime() + 2 * DAY),
+          refreshExpiresAt: NEW_AUTH_END,
           shopId,
           shopName: 'x',
         };
@@ -458,6 +472,7 @@ describe('TikTokTokenRefreshService', () => {
       expect(rows[0].accessTokenEnc).toBe(enc('reconnected-access'));
       expect(rows[0].refreshTokenEnc).toBe(enc('reconnected-refresh'));
       expect(rows[0].tokenExpiresAt).toEqual(NEW_EXPIRY);
+      expect(rows[0].refreshTokenExpiresAt).toEqual(RECONNECT_AUTH_END);
       expect(prisma.logs).toHaveLength(0);
     });
 
@@ -473,6 +488,7 @@ describe('TikTokTokenRefreshService', () => {
 
       expect(rows[0].status).toBe(ConnectionStatus.CONNECTED);
       expect(rows[0].refreshTokenEnc).toBe(enc('reconnected-refresh'));
+      expect(rows[0].refreshTokenExpiresAt).toEqual(RECONNECT_AUTH_END);
       expect(prisma.logs).toHaveLength(0);
     });
 
@@ -561,6 +577,7 @@ describe('TikTokTokenRefreshService', () => {
       expect(new URL(authUrls[0]).searchParams.get('refresh_token')).toBe('refresh-live');
       expect(rows[0].tokenExpiresAt).toEqual(new Date(expireIn * 1000));
       expect(rows[0].tokenExpiresAt).toEqual(new Date(NOW.getTime() + 7 * DAY));
+      expect(rows[0].refreshTokenExpiresAt).toEqual(new Date((expireIn + 30 * 86_400) * 1000));
       expect(rows[0].accessTokenEnc).toBe(enc('tiktok-new-access'));
       expect(rows[0].refreshTokenEnc).toBe(enc('tiktok-new-refresh'));
       expect(rows[0].status).toBe(ConnectionStatus.CONNECTED);

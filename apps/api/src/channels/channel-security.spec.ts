@@ -425,6 +425,7 @@ describe('channel endpoints', () => {
             accessTokenEnc: 'enc:tt_access_sandbox',
             refreshTokenEnc: 'enc:tt_refresh_sandbox',
           });
+          expect(part).not.toHaveProperty('refreshTokenExpiresAt');
         }
         expect(JSON.stringify(await res.json())).not.toContain('tt_access_sandbox');
       });

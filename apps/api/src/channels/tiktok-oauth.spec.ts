@@ -375,6 +375,7 @@ describe('completing the TikTok authorization', () => {
       accessTokenEnc: 'enc(acc-1)',
       refreshTokenEnc: 'enc(ref-1)',
       tokenExpiresAt: new Date(1893456000000),
+      refreshTokenExpiresAt: new Date(1924992000000),
     };
     expect(args.update).toEqual(written);
     expect(args.create).toEqual({
@@ -627,6 +628,7 @@ describe('TikTokShopAdapter.exchangeAuthCode', () => {
     expect(tokens.accessToken).toBe('acc-1');
     expect(tokens.refreshToken).toBe('ref-1');
     expect(tokens.expiresAt).toEqual(new Date(1893456000000));
+    expect(tokens.refreshExpiresAt).toEqual(new Date(1924992000000));
     expect(tokens.accessToken).not.toMatch(/^tt_access_/);
     expect(tokens.refreshToken).not.toMatch(/^tt_refresh_/);
     expectQuietLogs();
@@ -646,6 +648,11 @@ describe('TikTokShopAdapter.exchangeAuthCode', () => {
     expect(tokens.accessToken).toMatch(/^tt_access_/);
     expect(tokens.refreshToken).toMatch(/^tt_refresh_/);
     expect(tokens.shopId).toBe('7495102883');
+    expect(tokens).not.toHaveProperty('refreshExpiresAt');
+    const refreshed = await adapter.refreshAccessToken('ref-1', VN_SHOP_ID);
+    expect(refreshed.accessToken).toMatch(/^tt_access_/);
+    expect(refreshed).not.toHaveProperty('refreshExpiresAt');
+    expect(adapter.sandboxConnectTokens(VN_SHOP_ID)).not.toHaveProperty('refreshExpiresAt');
     expect(fetchSpy).not.toHaveBeenCalled();
     expectQuietLogs();
   });
