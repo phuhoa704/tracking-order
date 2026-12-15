@@ -143,6 +143,8 @@ interface Harness {
   syncService: ChannelSyncService;
 }
 
+const SIGNATURE_REFUSAL = { statusCode: 401, message: 'Invalid webhook signature', error: 'Unauthorized' };
+
 async function createHarness(
   config: Record<string, string> = {},
   options: { connections?: Row[]; events?: Row[] } = {},
@@ -300,7 +302,7 @@ describe('webhook signatures with secrets configured', () => {
       'x-tts-signature': hmac('tt-secret', `tt-app${raw}`),
     });
     expect(res.status).toBe(401);
-    expect((await res.json()).message).toBe('Invalid webhook signature');
+    expect(await res.text()).toBe('');
     expect(h.prisma.webhookEvent.create).not.toHaveBeenCalled();
     expect(h.queue.add).not.toHaveBeenCalled();
   });
@@ -311,6 +313,8 @@ describe('webhook signatures with secrets configured', () => {
   ])('rejects a %s webhook with a wrong-length signature with 401', async (path, header) => {
     const res = await postRaw(`${h.baseUrl}/webhooks/${path}`, raw, { [header]: 'short' });
     expect(res.status).toBe(401);
+    if (path === 'tiktok') expect(await res.text()).toBe('');
+    else expect(await res.json()).toEqual(SIGNATURE_REFUSAL);
     expect(h.prisma.webhookEvent.create).not.toHaveBeenCalled();
   });
 
@@ -369,7 +373,7 @@ describe.each([
   ])('rejects a %s signature with 401 and stores and queues nothing', async (_kind, headers) => {
     const res = await postRaw(`${h.baseUrl}/webhooks/tiktok`, TIKTOK_EXAMPLE_BODY, headers as Record<string, string>);
     expect(res.status).toBe(401);
-    expect((await res.json()).message).toBe('Invalid webhook signature');
+    expect(await res.text()).toBe('');
     expect(h.prisma.webhookEvent.create).not.toHaveBeenCalled();
     expect(h.queue.add).not.toHaveBeenCalled();
   });
@@ -400,7 +404,7 @@ describe.each([
   ])('answers 401 to a %s TikTok webhook and stores and queues nothing', async (_kind, headers) => {
     const res = await postRaw(`${h.baseUrl}/webhooks/tiktok`, raw, headers);
     expect(res.status).toBe(401);
-    expect((await res.json()).message).toBe('Invalid webhook signature');
+    expect(await res.text()).toBe('');
     expect(h.prisma.webhookEvent.create).not.toHaveBeenCalled();
     expect(h.queue.add).not.toHaveBeenCalled();
   });

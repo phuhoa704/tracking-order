@@ -698,6 +698,117 @@ describe('importing TikTok Shop listings', () => {
     expect(Object.keys(log.payload.needsMapping[3]).sort()).toEqual(['externalItemId', 'externalModelId', 'name', 'reason']);
   });
 
+  it('lists a SKU whose price or stock OMS cannot store for manual mapping and still imports its storable sibling', async () => {
+    const t = setup(TIKTOK);
+    seedVariant(t.db, 'v-mapped', 'OLD-SKU');
+    seedVariant(t.db, 'v-own', 'BIG-VAR');
+    t.db.listings.push({ id: 'l-big', channelConnectionId: 'conn-1', variantId: 'v-mapped', externalSku: 'BIG-LIST', externalItemId: 'manual', externalModelId: null, externalName: null });
+    const listingBefore = { ...t.db.listings[0] };
+    const variantBefore = { ...t.db.variants.find((v) => v.id === 'v-own')! };
+    const before = t.catalogSize();
+
+    const log = await t.run([
+      sku('2000', '1', 'big-list', { price: 2_147_483_648 }),
+      sku('2000', '2', 'big-var', { stock: 2_147_483_648 }),
+      sku('2000', '3', 'INF', { price: Infinity }),
+      sku('2000', '4', 'NEG', { price: -1 }),
+      sku('2000', '5', 'MAX-OK', { price: 2_147_483_647, stock: 2_147_483_647 }),
+    ]);
+
+    expect(log.status).toBe(SyncJobStatus.COMPLETED);
+    expect(t.catalogSize()).toEqual(before.map((n) => n + 1));
+    expect(t.db.listings[0]).toEqual(listingBefore);
+    expect(t.db.variants.find((v) => v.id === 'v-own')).toEqual(variantBefore);
+    expect(t.db.listings.some((l) => l.variantId === 'v-own')).toBe(false);
+    expect(t.db.levels.find((l) => l.variantId === 'v-own')!.onHand).toBe(9);
+    const created = t.db.variants[t.db.variants.length - 1];
+    expect(created).toMatchObject({ sku: 'MAX-OK', sellPrice: 2_147_483_647 });
+    expect(t.db.products[t.db.products.length - 1]).toMatchObject({ id: created.productId, name: 'Bottle 2000' });
+    expect(t.db.levels[t.db.levels.length - 1]).toMatchObject({ variantId: created.id, onHand: 2_147_483_647 });
+    expect(t.db.movements).toEqual([expect.objectContaining({ variantId: created.id, quantity: 2_147_483_647 })]);
+    expect(t.db.listings[t.db.listings.length - 1]).toMatchObject({ variantId: created.id, externalSku: 'MAX-OK' });
+
+    const reason = 'TikTok stock or price cannot be stored';
+    expect(log.summary).toBe(
+      'Created 1 product(s) and 1 variant(s), mapped 0 existing SKU(s), 0 already mapped, 4 need manual mapping. ' +
+        `Need manual mapping: Bottle 2000 (product 2000, SKU 1): ${reason}, ` +
+        `Bottle 2000 (product 2000, SKU 2): ${reason}, ` +
+        `Bottle 2000 (product 2000, SKU 3): ${reason}, ` +
+        `Bottle 2000 (product 2000, SKU 4): ${reason}. ` +
+        'Set a seller SKU on TikTok Shop and import again, or map them by hand.',
+    );
+    expect(log.payload.needsMapping).toEqual(
+      ['1', '2', '3', '4'].map((model) => ({ externalItemId: '2000', externalModelId: model, name: 'Bottle 2000', reason })),
+    );
+  });
+
+  it('keeps a Shopee import of the same prices and stock as before', async () => {
+    const t = setup();
+    seedVariant(t.db, 'v-mapped', 'OLD-SKU');
+    seedVariant(t.db, 'v-own', 'BIG-VAR');
+    t.db.listings.push({ id: 'l-big', channelConnectionId: 'conn-1', variantId: 'v-mapped', externalSku: 'BIG-LIST', externalItemId: 'manual', externalModelId: null, externalName: null });
+
+    const log = await t.run([
+      listing('2000', '1', 'big-list', { price: 2_147_483_648 }),
+      listing('2000', '2', 'big-var', { stock: 2_147_483_648 }),
+      listing('2000', '3', 'INF', { price: Infinity }),
+      listing('2000', '4', 'NEG', { price: -1 }),
+      listing('2000', '5', 'MAX-OK', { price: 2_147_483_647, stock: 2_147_483_647 }),
+    ]);
+
+    expect(log).toMatchObject({
+      status: SyncJobStatus.COMPLETED,
+      summary: 'Created 0 product(s) and 3 variant(s), mapped 1 existing SKU(s), 1 already mapped, 0 need manual mapping',
+    });
+    expect(t.db.listings.find((l) => l.id === 'l-big')).toMatchObject({ externalItemId: '2000', externalModelId: '1' });
+    expect(t.db.listings.find((l) => l.externalSku === 'big-var')).toMatchObject({ variantId: 'v-own' });
+    expect(t.db.variants.slice(2).map((v) => [v.sku, v.sellPrice])).toEqual([
+      ['INF', Infinity],
+      ['NEG', -1],
+      ['MAX-OK', 2_147_483_647],
+    ]);
+  });
+
+  it('names a seller SKU in the manual list on one line and cut to 64 characters, keeping Shopee SKUs as they are', async () => {
+    const long = `${'A'.repeat(63)}\u{1F600}${'B'.repeat(16)}`;
+    expect(Array.from(long)).toHaveLength(80);
+    const t = setup(TIKTOK);
+    seedVariant(t.db, 'v-l1', long);
+    seedVariant(t.db, 'v-l2', long.toLowerCase());
+    seedVariant(t.db, 'v-alien', 'ALIEN', OTHER_ORG);
+    t.db.listings.push({ id: 'l-alien', channelConnectionId: 'conn-1', variantId: 'v-alien', externalSku: ' FOREIGN\r\n\u0007X ', externalItemId: 'x', externalModelId: 'y', externalName: 'Old' });
+    const before = t.catalogSize();
+
+    const log = await t.run([
+      sku('2100', '1', 'LINE\nBREAK\tSKU'),
+      sku('2101', '2', 'line\nbreak\tsku'),
+      sku('2102', '3', long),
+      sku('2103', '4', ' FOREIGN\r\n\u0007X '),
+    ]);
+
+    expect(t.catalogSize()).toEqual(before);
+    const shown = `${'A'.repeat(63)}\u{1F600}`;
+    const reasons = [
+      'SKU LINE BREAK SKU on several TikTok Shop SKUs',
+      'SKU line break sku on several TikTok Shop SKUs',
+      `SKU ${shown} on several catalog variants`,
+      'SKU FOREIGN X mapped to a variant outside this organization',
+    ];
+    expect(log.payload.needsMapping.map((entry: Row) => entry.reason)).toEqual(reasons);
+    expect(log.summary).toContain(
+      `Need manual mapping: Bottle 2100 (product 2100, SKU 1): ${reasons[0]}, Bottle 2101 (product 2101, SKU 2): ${reasons[1]}, ` +
+        `Bottle 2102 (product 2102, SKU 3): ${reasons[2]}, Bottle 2103 (product 2103, SKU 4): ${reasons[3]}. `,
+    );
+    expect(log.summary).not.toMatch(/[\r\n\t\u0007]/);
+
+    const shopee = setup();
+    const shopeeLog = await shopee.run([listing('2200', '1', 'SHOP\nTWIN'), listing('2201', undefined, 'shop\ntwin')]);
+    expect(shopeeLog.payload.needsMapping.map((entry: Row) => entry.reason)).toEqual([
+      'SKU SHOP\nTWIN on several Shopee models',
+      'SKU shop\ntwin on several Shopee models',
+    ]);
+  });
+
   it('writes nothing, fails the log without secrets and rethrows when the TikTok fetch fails', async () => {
     const t = setup(TIKTOK);
     const before = t.catalogSize();

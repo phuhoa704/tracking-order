@@ -419,6 +419,50 @@ describe('TikTok Shop stock push', () => {
       expect(loggerOutput()).not.toContain(TOKEN);
     });
 
+    it('redacts the app secret, the request sign, the token and the shop cipher echoed in data.errors', async () => {
+      const secret = 'tt sec+ret/not real';
+      const t = setup({ credentials: { TIKTOK_APP_KEY: 'tt-key-not-real', TIKTOK_APP_SECRET: secret } });
+      t.addLevel('v-1', 4, 0);
+      for (const skuId of [SKU_1, SKU_2, SKU_3, SKU_4]) t.addListing('v-1', PRODUCT_A, skuId, `SKU-${skuId.slice(-2)}`);
+      const encoded = encodeURIComponent(secret);
+      const formEncoded = new URLSearchParams({ v: secret }).toString().slice(2);
+      expect(new Set([secret, encoded, formEncoded]).size).toBe(3);
+      let sign = '';
+      inventory = () => {
+        const [input] = fetchSpy.mock.calls[fetchSpy.mock.calls.length - 1] as [string];
+        sign = new URL(input).searchParams.get('sign')!;
+        return ok({
+          errors: [
+            { code: 12052990, message: 'x', detail: { sku_id: SKU_1, extra_errors: [{ code: 12052037, message: `s ${secret} e ${encoded}` }] } },
+            { code: secret, message: `f ${formEncoded}`, detail: { sku_id: SKU_2 } },
+            { code: 12052990, message: `g ${sign}`, detail: { sku_id: SKU_3, extra_errors: [] } },
+            { code: 12052990, message: `q?sign=${sign}&t ${TOKEN} c ${CIPHER}`, detail: { sku_id: SKU_4 } },
+          ],
+        });
+      };
+
+      const { log, error } = await t.run();
+
+      expect(error).toBeUndefined();
+      expect(sign).toMatch(/^[0-9a-f]{64}$/);
+      const reasons = [
+        '12052037 s [redacted] e [redacted]',
+        '[redacted] f [redacted]',
+        '12052990 g [redacted]',
+        '12052990 q?[redacted]&t [redacted] c [redacted]',
+      ];
+      expect(log).toMatchObject({ status: SyncJobStatus.FAILED });
+      expect(log.errorMessage).toBe(
+        'TikTok Shop did not take stock for 4 listing(s): ' +
+          `SKU-13 (${reasons[0]}), SKU-14 (${reasons[1]}), SKU-15 (${reasons[2]}), SKU-16 (${reasons[3]})`,
+      );
+      for (const reason of reasons) expect(reason.length).toBeLessThanOrEqual(100);
+      for (const value of [secret, encoded, formEncoded, sign, `sign=${sign}`, TOKEN, CIPHER]) {
+        expect(log.errorMessage).not.toContain(value);
+        expect(loggerOutput()).not.toContain(value);
+      }
+    });
+
     it.each([
       ['a code 0 answer', 200],
       ['a non-2xx answer', 400],

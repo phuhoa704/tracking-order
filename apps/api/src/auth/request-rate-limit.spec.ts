@@ -176,7 +176,8 @@ describe('every public webhook route', () => {
       store.seed(keyOf(route, other), 119);
       const res = await post(route, other);
       expect(res.status).toBe(401);
-      expect(await res.json()).toEqual(marketplace.includes(route) ? SIGNATURE_BODY : TOKEN_BODY);
+      if (route === 'tiktok') expect(await res.text()).toBe('');
+      else expect(await res.json()).toEqual(marketplace.includes(route) ? SIGNATURE_BODY : TOKEN_BODY);
     },
   );
 });

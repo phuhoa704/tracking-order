@@ -91,19 +91,8 @@ export function buildTikTokInventoryBody(
   };
 }
 
-// data.errors messages are not redacted by the client, and TikTok messages can echo request values.
-function redactor(secrets: string[]): (value: string) => string {
-  const forms = new Set<string>();
-  for (const secret of secrets) {
-    if (secret.length === 0) continue;
-    forms.add(secret);
-    forms.add(encodeURIComponent(secret));
-    forms.add(new URLSearchParams({ v: secret }).toString().slice(2));
-  }
-  const ordered = [...forms].sort((a, b) => b.length - a.length);
-  return (value) => ordered.reduce((result, form) => result.split(form).join('[redacted]'), value);
-}
-
+// One line first and the cut last, so a secret is redacted whole and never half cut. The redactor comes from the
+// client with the answer, because a code 0 answer is not redacted and only the client knows the sign and app secret.
 function refusalReason(code: unknown, message: unknown, redact: (value: string) => string): string {
   const joined = oneLine(`${text(code)} ${oneLine(text(message))}`);
   return redact(joined).slice(0, REASON_MAX).trim() || 'refused';
@@ -122,11 +111,11 @@ function entryReason(entry: TikTokInventoryError, redact: (value: string) => str
 }
 
 // TikTokApiError carries "TikTok <path> failed: <code> <message>", the message already redacted by the client.
-function productRefusalReason(err: TikTokApiError, redact: (value: string) => string): string {
+function productRefusalReason(err: TikTokApiError): string {
   const marker = `failed: ${err.code}`;
   const at = err.message.indexOf(marker);
   const message = at >= 0 ? err.message.slice(at + marker.length) : '';
-  return refusalReason(err.code, message, redact);
+  return refusalReason(err.code, message, (value) => value);
 }
 
 interface SendableListing {
@@ -161,7 +150,6 @@ export async function pushTikTokStock(
   }
   if (byProduct.size === 0) return { updated: 0, failed };
 
-  const redact = redactor([accessToken, shopCipher]);
   const warehouseId = await defaultSalesWarehouseId(client, accessToken, shopCipher);
 
   let updated = 0;
@@ -173,16 +161,17 @@ export async function pushTikTokStock(
     );
 
     let answer: TikTokInventoryAnswer | undefined;
+    let redact: (value: string) => string;
     try {
-      answer = await client.request<TikTokInventoryAnswer | undefined>(
+      ({ data: answer, redact } = await client.requestWithRedaction<TikTokInventoryAnswer | undefined>(
         'POST',
         tiktokInventoryUpdatePath(productId),
         accessToken,
         { query: { shop_cipher: shopCipher }, body },
-      );
+      ));
     } catch (err) {
       if (!(err instanceof TikTokApiError) || !PRODUCT_REFUSAL_CODE.test(err.code)) throw err;
-      const reason = productRefusalReason(err, redact);
+      const reason = productRefusalReason(err);
       for (const listing of listings) failed.push({ externalSku: listing.item.externalSku, reason });
       continue;
     }
