@@ -28,7 +28,7 @@ import {
 } from './adapters/channel-adapter.interface';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
 import { oneLine } from './adapters/shopee-values';
-import { TikTokShopAdapter } from './adapters/tiktok.adapter';
+import { TikTokShopAdapter, tiktokOrderStatusChange } from './adapters/tiktok.adapter';
 import { LazadaAdapter } from './adapters/lazada.adapter';
 
 export const CHANNEL_SYNC_QUEUE = 'channel-sync';
@@ -63,6 +63,7 @@ export function pushInventoryDeduplicationId(channelConnectionId: string): strin
 }
 
 export const AUTO_PUSH_INVENTORY_JOB = 'auto-push-inventory';
+export const AUTO_PUSH_CHANNELS: readonly SalesChannel[] = [SalesChannel.SHOPEE, SalesChannel.TIKTOK_SHOP];
 export const AUTO_PUSH_DELAY_MS = 60_000;
 export const AUTO_PUSH_SCHEDULE_TIME_LIMIT_MS = 2_000;
 export const JOB_QUEUE_UNAVAILABLE = 'Job queue is unavailable. Try again in a minute.';
@@ -160,7 +161,8 @@ export function listingImportRefusal(conn: {
   isSandbox: boolean;
   status: ConnectionStatus;
 }): string | null {
-  if (conn.channel !== SalesChannel.SHOPEE || conn.isSandbox) return 'Import listings needs a live Shopee shop';
+  const importable = conn.channel === SalesChannel.SHOPEE || conn.channel === SalesChannel.TIKTOK_SHOP;
+  if (!importable || conn.isSandbox) return 'Import listings needs a live Shopee or TikTok shop';
   if (conn.status === ConnectionStatus.EXPIRED) return 'Shop authorization expired. Reconnect the shop.';
   if (conn.status !== ConnectionStatus.CONNECTED) return 'Shop is disconnected.';
   return null;
@@ -171,6 +173,10 @@ function connectionRefusal(conn: { status: ConnectionStatus } | null): string | 
   if (conn.status === ConnectionStatus.EXPIRED) return 'Shop authorization expired. Reconnect the shop.';
   if (conn.status !== ConnectionStatus.CONNECTED) return 'Shop is disconnected.';
   return null;
+}
+
+function stockRefuser(channel: SalesChannel): string {
+  return channel === SalesChannel.TIKTOK_SHOP ? 'TikTok Shop' : 'Shopee';
 }
 
 function availableStock(levels: { onHand: number; reserved: number }[]): number {
@@ -431,7 +437,7 @@ export class ChannelSyncService {
       const shops = await this.prisma.channelConnection.findMany({
         where: {
           organizationId,
-          channel: SalesChannel.SHOPEE,
+          channel: { in: [...AUTO_PUSH_CHANNELS] },
           isSandbox: false,
           status: ConnectionStatus.CONNECTED,
           autoPushStock: true,
@@ -732,7 +738,14 @@ export class ChannelSyncService {
     });
 
     const tally = await this.pushListings(conn, listings);
-    await this.finishPush(logId, tally);
+    await this.finishPush(logId, tally, false, conn.channel);
+  }
+
+  // Without the marketplace's credentials a push only simulates, so listings would be marked pushed with nothing sent.
+  private autoPushConfigured(channel: SalesChannel): boolean {
+    if (channel === SalesChannel.SHOPEE) return this.shopeeAdapter.client.isConfigured;
+    if (channel === SalesChannel.TIKTOK_SHOP) return this.tiktokAdapter.client.isConfigured;
+    return false;
   }
 
   async executeAutomaticStockPush(organizationId: string, channelConnectionId: string): Promise<void> {
@@ -741,11 +754,11 @@ export class ChannelSyncService {
       const conn = await this.prisma.channelConnection.findFirst({ where: { id: channelConnectionId, organizationId } });
       if (
         !conn ||
+        !AUTO_PUSH_CHANNELS.includes(conn.channel) ||
         !conn.autoPushStock ||
-        conn.channel !== SalesChannel.SHOPEE ||
         conn.isSandbox ||
         conn.status !== ConnectionStatus.CONNECTED ||
-        !this.shopeeAdapter.client.isConfigured
+        !this.autoPushConfigured(conn.channel)
       ) {
         return;
       }
@@ -776,7 +789,7 @@ export class ChannelSyncService {
       logId = log.id;
 
       const tally = await this.pushListings(conn, changed);
-      await this.finishPush(log.id, tally, true);
+      await this.finishPush(log.id, tally, true, conn.channel);
     } catch (err) {
       const errorMessage = safeErrorText(err);
       this.logger.error(`Automatic stock push of connection ${channelConnectionId} failed: ${errorMessage}`);
@@ -861,7 +874,12 @@ export class ChannelSyncService {
     return { total: items.length, failed };
   }
 
-  private async finishPush(logId: string, tally: PushTally, automatic = false) {
+  private async finishPush(
+    logId: string,
+    tally: PushTally,
+    automatic = false,
+    channel: SalesChannel = SalesChannel.SHOPEE,
+  ) {
     const pushed = automatic ? 'Automatic push: pushed' : 'Pushed';
     if (tally.failed.length === 0) {
       await this.prisma.syncJobLog.update({
@@ -882,7 +900,8 @@ export class ChannelSyncService {
       data: {
         status: SyncJobStatus.FAILED,
         summary: `${pushed} stock for ${tally.total - tally.failed.length} of ${tally.total} mapped listing(s)`,
-        errorMessage: `Shopee did not take stock for ${tally.failed.length} listing(s): ${capList(refused)}`,
+        errorMessage:
+          `${stockRefuser(channel)} did not take stock for ${tally.failed.length} listing(s): ` + capList(refused),
         finishedAt: new Date(),
       },
     });
@@ -893,6 +912,7 @@ export class ChannelSyncService {
     if (!event || event.status === WebhookStatus.PROCESSED) return;
 
     try {
+      if (event.provider === SalesChannel.TIKTOK_SHOP && (await this.handleLiveTikTokWebhook(event))) return;
       const adapter = this.getAdapter(event.provider);
       const normalized = adapter.normalizeWebhookPayload(event.payload);
       if (!normalized) {
@@ -991,6 +1011,62 @@ export class ChannelSyncService {
       );
       throw safeJobError(err);
     }
+  }
+
+  // The live order webhook carries only the order id and status, so the shop's order sync reads the order from TikTok.
+  private async handleLiveTikTokWebhook(event: {
+    id: string;
+    shopId: string | null;
+    externalEventId: string;
+    payload: Prisma.JsonValue;
+  }): Promise<boolean> {
+    if (!event.shopId) return false;
+    const payload = event.payload as Record<string, unknown> | null;
+    if (typeof payload?.[SIMULATED_CONNECTION_KEY] === 'string') return false;
+    const conn = await this.prisma.channelConnection.findFirst({
+      where: { channel: SalesChannel.TIKTOK_SHOP, shopId: event.shopId, isSandbox: false },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (!conn) return false;
+
+    const change = tiktokOrderStatusChange(event.payload);
+    const ignoredReason = !change
+      ? 'Only TikTok order status changes are handled'
+      : !this.tiktokAdapter.client.isConfigured
+        ? 'TikTok Shop credentials are not configured'
+        : conn.status !== ConnectionStatus.CONNECTED
+          ? 'Shop is not connected'
+          : null;
+    if (!change || ignoredReason) {
+      await this.prisma.webhookEvent.update({
+        where: { id: event.id },
+        data: {
+          status: WebhookStatus.IGNORED,
+          errorMessage: ignoredReason,
+          processedAt: new Date(),
+          attempts: { increment: 1 },
+        },
+      });
+      return true;
+    }
+
+    await this.enqueueOrderSync(conn.organizationId, conn.id);
+    await this.prisma.webhookEvent.update({
+      where: { id: event.id },
+      data: { status: WebhookStatus.PROCESSED, processedAt: new Date(), attempts: { increment: 1 } },
+    });
+    await this.prisma.syncJobLog.create({
+      data: {
+        organizationId: conn.organizationId,
+        channelConnectionId: conn.id,
+        jobType: 'PROCESS_WEBHOOK',
+        status: SyncJobStatus.COMPLETED,
+        summary: `Webhook ${event.externalEventId}: order ${change.orderId} changed to ${change.orderStatus}; order sync queued`,
+        startedAt: new Date(),
+        finishedAt: new Date(),
+      },
+    });
+    return true;
   }
 
   private async ingestNormalizedOrder(

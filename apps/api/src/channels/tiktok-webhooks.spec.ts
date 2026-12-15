@@ -1,0 +1,413 @@
+import 'reflect-metadata';
+import { createHash } from 'crypto';
+import { Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { Queue } from 'bullmq';
+import { ConnectionStatus, OrderStatus, SalesChannel, SyncJobStatus, WebhookStatus } from '@oms/database';
+import { PrismaService } from '../prisma/prisma.module';
+import { ShopeeAdapter } from './adapters/shopee.adapter';
+import { TikTokShopAdapter } from './adapters/tiktok.adapter';
+import { LazadaAdapter } from './adapters/lazada.adapter';
+import {
+  AUTO_PUSH_SCHEDULE_TIME_LIMIT_MS,
+  ChannelSyncService,
+  JOB_QUEUE_UNAVAILABLE,
+  SIMULATED_CONNECTION_KEY,
+} from './channel-sync.service';
+import { WebhooksController } from './channels.controller';
+import { CryptoService } from './crypto.service';
+
+type Row = Record<string, any>;
+
+function receiver() {
+  const created: Row[] = [];
+  const prisma = {
+    webhookEvent: {
+      findUnique: jest.fn(async (args: Row): Promise<Row | null> => {
+        const key = args.where.provider_externalEventId;
+        return (
+          created.find((row) => row.provider === key.provider && row.externalEventId === key.externalEventId) ?? null
+        );
+      }),
+      create: jest.fn(async (args: Row) => {
+        const row = { id: `evt-${created.length + 1}`, ...args.data };
+        created.push(row);
+        return row;
+      }),
+    },
+  };
+  const sync = {
+    getAdapter: jest.fn(() => ({ verifyWebhookSignature: () => true })),
+    queueReceivedWebhook: jest.fn(async () => undefined),
+  };
+  const controller = new WebhooksController(prisma as unknown as PrismaService, sync as unknown as ChannelSyncService);
+  const post = (body: unknown, raw = JSON.stringify(body)) =>
+    controller.receiveTikTok({ rawBody: Buffer.from(raw) } as any, body);
+  return { controller, created, prisma, sync, post };
+}
+
+function statusChange(notificationId: unknown, orderStatus: string, shopId: unknown = '7495540735365777507'): Row {
+  return {
+    type: 1,
+    tts_notification_id: notificationId,
+    shop_id: shopId,
+    timestamp: 1718305585,
+    data: { is_on_hold_order: false, order_id: '576653688135258178', order_status: orderStatus, update_time: 1718305585 },
+  };
+}
+
+describe('TikTok webhook event id', () => {
+  it('stores two status changes of one order with different notification ids as two events', async () => {
+    const { created, sync, post } = receiver();
+
+    await post(statusChange('7380066284010030890', 'AWAITING_SHIPMENT'));
+    await post(statusChange('7380066284010030891', 'CANCEL'));
+
+    expect(created).toHaveLength(2);
+    expect(created.map((row) => row.provider)).toEqual([SalesChannel.TIKTOK_SHOP, SalesChannel.TIKTOK_SHOP]);
+    expect(sync.queueReceivedWebhook).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('TikTok webhook event id cases', () => {
+  const bodyId = (raw: string) => `sha256:${createHash('sha256').update(Buffer.from(raw)).digest('hex')}`;
+
+  it('ids an event by shop id and notification id, and by the notification id alone without a shop id', async () => {
+    const { created, post } = receiver();
+
+    await post(statusChange('7380066284010030890', 'UNPAID', 7495540735));
+    await post(statusChange(' 7380066284010030891\n', 'UNPAID', ''));
+
+    expect(created.map((row) => row.externalEventId)).toEqual(['7495540735:7380066284010030890', '7380066284010030891']);
+    expect(created[0]).toMatchObject({ shopId: '7495540735', eventType: '1' });
+    expect(created[1].shopId).toBeUndefined();
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['empty', ' '],
+    ['a number', 7380066284010030],
+    ['an object', { id: 'N-1' }],
+    ['an array', ['N-1']],
+  ])('ids an event whose notification id is %s by the SHA-256 of its raw body', async (_kind, notificationId) => {
+    const { created, post } = receiver();
+    const body = { ...statusChange(notificationId, 'UNPAID'), event_id: 'E-1', msg_id: 'M-1' };
+    const raw = JSON.stringify(body);
+
+    await post(body, raw);
+
+    expect(created).toHaveLength(1);
+    expect(created[0].externalEventId).toBe(bodyId(raw));
+  });
+
+  it('stores a retried notification once, answers it with nothing and queues it once', async () => {
+    const { created, sync, post } = receiver();
+    const body = statusChange('7380066284010030890', 'CANCEL');
+
+    await expect(post(body)).resolves.toBeUndefined();
+    await expect(post(body)).resolves.toBeUndefined();
+
+    expect(created).toHaveLength(1);
+    expect(sync.queueReceivedWebhook).toHaveBeenCalledTimes(1);
+  });
+
+  it('stores the same notification id from two shops as two events', async () => {
+    const { created, sync, post } = receiver();
+
+    await post(statusChange('7380066284010030890', 'CANCEL', 'shop-1'));
+    await post(statusChange('7380066284010030890', 'CANCEL', 'shop-2'));
+
+    expect(created.map((row) => row.externalEventId)).toEqual(['shop-1:7380066284010030890', 'shop-2:7380066284010030890']);
+    expect(sync.queueReceivedWebhook).toHaveBeenCalledTimes(2);
+  });
+});
+
+const LIVE_SHOP = 'tt-live';
+const SANDBOX_SHOP = 'tt-sandbox';
+
+function connection(overrides: Row): Row {
+  return {
+    id: 'conn-live',
+    organizationId: 'org-a',
+    channel: SalesChannel.TIKTOK_SHOP,
+    shopId: LIVE_SHOP,
+    isSandbox: false,
+    status: ConnectionStatus.CONNECTED,
+    createdAt: new Date(0),
+    ...overrides,
+  };
+}
+
+function matches(row: Row, where: Row = {}): boolean {
+  return Object.entries(where).every(([key, value]) => row[key] === value);
+}
+
+function processing(options: { configured?: boolean; connections?: Row[] } = {}) {
+  const connections = options.connections ?? [
+    connection({}),
+    connection({ id: 'conn-sandbox', shopId: SANDBOX_SHOP, isSandbox: true }),
+  ];
+  const events: Row[] = [];
+  const logs: Row[] = [];
+  let nextLog = 1;
+  const prisma = {
+    webhookEvent: {
+      findUnique: jest.fn(async (args: Row) => events.find((e) => e.id === args.where.id) ?? null),
+      update: jest.fn(async (args: Row) => {
+        const row = events.find((e) => e.id === args.where.id)!;
+        const { attempts, ...data } = args.data;
+        Object.assign(row, data, { attempts: (row.attempts ?? 0) + (attempts?.increment ?? 0) });
+        return { ...row };
+      }),
+    },
+    channelConnection: {
+      findFirst: jest.fn(async (args: Row = {}) => connections.find((c) => matches(c, args.where)) ?? null),
+    },
+    syncJobLog: {
+      create: jest.fn(async (args: Row) => {
+        const row = { id: `log-${nextLog++}`, ...args.data };
+        logs.push(row);
+        return { ...row };
+      }),
+      delete: jest.fn(async (args: Row) => {
+        const index = logs.findIndex((l) => l.id === args.where.id);
+        return logs.splice(index, 1)[0];
+      }),
+      findFirst: jest.fn(async (args: Row) => logs.find((l) => matches(l, args.where)) ?? null),
+      updateMany: jest.fn(async (args: Row) => {
+        const hit = logs.filter((l) => matches(l, args.where));
+        for (const row of hit) Object.assign(row, args.data);
+        return { count: hit.length };
+      }),
+    },
+    order: { findFirst: jest.fn(async (): Promise<Row | null> => ({ id: 'order-1' })) },
+    $transaction: jest.fn(async () => ({ kind: 'unchanged' })),
+  };
+  const queue = {
+    add: jest.fn(async (_name: string, data: Row, _opts?: Row): Promise<{ id: string | undefined }> => ({ id: data.logId })),
+    getJob: jest.fn(async (_id: string): Promise<Row | undefined> => undefined),
+  };
+  const settings: Record<string, string> =
+    options.configured === false ? {} : { TIKTOK_APP_KEY: 'tt-app', TIKTOK_APP_SECRET: 'tt-secret' };
+  const config = {
+    get: (key: string, fallback?: unknown) => (key in settings ? settings[key] : fallback),
+  } as unknown as ConfigService;
+  const tiktok = new TikTokShopAdapter(config);
+  const normalize = jest.spyOn(tiktok, 'normalizeWebhookPayload');
+  const service = new ChannelSyncService(
+    prisma as unknown as PrismaService,
+    {} as CryptoService,
+    new ShopeeAdapter(config),
+    tiktok,
+    new LazadaAdapter(config),
+    queue as unknown as Queue,
+  );
+  const addEvent = (payload: Row, shopId: string | null = LIVE_SHOP) => {
+    const event = {
+      id: `evt-${events.length + 1}`,
+      provider: SalesChannel.TIKTOK_SHOP,
+      shopId,
+      externalEventId: `${shopId}:N-${events.length + 1}`,
+      eventType: String(payload.type ?? ''),
+      payload,
+      status: WebhookStatus.PENDING,
+    };
+    events.push(event);
+    return event;
+  };
+  const orderSyncAdds = () => queue.add.mock.calls.filter((call) => call[0] === 'sync-orders');
+  const logsOf = (jobType: string) => logs.filter((l) => l.jobType === jobType);
+  return { prisma, queue, service, events, logs, addEvent, normalize, orderSyncAdds, logsOf };
+}
+
+describe('Processing a TikTok webhook of a live shop', () => {
+  beforeEach(() => {
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  it('queues only the order sync of the shop for an order status change', async () => {
+    const t = processing();
+    const event = t.addEvent(statusChange('N-1', 'CANCEL', LIVE_SHOP));
+
+    await t.service.executeWebhookEvent(event.id);
+
+    expect(t.orderSyncAdds()).toHaveLength(1);
+    const [, data, opts] = t.orderSyncAdds()[0];
+    expect(data).toEqual({ logId: 'log-1', organizationId: 'org-a', channelConnectionId: 'conn-live' });
+    expect(opts).toMatchObject({ jobId: 'log-1', deduplication: { id: 'sync-orders-conn-live' } });
+    expect(opts).not.toHaveProperty('delay');
+    expect(t.logsOf('SYNC_ORDERS')).toEqual([
+      expect.objectContaining({ organizationId: 'org-a', channelConnectionId: 'conn-live', status: SyncJobStatus.QUEUED }),
+    ]);
+    expect(t.normalize).not.toHaveBeenCalled();
+    expect(t.prisma.order.findFirst).not.toHaveBeenCalled();
+    expect(t.prisma.$transaction).not.toHaveBeenCalled();
+    expect(t.events[0]).toMatchObject({ status: WebhookStatus.PROCESSED, attempts: 1 });
+    expect(t.events[0].processedAt).toBeInstanceOf(Date);
+    expect(t.logsOf('PROCESS_WEBHOOK')).toEqual([
+      expect.objectContaining({
+        organizationId: 'org-a',
+        channelConnectionId: 'conn-live',
+        status: SyncJobStatus.COMPLETED,
+        summary: `Webhook ${event.externalEventId}: order 576653688135258178 changed to CANCEL; order sync queued`,
+      }),
+    ]);
+  });
+
+  it('joins and starts the pending order sync of the shop instead of adding a second one', async () => {
+    const t = processing();
+    t.logs.push({ id: 'log-pending', organizationId: 'org-a', jobType: 'SYNC_ORDERS', status: SyncJobStatus.QUEUED });
+    const pending = { isDelayed: jest.fn(async () => true), promote: jest.fn(async () => undefined) };
+    t.queue.add.mockResolvedValueOnce({ id: 'log-pending' });
+    t.queue.getJob.mockResolvedValueOnce(pending);
+    const event = t.addEvent(statusChange('N-1', 'AWAITING_SHIPMENT', LIVE_SHOP));
+
+    await t.service.executeWebhookEvent(event.id);
+
+    expect(t.orderSyncAdds()).toHaveLength(1);
+    expect(t.prisma.syncJobLog.delete).toHaveBeenCalledWith({ where: { id: 'log-1' } });
+    expect(t.logsOf('SYNC_ORDERS').map((l) => l.id)).toEqual(['log-pending']);
+    expect(t.queue.getJob).toHaveBeenCalledWith('log-pending');
+    expect(pending.promote).toHaveBeenCalledTimes(1);
+    expect(t.events[0].status).toBe(WebhookStatus.PROCESSED);
+  });
+
+  it.each([
+    ['cancellation status change (type 11)', { ...statusChange('N-1', 'CANCEL'), type: 11 }],
+    ['inventory status change (type 27)', { ...statusChange('N-1', 'CANCEL'), type: 27 }],
+    ['seller deauthorization (type 6)', { type: 6, tts_notification_id: 'N-1', shop_id: LIVE_SHOP, data: {} }],
+    ['type 1 without a string order_id', { type: 1, shop_id: LIVE_SHOP, data: { order_id: 576653688135258, order_status: 'CANCEL' } }],
+    ['type 1 without a string order_status', { type: 1, shop_id: LIVE_SHOP, data: { order_id: 'O-1', order_status: ' ' } }],
+    ['type 1 with data as an array', { type: 1, shop_id: LIVE_SHOP, data: [{ order_id: 'O-1', order_status: 'CANCEL' }] }],
+  ])('ignores a %s', async (_kind, payload) => {
+    const t = processing();
+    const event = t.addEvent(payload);
+
+    await t.service.executeWebhookEvent(event.id);
+
+    expectIgnored(t, 'Only TikTok order status changes are handled');
+  });
+
+  it('ignores an order status change while the app key and secret are not set', async () => {
+    const t = processing({ configured: false });
+    const event = t.addEvent(statusChange('N-1', 'CANCEL', LIVE_SHOP));
+
+    await t.service.executeWebhookEvent(event.id);
+
+    expectIgnored(t, 'TikTok Shop credentials are not configured');
+  });
+
+  it.each([ConnectionStatus.EXPIRED, ConnectionStatus.DISCONNECTED])(
+    'ignores an order status change of a %s shop',
+    async (status) => {
+      const t = processing({ connections: [connection({ status })] });
+      const event = t.addEvent(statusChange('N-1', 'CANCEL', LIVE_SHOP));
+
+      await t.service.executeWebhookEvent(event.id);
+
+      expectIgnored(t, 'Shop is not connected');
+    },
+  );
+
+  function expectIgnored(t: ReturnType<typeof processing>, reason: string) {
+    expect(t.events[0]).toMatchObject({ status: WebhookStatus.IGNORED, errorMessage: reason, attempts: 1 });
+    expect(t.events[0].processedAt).toBeInstanceOf(Date);
+    expect(t.queue.add).not.toHaveBeenCalled();
+    expect(t.logsOf('SYNC_ORDERS')).toEqual([]);
+    expect(t.normalize).not.toHaveBeenCalled();
+    expect(t.prisma.order.findFirst).not.toHaveBeenCalled();
+    expect(t.prisma.$transaction).not.toHaveBeenCalled();
+  }
+
+  function expectQueueFailure(t: ReturnType<typeof processing>) {
+    expect(t.logsOf('SYNC_ORDERS')).toEqual([
+      expect.objectContaining({ status: SyncJobStatus.FAILED, errorMessage: JOB_QUEUE_UNAVAILABLE }),
+    ]);
+    expect(t.events[0]).toMatchObject({ status: WebhookStatus.FAILED, attempts: 1 });
+    expect(t.logsOf('PROCESS_WEBHOOK')).toEqual([]);
+    expect(t.prisma.order.findFirst).not.toHaveBeenCalled();
+  }
+
+  it('fails the event and rejects when the order sync add stalls for 2000 ms', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate'] });
+    const t = processing();
+    t.queue.add.mockImplementation(() => new Promise<never>(() => undefined));
+    const event = t.addEvent(statusChange('N-1', 'CANCEL', LIVE_SHOP));
+
+    let settled = false;
+    const outcome = t.service.executeWebhookEvent(event.id).then(
+      () => {
+        settled = true;
+        return undefined;
+      },
+      (err: unknown) => {
+        settled = true;
+        return err;
+      },
+    );
+    await jest.advanceTimersByTimeAsync(AUTO_PUSH_SCHEDULE_TIME_LIMIT_MS - 1);
+    expect(settled).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
+
+    expect(await outcome).toBeInstanceOf(Error);
+    expectQueueFailure(t);
+  });
+
+  it('fails the event and rejects when the order sync add is refused', async () => {
+    const t = processing();
+    t.queue.add.mockRejectedValueOnce(new Error('connect ECONNREFUSED 10.1.2.3:6379'));
+    const event = t.addEvent(statusChange('N-1', 'CANCEL', LIVE_SHOP));
+
+    const err = await t.service.executeWebhookEvent(event.id).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).not.toContain('10.1.2.3');
+    expectQueueFailure(t);
+  });
+});
+
+describe('Processing a TikTok webhook of a sandbox shop or a simulated one', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it.each([
+    ['a sandbox shop', SANDBOX_SHOP, {}],
+    ['a simulated event of a shop id a live shop also holds', LIVE_SHOP, { [SIMULATED_CONNECTION_KEY]: 'conn-sandbox' }],
+  ])('ingests %s from the payload as before and queues no order sync', async (_kind, shopId, extra) => {
+    const t = processing({
+      connections: [connection({}), connection({ id: 'conn-sandbox', shopId, isSandbox: true })],
+    });
+    const event = t.addEvent({ ...statusChange('N-1', 'CANCEL', shopId), ...extra }, shopId);
+
+    await t.service.executeWebhookEvent(event.id);
+
+    expect(t.normalize).toHaveBeenCalledTimes(1);
+    expect(t.normalize.mock.results[0].value).toMatchObject({
+      externalOrderId: '576653688135258178',
+      status: OrderStatus.CANCELLED,
+      recipientName: 'Khách TikTok Shop',
+    });
+    expect(t.prisma.order.findFirst).toHaveBeenCalledTimes(1);
+    expect(t.orderSyncAdds()).toEqual([]);
+    expect(t.events[0].status).toBe(WebhookStatus.PROCESSED);
+  });
+
+  it.each([
+    ['CANCEL', OrderStatus.CANCELLED],
+    ['ON_HOLD', OrderStatus.NEW],
+    ['AWAITING_SHIPMENT', OrderStatus.CONFIRMED],
+    ['constructor', OrderStatus.NEW],
+    ['__proto__', OrderStatus.NEW],
+  ])('maps the webhook order status %s to %s', (orderStatus, expected) => {
+    const adapter = new TikTokShopAdapter({ get: (_key: string, fallback?: unknown) => fallback } as unknown as ConfigService);
+    expect(adapter.normalizeWebhookPayload(statusChange('N-1', orderStatus))?.status).toBe(expected);
+  });
+});

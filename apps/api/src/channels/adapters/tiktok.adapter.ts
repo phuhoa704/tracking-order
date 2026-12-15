@@ -7,10 +7,13 @@ import {
   NormalizedExternalOrder,
   OAuthTokenResult,
   StockPushItem,
+  StockPushResult,
 } from './channel-adapter.interface';
 import { TikTokApiError, TikTokShopClient } from './tiktok-client';
 import { fetchTikTokOrders } from './tiktok-orders';
-import { oneLine } from './shopee-values';
+import { TikTokListing, fetchTikTokListings } from './tiktok-listings';
+import { pushTikTokStock } from './tiktok-stock';
+import { oneLine, shopeeId } from './shopee-values';
 
 // Vietnam's country code: https://partner.tiktokshop.com/docv2/page/678e3a47bae28f030a8c7523
 export const TIKTOK_VIETNAM_REGION = 'VN';
@@ -38,28 +41,63 @@ function textOf(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
 
+// The order status change webhook's order_status values:
+// https://partner.tiktokshop.com/docv2/page/650300b8a57708028b430b4a
 const TIKTOK_STATUS_MAP: Record<string, OrderStatus> = {
   UNPAID: OrderStatus.NEW,
+  ON_HOLD: OrderStatus.NEW,
   AWAITING_SHIPMENT: OrderStatus.CONFIRMED,
   AWAITING_COLLECTION: OrderStatus.READY_TO_SHIP,
   IN_TRANSIT: OrderStatus.SHIPPING,
   DELIVERED: OrderStatus.DELIVERED,
   COMPLETED: OrderStatus.DELIVERED,
-  CANCELLED: OrderStatus.CANCELLED,
+  CANCEL: OrderStatus.CANCELLED,
 };
+
+function webhookOrderStatus(status: unknown): OrderStatus {
+  return typeof status === 'string' && Object.hasOwn(TIKTOK_STATUS_MAP, status)
+    ? TIKTOK_STATUS_MAP[status]
+    : OrderStatus.NEW;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// tts_notification_id is the documented idempotency key: https://partner.tiktokshop.com/docv2/page/64f1997e93f5dc028e357341
+// Only a string is taken: 19-digit ids lose digits as JS numbers.
+export function tiktokWebhookEventId(body: unknown): string {
+  if (!isRecord(body)) return '';
+  const notificationId = typeof body.tts_notification_id === 'string' ? oneLine(body.tts_notification_id) : '';
+  if (!notificationId) return '';
+  const shopId = shopeeId(body.shop_id);
+  return shopId ? `${shopId}:${notificationId}` : notificationId;
+}
+
+// Order status change is type 1 with data.order_id and data.order_status:
+// https://partner.tiktokshop.com/docv2/page/650300b8a57708028b430b4a
+export function tiktokOrderStatusChange(payload: unknown): { orderId: string; orderStatus: string } | null {
+  if (!isRecord(payload)) return null;
+  if (payload.type !== 1 && payload.type !== '1') return null;
+  const data = payload.data;
+  if (!isRecord(data)) return null;
+  const orderId = typeof data.order_id === 'string' ? oneLine(data.order_id) : '';
+  const orderStatus = typeof data.order_status === 'string' ? oneLine(data.order_status) : '';
+  if (!orderId || !orderStatus) return null;
+  return { orderId, orderStatus };
+}
 
 @Injectable()
 export class TikTokShopAdapter implements IChannelAdapter {
   readonly channel = SalesChannel.TIKTOK_SHOP;
   readonly client: TikTokShopClient;
   private readonly logger = new Logger(TikTokShopAdapter.name);
-  private readonly appKey: string;
-  private readonly appSecret: string;
+
+  private readonly production: boolean;
 
   constructor(config: ConfigService) {
     this.client = new TikTokShopClient(config);
-    this.appKey = config.get<string>('TIKTOK_APP_KEY', '');
-    this.appSecret = config.get<string>('TIKTOK_APP_SECRET', '');
+    this.production = (config.get<string>('NODE_ENV', '') ?? '').trim().toLowerCase() === 'production';
   }
 
   getAuthorizationUrl(state: string): string {
@@ -175,7 +213,16 @@ export class TikTokShopAdapter implements IChannelAdapter {
     return orders;
   }
 
-  // Order endpoints need the shop's cipher (shop_cipher), answered only by Get Authorized Shops:
+  async fetchListings(accessToken: string, shopId: string): Promise<TikTokListing[]> {
+    if (!this.client.isConfigured) throw new Error('TikTok Shop credentials are not configured');
+    if (!accessToken) throw new Error('TikTok shop has no access token');
+    const cipher = await this.shopCipher(accessToken, shopId);
+    const listings = await fetchTikTokListings(this.client, accessToken, cipher);
+    this.logger.log(`Fetched ${listings.length} TikTok Shop listings for shop ${oneLine(shopId)}`);
+    return listings;
+  }
+
+  // Order and product endpoints need the shop's cipher (shop_cipher), answered only by Get Authorized Shops:
   // https://partner.tiktokshop.com/docv2/page/650aa8094a0bb702c06df242
   private async shopCipher(accessToken: string, shopId: string): Promise<string> {
     const shop = (await this.getAuthorizedShops(accessToken)).find((entry) => entry.id === shopId);
@@ -187,29 +234,29 @@ export class TikTokShopAdapter implements IChannelAdapter {
   }
 
   async pushInventory(
-    _accessToken: string,
+    accessToken: string,
     shopId: string,
     items: StockPushItem[],
     isSandbox: boolean,
-  ): Promise<{ updated: number; mode: 'LIVE' | 'SANDBOX' }> {
+  ): Promise<StockPushResult> {
     if (isSandbox || !this.client.isConfigured) {
       this.logger.log(`[SANDBOX] Pushed ${items.length} SKU stock updates to TikTok Shop ${shopId}`);
       return { updated: items.length, mode: 'SANDBOX' };
     }
-    throw new Error('TikTok Shop stock push is not available yet');
+    if (!accessToken) throw new Error('TikTok shop has no access token');
+    const cipher = await this.shopCipher(accessToken, shopId);
+    const { updated, failed } = await pushTikTokStock(this.client, accessToken, cipher, items);
+    this.logger.log(
+      `Pushed stock of ${updated} listing(s) to TikTok Shop ${oneLine(shopId)}, ${failed.length} not taken`,
+    );
+    return { updated, mode: 'LIVE', failed };
   }
 
   verifyWebhookSignature(rawBody: string, signatureHeader: string | undefined): boolean {
-    if (!this.appSecret) return true; // Sandbox/local mode
+    // Without the app secret the webhook cannot be verified, so it is accepted only outside production.
+    if (!this.client.isConfigured) return !this.production;
     if (!signatureHeader) return false;
-    const expected = crypto
-      .createHmac('sha256', this.appSecret)
-      .update(`${this.appKey}${rawBody}`)
-      .digest('hex');
-    const expectedBuf = Buffer.from(expected);
-    const actualBuf = Buffer.from(signatureHeader);
-    if (expectedBuf.length !== actualBuf.length) return false;
-    return crypto.timingSafeEqual(expectedBuf, actualBuf);
+    return this.client.webhookSignatureMatches(rawBody, signatureHeader);
   }
 
   normalizeWebhookPayload(payload: any): NormalizedExternalOrder | null {
@@ -220,7 +267,7 @@ export class TikTokShopAdapter implements IChannelAdapter {
     return {
       externalOrderId: String(orderId),
       channel: SalesChannel.TIKTOK_SHOP,
-      status: TIKTOK_STATUS_MAP[data.order_status] ?? OrderStatus.NEW,
+      status: webhookOrderStatus(data.order_status),
       paymentMethod: data.payment_method === 'PREPAID' ? PaymentMethod.PREPAID : PaymentMethod.COD,
       recipientName: data.recipient_name || 'Khách TikTok Shop',
       recipientPhone: data.recipient_phone || '0980000000',

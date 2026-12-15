@@ -27,12 +27,20 @@ import { FORBIDDEN_ROLE_MESSAGE, membershipRole, Roles, RolesGuard } from '../au
 import { WebhookRateLimitGuard } from '../auth/request-rate-limit';
 import { CryptoService } from './crypto.service';
 import { shopeeId } from './adapters/shopee-values';
-import { ChannelSyncService, isUniqueConstraintError, SIMULATED_CONNECTION_KEY } from './channel-sync.service';
+import {
+  AUTO_PUSH_CHANNELS,
+  ChannelSyncService,
+  isUniqueConstraintError,
+  SIMULATED_CONNECTION_KEY,
+} from './channel-sync.service';
+import { TIKTOK_WEBHOOK_SIGNATURE_HEADER } from './adapters/tiktok-client';
+import { tiktokWebhookEventId } from './adapters/tiktok.adapter';
 import { tokenRefreshFailureOf } from './shopee-token-refresh.service';
 
 export const CHANNEL_MANAGER_ROLES: Role[] = [Role.OWNER, Role.MANAGER];
 export const SHOP_HELD_ELSEWHERE_MESSAGE = 'This shop is already connected by another organization';
 const LIVE_TIKTOK_CONNECT_MESSAGE = 'Live TikTok shops are connected with Connect TikTok Shop';
+const AUTO_PUSH_LIVE_SHOP_MESSAGE = 'Auto push stock needs a live Shopee or TikTok shop';
 
 // Mutable string[] on purpose: Prisma's `notIn` rejects a readonly tuple.
 export const SYNC_LOG_JOB_TYPES: string[] = [
@@ -233,12 +241,12 @@ export class ChannelsController {
       select: { id: true, channel: true, isSandbox: true },
     });
     if (!conn) throw new BadRequestException('Channel connection not found');
-    if (dto.enabled && (conn.channel !== SalesChannel.SHOPEE || conn.isSandbox)) {
-      throw new BadRequestException('Auto push stock needs a live Shopee shop');
+    if (dto.enabled && (!AUTO_PUSH_CHANNELS.includes(conn.channel) || conn.isSandbox)) {
+      throw new BadRequestException(AUTO_PUSH_LIVE_SHOP_MESSAGE);
     }
 
     const { count } = await this.prisma.channelConnection.updateMany({
-      where: dto.enabled ? { ...where, channel: SalesChannel.SHOPEE, isSandbox: false } : where,
+      where: dto.enabled ? { ...where, channel: { in: [...AUTO_PUSH_CHANNELS] }, isSandbox: false } : where,
       data: { autoPushStock: dto.enabled },
     });
     if (count === 0) {
@@ -246,8 +254,8 @@ export class ChannelsController {
         where,
         select: { channel: true, isSandbox: true },
       });
-      if (current && (current.channel !== SalesChannel.SHOPEE || current.isSandbox)) {
-        throw new BadRequestException('Auto push stock needs a live Shopee shop');
+      if (current && (!AUTO_PUSH_CHANNELS.includes(current.channel) || current.isSandbox)) {
+        throw new BadRequestException(AUTO_PUSH_LIVE_SHOP_MESSAGE);
       }
       throw new BadRequestException('Channel connection not found');
     }
@@ -499,14 +507,16 @@ export class WebhooksController {
     return this.handleWebhook(SalesChannel.SHOPEE, req, body, signature);
   }
 
+  // TikTok takes a 200 with an empty body within 3 seconds as delivered:
+  // https://partner.tiktokshop.com/docv2/page/650512b42f024f02be19755f
   @Post('tiktok')
   @HttpCode(200)
   async receiveTikTok(
     @Req() req: RawBodyRequest<Request>,
     @Body() body: any,
-    @Headers('x-tts-signature') signature?: string,
-  ) {
-    return this.handleWebhook(SalesChannel.TIKTOK_SHOP, req, body, signature);
+    @Headers(TIKTOK_WEBHOOK_SIGNATURE_HEADER) signature?: string,
+  ): Promise<void> {
+    await this.handleWebhook(SalesChannel.TIKTOK_SHOP, req, body, signature, tiktokWebhookEventId);
   }
 
   @Post('lazada')
@@ -524,6 +534,7 @@ export class WebhooksController {
     req: RawBodyRequest<Request>,
     body: any,
     signature?: string,
+    eventIdOf?: (body: any) => string,
   ) {
     const adapter = this.syncService.getAdapter(provider);
     const rawBody = req.rawBody?.toString('utf8') ?? '';
@@ -531,12 +542,13 @@ export class WebhooksController {
       throw new UnauthorizedException('Invalid webhook signature');
     }
 
-    const externalEventId =
-      shopeeId(body?.event_id) ||
-      shopeeId(body?.msg_id) ||
-      shopeeId(body?.data?.ordersn) ||
-      shopeeId(body?.data?.order_id) ||
-      webhookBodyEventId(req.rawBody);
+    const externalEventId = eventIdOf
+      ? eventIdOf(body) || webhookBodyEventId(req.rawBody)
+      : shopeeId(body?.event_id) ||
+        shopeeId(body?.msg_id) ||
+        shopeeId(body?.data?.ordersn) ||
+        shopeeId(body?.data?.order_id) ||
+        webhookBodyEventId(req.rawBody);
     const shopId = shopeeId(body?.shop_id) || undefined;
     const eventType = shopeeId(body?.type) || shopeeId(body?.code) || 'ORDER_EVENT';
 

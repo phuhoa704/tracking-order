@@ -275,16 +275,28 @@ describe('webhook signatures with secrets configured', () => {
     expect(h.queue.add).not.toHaveBeenCalled();
   });
 
-  it('accepts a TikTok webhook signed over the raw body', async () => {
+  it('accepts a TikTok webhook signed over the raw body in Authorization with an empty 200', async () => {
+    const res = await postRaw(`${h.baseUrl}/webhooks/tiktok`, raw, {
+      authorization: hmac('tt-secret', `tt-app${raw}`),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('');
+    expect(h.prisma.webhookEvent.create).toHaveBeenCalledTimes(1);
+    expect(h.queue.add).toHaveBeenCalledWith('process-webhook', { webhookEventId: 'evt-new' }, expect.anything());
+  });
+
+  it('rejects a TikTok webhook whose right signature comes only in x-tts-signature with 401 and stores nothing', async () => {
     const res = await postRaw(`${h.baseUrl}/webhooks/tiktok`, raw, {
       'x-tts-signature': hmac('tt-secret', `tt-app${raw}`),
     });
-    expect(res.status).toBe(200);
-    expect(h.prisma.webhookEvent.create).toHaveBeenCalledTimes(1);
+    expect(res.status).toBe(401);
+    expect((await res.json()).message).toBe('Invalid webhook signature');
+    expect(h.prisma.webhookEvent.create).not.toHaveBeenCalled();
+    expect(h.queue.add).not.toHaveBeenCalled();
   });
 
   it.each([
-    ['tiktok', 'x-tts-signature'],
+    ['tiktok', 'authorization'],
     ['lazada', 'authorization'],
   ])('rejects a %s webhook with a wrong-length signature with 401', async (path, header) => {
     const res = await postRaw(`${h.baseUrl}/webhooks/${path}`, raw, { [header]: 'short' });
@@ -296,6 +308,114 @@ describe('webhook signatures with secrets configured', () => {
     const res = await postRaw(`${h.baseUrl}/webhooks/lazada`, raw, {
       authorization: hmac('lz-secret', raw),
     });
+    expect(res.status).toBe(200);
+    expect(h.prisma.webhookEvent.create).toHaveBeenCalledTimes(1);
+  });
+});
+
+// Reproducible example: https://partner.tiktokshop.com/docv2/page/64f1997e93f5dc028e357341
+const TIKTOK_EXAMPLE_BODY =
+  '{"type":1,"tts_notification_id":"7380066284010030890","shop_id":"7495540735365777507","timestamp":1718305585,"data":{"is_on_hold_order":true,"order_id":"576653688135258178","order_status":"UNPAID","update_time":1718305585}}';
+const TIKTOK_EXAMPLE_SIGNATURE = '5dec0f11ec2f6783b8deee53c9ffbf8d024302f7c7e7fa55a35d17629031ac05';
+
+describe.each([
+  ['NODE_ENV unset', { TIKTOK_APP_KEY: 'abcdef', TIKTOK_APP_SECRET: '123' }],
+  ['padded key and secret in development', { TIKTOK_APP_KEY: '  abcdef ', TIKTOK_APP_SECRET: ' 123  ', NODE_ENV: 'development' }],
+])('TikTok webhook signature from the documented example (%s)', (_label, config) => {
+  let h: Harness;
+  beforeAll(async () => {
+    h = await createHarness(config);
+  });
+  afterAll(async () => {
+    await h.app.close();
+  });
+  beforeEach(() => {
+    h.prisma.webhookEvent.create.mockClear();
+    h.queue.add.mockClear();
+  });
+
+  it('accepts the documented signature in Authorization with an empty 200', async () => {
+    const res = await postRaw(`${h.baseUrl}/webhooks/tiktok`, TIKTOK_EXAMPLE_BODY, {
+      authorization: TIKTOK_EXAMPLE_SIGNATURE,
+    });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('');
+    expect(h.prisma.webhookEvent.create).toHaveBeenCalledTimes(1);
+    expect(h.queue.add).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['missing', {}],
+    ['empty', { authorization: '' }],
+    ['uppercase', { authorization: TIKTOK_EXAMPLE_SIGNATURE.toUpperCase() }],
+    ['Bearer-prefixed', { authorization: `Bearer ${TIKTOK_EXAMPLE_SIGNATURE}` }],
+    ['only in x-tts-signature', { 'x-tts-signature': TIKTOK_EXAMPLE_SIGNATURE }],
+    ['wrong', { authorization: hmac('other', `abcdef${TIKTOK_EXAMPLE_BODY}`) }],
+    ['wrong-length', { authorization: 'short' }],
+    [
+      'computed over re-serialized JSON',
+      { authorization: hmac('123', `abcdef${JSON.stringify(JSON.parse(TIKTOK_EXAMPLE_BODY), null, 1)}`) },
+    ],
+  ])('rejects a %s signature with 401 and stores and queues nothing', async (_kind, headers) => {
+    const res = await postRaw(`${h.baseUrl}/webhooks/tiktok`, TIKTOK_EXAMPLE_BODY, headers as Record<string, string>);
+    expect(res.status).toBe(401);
+    expect((await res.json()).message).toBe('Invalid webhook signature');
+    expect(h.prisma.webhookEvent.create).not.toHaveBeenCalled();
+    expect(h.queue.add).not.toHaveBeenCalled();
+  });
+});
+
+describe.each([
+  ['NODE_ENV production', { NODE_ENV: 'production' }],
+  ['key and secret of spaces and a padded Production', { TIKTOK_APP_KEY: '  ', TIKTOK_APP_SECRET: ' ', NODE_ENV: ' Production ' }],
+])('TikTok webhooks without app key and secret in production (%s)', (_label, config) => {
+  let h: Harness;
+  beforeAll(async () => {
+    h = await createHarness(config);
+  });
+  afterAll(async () => {
+    await h.app.close();
+  });
+  beforeEach(() => {
+    h.prisma.webhookEvent.create.mockClear();
+    h.queue.add.mockClear();
+  });
+
+  const raw = '{"type":1,"tts_notification_id":"N-1","shop_id":"tt-a","data":{"order_id":"O-1","order_status":"CANCEL"}}';
+
+  it.each([
+    ['unsigned', {}],
+    ['with an Authorization value', { authorization: hmac('', raw) }],
+    ['with a Bearer Authorization value', { authorization: 'Bearer anything' }],
+  ])('answers 401 to a %s TikTok webhook and stores and queues nothing', async (_kind, headers) => {
+    const res = await postRaw(`${h.baseUrl}/webhooks/tiktok`, raw, headers);
+    expect(res.status).toBe(401);
+    expect((await res.json()).message).toBe('Invalid webhook signature');
+    expect(h.prisma.webhookEvent.create).not.toHaveBeenCalled();
+    expect(h.queue.add).not.toHaveBeenCalled();
+  });
+});
+
+describe.each([
+  ['NODE_ENV unset', {}],
+  ['key and secret of spaces in development', { TIKTOK_APP_KEY: ' ', TIKTOK_APP_SECRET: '   ', NODE_ENV: 'development' }],
+])('TikTok webhooks without app key and secret outside production (%s)', (_label, config) => {
+  let h: Harness;
+  beforeAll(async () => {
+    h = await createHarness(config);
+  });
+  afterAll(async () => {
+    await h.app.close();
+  });
+  beforeEach(() => {
+    h.prisma.webhookEvent.create.mockClear();
+  });
+
+  it.each([
+    ['unsigned', {}],
+    ['with any Authorization value', { authorization: 'Bearer anything' }],
+  ])('accepts a %s TikTok webhook and stores it', async (_kind, headers) => {
+    const res = await postRaw(`${h.baseUrl}/webhooks/tiktok`, '{"shop_id":"tt-a","tts_notification_id":"N-2"}', headers);
     expect(res.status).toBe(200);
     expect(h.prisma.webhookEvent.create).toHaveBeenCalledTimes(1);
   });
