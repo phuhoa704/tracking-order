@@ -28,7 +28,7 @@ import {
 } from './adapters/channel-adapter.interface';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
 import { oneLine } from './adapters/shopee-values';
-import { TikTokShopAdapter, tiktokOrderStatusChange } from './adapters/tiktok.adapter';
+import { TikTokShopAdapter, tiktokOrderStatusChange, tiktokSellerDeauthorization } from './adapters/tiktok.adapter';
 import { LazadaAdapter } from './adapters/lazada.adapter';
 
 export const CHANNEL_SYNC_QUEUE = 'channel-sync';
@@ -1013,7 +1013,8 @@ export class ChannelSyncService {
     }
   }
 
-  // The live order webhook carries only the order id and status, so the shop's order sync reads the order from TikTok.
+  // Lifecycle events change the connection; the live order webhook carries only the order id and status, so an order
+  // status change queues the shop's order sync, which reads the order from TikTok.
   private async handleLiveTikTokWebhook(event: {
     id: string;
     shopId: string | null;
@@ -1028,6 +1029,30 @@ export class ChannelSyncService {
       orderBy: { createdAt: 'asc' },
     });
     if (!conn) return false;
+
+    if (tiktokSellerDeauthorization(event.payload)) {
+      if (!this.tiktokAdapter.client.isConfigured) {
+        await this.ignoreWebhookEvent(event.id, 'TikTok Shop credentials are not configured');
+        return true;
+      }
+      await this.prisma.channelConnection.updateMany({
+        where: { id: conn.id, channel: SalesChannel.TIKTOK_SHOP, isSandbox: false },
+        data: {
+          status: ConnectionStatus.EXPIRED,
+          accessTokenEnc: null,
+          refreshTokenEnc: null,
+          tokenExpiresAt: null,
+          refreshTokenExpiresAt: null,
+        },
+      });
+      await this.completeWebhookEvent(
+        event.id,
+        conn,
+        `Webhook ${event.externalEventId}: the seller removed the TikTok Shop authorization; reconnect the shop`,
+      );
+      this.logger.warn(`TikTok Shop connection ${conn.id}: authorization removed by the seller`);
+      return true;
+    }
 
     const change = tiktokOrderStatusChange(event.payload);
     const ignoredReason = !change

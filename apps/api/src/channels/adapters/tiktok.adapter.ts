@@ -87,6 +87,14 @@ export function tiktokOrderStatusChange(payload: unknown): { orderId: string; or
   return { orderId, orderStatus };
 }
 
+// Seller deauthorization is type 6 (https://partner.tiktokshop.com/docv2/page/65095746defece02be4d749d) or event_type
+// SELLER_DEAUTHORIZATION (https://partner.tiktokshop.com/docv2/page/64f1997e93f5dc028e357341, where the numeric type
+// mapping is not published for every topic); which form a live delivery carries is unverified.
+export function tiktokSellerDeauthorization(payload: unknown): boolean {
+  if (!isRecord(payload)) return false;
+  return payload.type === 6 || payload.type === '6' || payload.event_type === 'SELLER_DEAUTHORIZATION';
+}
+
 @Injectable()
 export class TikTokShopAdapter implements IChannelAdapter {
   readonly channel = SalesChannel.TIKTOK_SHOP;
