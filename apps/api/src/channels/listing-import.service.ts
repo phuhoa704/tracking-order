@@ -5,6 +5,7 @@ import { PrismaService } from '../prisma/prisma.module';
 import { CryptoService } from './crypto.service';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
 import { TikTokShopAdapter } from './adapters/tiktok.adapter';
+import { oneLine } from './adapters/shopee-values';
 import {
   capList,
   listingImportRefusal,
@@ -33,7 +34,17 @@ interface ChannelTexts {
   itemLabel: string;
   modelLabel: string;
   sharedSku: (sku: string) => string;
+  shownSku: (sku: string) => string;
+  unstorable?: string;
   advice: string;
+}
+
+// ProductVariant.sellPrice, InventoryLevel.onHand and StockMovement.quantity are PostgreSQL integer columns.
+const MAX_STORABLE_INT = 2_147_483_647;
+const SHOWN_SKU_MAX = 64;
+
+function storable(value: number): boolean {
+  return Number.isInteger(value) && value >= 0 && value <= MAX_STORABLE_INT;
 }
 
 const SHOPEE_TEXTS: ChannelTexts = {
@@ -42,6 +53,7 @@ const SHOPEE_TEXTS: ChannelTexts = {
   itemLabel: 'item',
   modelLabel: 'model',
   sharedSku: (sku) => `SKU ${sku} on several Shopee models`,
+  shownSku: (sku) => sku,
   advice: 'Set a seller SKU on Shopee and import again, or map them by hand.',
 };
 
@@ -51,6 +63,8 @@ const TIKTOK_TEXTS: ChannelTexts = {
   itemLabel: 'product',
   modelLabel: 'SKU',
   sharedSku: (sku) => `SKU ${sku} on several TikTok Shop SKUs`,
+  shownSku: (sku) => Array.from(oneLine(sku)).slice(0, SHOWN_SKU_MAX).join(''),
+  unstorable: 'TikTok stock or price cannot be stored',
   advice: 'Set a seller SKU on TikTok Shop and import again, or map them by hand.',
 };
 
@@ -157,12 +171,16 @@ export class ListingImportService {
         const plans: Plan[] = [];
         for (const row of rows) {
           const sku = row.sellerSku;
+          if (texts.unstorable && (!storable(row.price) || !storable(row.stock))) {
+            manual(row, texts.unstorable);
+            continue;
+          }
           if (!sku) {
             manual(row, 'no seller SKU');
             continue;
           }
           if ((skuCount.get(sku.toUpperCase()) ?? 0) > 1) {
-            manual(row, texts.sharedSku(sku));
+            manual(row, texts.sharedSku(texts.shownSku(sku)));
             continue;
           }
           const listing = await this.prisma.channelListing.findFirst({
@@ -170,7 +188,7 @@ export class ListingImportService {
             include: { variant: { include: { product: true } } },
           });
           if (listing && listing.variant.product.organizationId !== organizationId) {
-            manual(row, `SKU ${sku} mapped to a variant outside this organization`);
+            manual(row, `SKU ${texts.shownSku(sku)} mapped to a variant outside this organization`);
             continue;
           }
           if (listing) {
@@ -183,7 +201,7 @@ export class ListingImportService {
             take: 2,
           });
           if (variants.length > 1) {
-            manual(row, `SKU ${sku} on several catalog variants`);
+            manual(row, `SKU ${texts.shownSku(sku)} on several catalog variants`);
             continue;
           }
           if (variants.length === 1) {

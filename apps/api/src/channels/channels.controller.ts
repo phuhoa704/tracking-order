@@ -1,9 +1,12 @@
 import {
   BadRequestException,
+  ArgumentsHost,
   Body,
+  Catch,
   ConflictException,
   Controller,
   Delete,
+  ExceptionFilter,
   ForbiddenException,
   Get,
   Headers,
@@ -14,11 +17,12 @@ import {
   RawBodyRequest,
   Req,
   UnauthorizedException,
+  UseFilters,
   UseGuards,
 } from '@nestjs/common';
 import { createHash } from 'crypto';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
 import { IsBoolean, IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
 import { ConnectionStatus, Prisma, Role, SalesChannel, WebhookStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
@@ -36,6 +40,7 @@ import {
 import { TIKTOK_WEBHOOK_SIGNATURE_HEADER } from './adapters/tiktok-client';
 import { tiktokWebhookEventId } from './adapters/tiktok.adapter';
 import { tokenRefreshFailureOf } from './shopee-token-refresh.service';
+import { tiktokAuthorizationEndWarningOf } from './tiktok-token-refresh.service';
 
 export const CHANNEL_MANAGER_ROLES: Role[] = [Role.OWNER, Role.MANAGER];
 export const SHOP_HELD_ELSEWHERE_MESSAGE = 'This shop is already connected by another organization';
@@ -135,6 +140,7 @@ export class ChannelsController {
       where: { organizationId: user.organizationId },
       select: {
         ...CONNECTION_PUBLIC_SELECT,
+        refreshTokenExpiresAt: true,
         _count: { select: { listings: true } },
         listings: { orderBy: { createdAt: 'desc' } },
         syncJobLogs: {
@@ -155,13 +161,14 @@ export class ChannelsController {
             include: { product: { select: { name: true } } },
           });
     const variantById = new Map(variants.map((v) => [v.id, v]));
-    return connections.map(({ syncJobLogs, listings, ...rest }) => ({
+    return connections.map(({ syncJobLogs, listings, refreshTokenExpiresAt, ...rest }) => ({
       ...rest,
       listings: listings.map((listing) => {
         const variant = variantById.get(listing.variantId);
         return variant ? { ...listing, variant } : { ...listing, variantId: null, variant: null };
       }),
       tokenRefreshFailure: tokenRefreshFailureOf(rest, syncJobLogs?.[0]),
+      authorizationEndsAt: tiktokAuthorizationEndWarningOf({ ...rest, refreshTokenExpiresAt }),
     }));
   }
 
@@ -488,6 +495,13 @@ export class ChannelsController {
   }
 }
 
+@Catch(UnauthorizedException)
+export class EmptyUnauthorizedFilter implements ExceptionFilter {
+  catch(_exception: UnauthorizedException, host: ArgumentsHost): void {
+    host.switchToHttp().getResponse<Response>().status(401).send();
+  }
+}
+
 @ApiTags('Webhooks (Public)')
 @UseGuards(WebhookRateLimitGuard)
 @Controller('webhooks')
@@ -509,8 +523,10 @@ export class WebhooksController {
 
   // TikTok takes a 200 with an empty body within 3 seconds as delivered:
   // https://partner.tiktokshop.com/docv2/page/650512b42f024f02be19755f
+  // A refused signature also gets an empty body (401), unlike the JSON 401 of Shopee and Lazada.
   @Post('tiktok')
   @HttpCode(200)
+  @UseFilters(EmptyUnauthorizedFilter)
   async receiveTikTok(
     @Req() req: RawBodyRequest<Request>,
     @Body() body: any,

@@ -6,13 +6,18 @@ import { Queue } from 'bullmq';
 import { ConnectionStatus, OrderStatus, SalesChannel, SyncJobStatus, WebhookStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
-import { TikTokShopAdapter } from './adapters/tiktok.adapter';
+import {
+  TikTokShopAdapter,
+  tiktokSellerDeauthorization,
+  tiktokUpcomingAuthorizationExpiration,
+} from './adapters/tiktok.adapter';
 import { LazadaAdapter } from './adapters/lazada.adapter';
 import {
   AUTO_PUSH_SCHEDULE_TIME_LIMIT_MS,
   ChannelSyncService,
   JOB_QUEUE_UNAVAILABLE,
   SIMULATED_CONNECTION_KEY,
+  TIKTOK_EXPIRATION_TIME_INVALID,
 } from './channel-sync.service';
 import { WebhooksController } from './channels.controller';
 import { CryptoService } from './crypto.service';
@@ -134,6 +139,11 @@ function connection(overrides: Row): Row {
     isSandbox: false,
     status: ConnectionStatus.CONNECTED,
     createdAt: new Date(0),
+    accessTokenEnc: 'enc-access',
+    refreshTokenEnc: 'enc-refresh',
+    tokenExpiresAt: new Date('2026-12-20T00:00:00.000Z'),
+    refreshTokenExpiresAt: new Date('2027-06-01T00:00:00.000Z'),
+    autoPushStock: true,
     ...overrides,
   };
 }
@@ -162,6 +172,11 @@ function processing(options: { configured?: boolean; connections?: Row[] } = {})
     },
     channelConnection: {
       findFirst: jest.fn(async (args: Row = {}) => connections.find((c) => matches(c, args.where)) ?? null),
+      updateMany: jest.fn(async (args: Row) => {
+        const hit = connections.filter((c) => matches(c, args.where));
+        for (const row of hit) Object.assign(row, args.data);
+        return { count: hit.length };
+      }),
     },
     syncJobLog: {
       create: jest.fn(async (args: Row) => {
@@ -217,7 +232,7 @@ function processing(options: { configured?: boolean; connections?: Row[] } = {})
   };
   const orderSyncAdds = () => queue.add.mock.calls.filter((call) => call[0] === 'sync-orders');
   const logsOf = (jobType: string) => logs.filter((l) => l.jobType === jobType);
-  return { prisma, queue, service, events, logs, addEvent, normalize, orderSyncAdds, logsOf };
+  return { prisma, queue, service, connections, events, logs, addEvent, normalize, orderSyncAdds, logsOf };
 }
 
 describe('Processing a TikTok webhook of a live shop', () => {
@@ -282,7 +297,6 @@ describe('Processing a TikTok webhook of a live shop', () => {
   it.each([
     ['cancellation status change (type 11)', { ...statusChange('N-1', 'CANCEL'), type: 11 }],
     ['inventory status change (type 27)', { ...statusChange('N-1', 'CANCEL'), type: 27 }],
-    ['seller deauthorization (type 6)', { type: 6, tts_notification_id: 'N-1', shop_id: LIVE_SHOP, data: {} }],
     ['type 1 without a string order_id', { type: 1, shop_id: LIVE_SHOP, data: { order_id: 576653688135258, order_status: 'CANCEL' } }],
     ['type 1 without a string order_status', { type: 1, shop_id: LIVE_SHOP, data: { order_id: 'O-1', order_status: ' ' } }],
     ['type 1 with data as an array', { type: 1, shop_id: LIVE_SHOP, data: [{ order_id: 'O-1', order_status: 'CANCEL' }] }],
@@ -370,6 +384,441 @@ describe('Processing a TikTok webhook of a live shop', () => {
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).not.toContain('10.1.2.3');
     expectQueueFailure(t);
+  });
+});
+
+function deauthorization(shopId: string = LIVE_SHOP, notificationId = '7327112393057371910'): Row {
+  return {
+    type: 6,
+    tts_notification_id: notificationId,
+    shop_id: shopId,
+    timestamp: 1644412885,
+    data: { message: 'Shop_id {xxx} is deauthorized from your APP by merchant.' },
+  };
+}
+
+describe('Processing a TikTok seller deauthorization', () => {
+  const ERASED = {
+    status: ConnectionStatus.EXPIRED,
+    accessTokenEnc: null,
+    refreshTokenEnc: null,
+    tokenExpiresAt: null,
+    refreshTokenExpiresAt: null,
+  };
+  const LIVE_WHERE = { id: 'conn-live', channel: SalesChannel.TIKTOK_SHOP, isSandbox: false };
+  const SUMMARY = (eventId: string) =>
+    `Webhook ${eventId}: the seller removed the TikTok Shop authorization; reconnect the shop`;
+
+  beforeEach(() => {
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  const { type: _type, ...withoutType } = deauthorization();
+  const forms: [string, Row][] = [
+    ['type 6', deauthorization()],
+    ['type "6"', { ...deauthorization(), type: '6' }],
+    ['event_type SELLER_DEAUTHORIZATION without type', { ...withoutType, event_type: 'SELLER_DEAUTHORIZATION' }],
+  ];
+  const statuses = [ConnectionStatus.CONNECTED, ConnectionStatus.EXPIRED, ConnectionStatus.DISCONNECTED];
+
+  it.each(forms.flatMap(([kind, payload]) => statuses.map((status) => [kind, status, payload] as const)))(
+    'marks a live shop EXPIRED and erases its tokens for %s when the shop is %s',
+    async (_kind, status, payload) => {
+      const t = processing({ connections: [connection({ status })] });
+      const before = { ...t.connections[0] };
+      const event = t.addEvent(payload);
+
+      await t.service.executeWebhookEvent(event.id);
+
+      expect(t.prisma.channelConnection.updateMany).toHaveBeenCalledTimes(1);
+      expect(t.prisma.channelConnection.updateMany).toHaveBeenCalledWith({ where: LIVE_WHERE, data: ERASED });
+      expect(t.connections[0]).toEqual({ ...before, ...ERASED });
+      expect(t.connections[0].autoPushStock).toBe(true);
+      expect(t.queue.add).not.toHaveBeenCalled();
+      expect(t.normalize).not.toHaveBeenCalled();
+      expect(t.prisma.order.findFirst).not.toHaveBeenCalled();
+      expect(t.prisma.$transaction).not.toHaveBeenCalled();
+      expect(t.events[0]).toMatchObject({ status: WebhookStatus.PROCESSED, attempts: 1 });
+      expect(t.events[0].processedAt).toBeInstanceOf(Date);
+      expect(t.logs).toEqual([
+        expect.objectContaining({
+          organizationId: 'org-a',
+          channelConnectionId: 'conn-live',
+          jobType: 'PROCESS_WEBHOOK',
+          status: SyncJobStatus.COMPLETED,
+          summary: SUMMARY(event.externalEventId),
+        }),
+      ]);
+    },
+  );
+
+  it('treats a type 6 body that also carries an order id and status as a deauthorization, not an order change', async () => {
+    const t = processing();
+    const event = t.addEvent({ ...deauthorization(), data: { order_id: '576653688135258178', order_status: 'CANCEL' } });
+
+    await t.service.executeWebhookEvent(event.id);
+
+    expect(t.prisma.channelConnection.updateMany).toHaveBeenCalledWith({ where: LIVE_WHERE, data: ERASED });
+    expect(t.orderSyncAdds()).toEqual([]);
+    expect(t.queue.add).not.toHaveBeenCalled();
+    expect(t.normalize).not.toHaveBeenCalled();
+    expect(t.events[0].status).toBe(WebhookStatus.PROCESSED);
+    expect(t.logsOf('PROCESS_WEBHOOK').map((l) => l.summary)).toEqual([SUMMARY(event.externalEventId)]);
+  });
+
+  it('handles a second deauthorization of the same shop the same way', async () => {
+    const t = processing();
+    const first = t.addEvent(deauthorization(LIVE_SHOP, 'N-1'));
+    const second = t.addEvent(deauthorization(LIVE_SHOP, 'N-2'));
+
+    await t.service.executeWebhookEvent(first.id);
+    await t.service.executeWebhookEvent(second.id);
+
+    expect(t.prisma.channelConnection.updateMany).toHaveBeenCalledTimes(2);
+    expect(t.prisma.channelConnection.updateMany).toHaveBeenNthCalledWith(2, { where: LIVE_WHERE, data: ERASED });
+    expect(t.connections[0]).toMatchObject(ERASED);
+    expect(t.events.map((e) => e.status)).toEqual([WebhookStatus.PROCESSED, WebhookStatus.PROCESSED]);
+    expect(t.logsOf('PROCESS_WEBHOOK').map((l) => l.summary)).toEqual([
+      SUMMARY(first.externalEventId),
+      SUMMARY(second.externalEventId),
+    ]);
+  });
+
+  it('ignores a deauthorization and keeps the connection while the app key and secret are not set', async () => {
+    const t = processing({ configured: false });
+    const before = t.connections.map((c) => ({ ...c }));
+    const event = t.addEvent(deauthorization());
+
+    await t.service.executeWebhookEvent(event.id);
+
+    expect(t.prisma.channelConnection.updateMany).not.toHaveBeenCalled();
+    expect(t.connections).toEqual(before);
+    expect(t.events[0]).toMatchObject({
+      status: WebhookStatus.IGNORED,
+      errorMessage: 'TikTok Shop credentials are not configured',
+      attempts: 1,
+    });
+    expect(t.logs).toEqual([]);
+    expect(t.queue.add).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a sandbox shop', deauthorization(SANDBOX_SHOP), SANDBOX_SHOP],
+    ['a simulated event carrying a live shop id', { ...deauthorization(), [SIMULATED_CONNECTION_KEY]: 'conn-sandbox' }, LIVE_SHOP],
+    ['a shop id OMS does not hold', deauthorization('tt-unknown'), 'tt-unknown'],
+  ])('changes no connection for a deauthorization of %s', async (_kind, payload, shopId) => {
+    const t = processing();
+    const before = t.connections.map((c) => ({ ...c }));
+    const event = t.addEvent(payload, shopId);
+
+    await t.service.executeWebhookEvent(event.id);
+
+    expect(t.prisma.channelConnection.updateMany).not.toHaveBeenCalled();
+    expect(t.connections).toEqual(before);
+    expect(t.events[0]).toMatchObject({ status: WebhookStatus.IGNORED, attempts: 1 });
+    expect(t.logs).toEqual([]);
+    expect(t.queue.add).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['type 16', { ...withoutType, type: 16 }],
+    ['type "06"', { ...withoutType, type: '06' }],
+    ['lower-case event_type seller_deauthorization', { ...withoutType, event_type: 'seller_deauthorization' }],
+  ])('is not a deauthorization: a live shop event with %s is ignored', async (_kind, payload) => {
+    const t = processing();
+    const before = t.connections.map((c) => ({ ...c }));
+    const event = t.addEvent(payload);
+
+    await t.service.executeWebhookEvent(event.id);
+
+    expect(t.prisma.channelConnection.updateMany).not.toHaveBeenCalled();
+    expect(t.connections).toEqual(before);
+    expect(t.events[0]).toMatchObject({
+      status: WebhookStatus.IGNORED,
+      errorMessage: 'Only TikTok order status changes are handled',
+      attempts: 1,
+    });
+    expect(t.queue.add).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['type 6', { type: 6 }],
+    ['type "6"', { type: '6' }],
+    ['event_type SELLER_DEAUTHORIZATION', { event_type: 'SELLER_DEAUTHORIZATION' }],
+    ['type 6 with a message naming nothing', { type: 6, data: { message: 'anything' } }],
+  ])('recognizes a seller deauthorization with %s', (_kind, payload) => {
+    expect(tiktokSellerDeauthorization(payload)).toBe(true);
+  });
+
+  it.each([
+    ['type 16', { type: 16 }],
+    ['type "06"', { type: '06' }],
+    ['type " 6"', { type: ' 6' }],
+    ['type 1', { type: 1 }],
+    ['type 7', { type: 7 }],
+    ['lower-case event_type', { event_type: 'seller_deauthorization' }],
+    ['event_type with spaces', { event_type: ' SELLER_DEAUTHORIZATION ' }],
+    ['a message saying deauthorized', { data: { message: 'Shop_id {xxx} is deauthorized from your APP by merchant.' } }],
+    ['null', null],
+    ['an array', [{ type: 6 }]],
+    ['a string body', '{"type":6}'],
+  ])('does not recognize %s as a seller deauthorization', (_kind, payload) => {
+    expect(tiktokSellerDeauthorization(payload)).toBe(false);
+  });
+});
+
+const EXPIRATION_NOW = new Date('2026-12-15T00:00:00.000Z');
+const AUTH_END = new Date('2027-01-04T00:00:00.000Z');
+const AUTH_END_SECONDS = AUTH_END.getTime() / 1000;
+
+function expiration(expirationTime: unknown = String(AUTH_END_SECONDS), shopId: string = LIVE_SHOP): Row {
+  return {
+    type: 7,
+    tts_notification_id: '7327112393057371911',
+    shop_id: shopId,
+    timestamp: 1644412885,
+    data: {
+      message: 'Your authorization for this shop is about to expire.',
+      expiration_time: expirationTime,
+    },
+  };
+}
+
+describe('Processing a TikTok upcoming authorization expiration', () => {
+  const LIVE_WHERE = {
+    id: 'conn-live',
+    channel: SalesChannel.TIKTOK_SHOP,
+    isSandbox: false,
+    status: ConnectionStatus.CONNECTED,
+    refreshTokenEnc: 'enc-refresh',
+  };
+  const SUMMARY = (eventId: string, end: Date = AUTH_END) =>
+    `Webhook ${eventId}: TikTok Shop authorization ends on ${end.toISOString()}`;
+
+  beforeEach(() => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate'] });
+    jest.setSystemTime(EXPIRATION_NOW);
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  const { type: _type, ...withoutType } = expiration();
+  const forms: [string, Row][] = [
+    ['type 7 with expiration_time a digit string', expiration()],
+    ['type "7"', { ...expiration(), type: '7' }],
+    [
+      'event_type UPCOMING_AUTHORIZATION_EXPIRATION without type and expiration_time a number',
+      { ...withoutType, event_type: 'UPCOMING_AUTHORIZATION_EXPIRATION', data: { expiration_time: AUTH_END_SECONDS } },
+    ],
+    [
+      'type 7 that also carries an order id and status',
+      {
+        ...expiration(),
+        data: { ...expiration().data, order_id: '576653688135258178', order_status: 'CANCEL' },
+      },
+    ],
+  ];
+
+  it.each(forms)('stores the authorization end of a live connected shop for %s', async (_kind, payload) => {
+    const t = processing();
+    const before = { ...t.connections[0] };
+    const event = t.addEvent(payload);
+
+    await t.service.executeWebhookEvent(event.id);
+
+    expect(t.prisma.channelConnection.updateMany).toHaveBeenCalledTimes(1);
+    expect(t.prisma.channelConnection.updateMany).toHaveBeenCalledWith({
+      where: LIVE_WHERE,
+      data: { refreshTokenExpiresAt: AUTH_END },
+    });
+    expect(t.connections[0]).toEqual({ ...before, refreshTokenExpiresAt: AUTH_END });
+    expect(t.queue.add).not.toHaveBeenCalled();
+    expect(t.normalize).not.toHaveBeenCalled();
+    expect(t.prisma.order.findFirst).not.toHaveBeenCalled();
+    expect(t.prisma.$transaction).not.toHaveBeenCalled();
+    expect(t.events[0]).toMatchObject({ status: WebhookStatus.PROCESSED, attempts: 1 });
+    expect(t.events[0].processedAt).toBeInstanceOf(Date);
+    expect(t.logs).toEqual([
+      expect.objectContaining({
+        organizationId: 'org-a',
+        channelConnectionId: 'conn-live',
+        jobType: 'PROCESS_WEBHOOK',
+        status: SyncJobStatus.COMPLETED,
+        summary: SUMMARY(event.externalEventId),
+      }),
+    ]);
+  });
+
+  it('replaces the stored authorization end with the time of a later notice', async () => {
+    const t = processing();
+    const laterEnd = new Date('2027-01-05T00:00:00.000Z');
+    const first = t.addEvent(expiration());
+    const second = t.addEvent(expiration(String(laterEnd.getTime() / 1000)));
+
+    await t.service.executeWebhookEvent(first.id);
+    await t.service.executeWebhookEvent(second.id);
+
+    expect(t.prisma.channelConnection.updateMany).toHaveBeenNthCalledWith(2, {
+      where: LIVE_WHERE,
+      data: { refreshTokenExpiresAt: laterEnd },
+    });
+    expect(t.connections[0].refreshTokenExpiresAt).toEqual(laterEnd);
+    expect(t.events.map((e) => e.status)).toEqual([WebhookStatus.PROCESSED, WebhookStatus.PROCESSED]);
+    expect(t.logsOf('PROCESS_WEBHOOK').map((l) => l.summary)).toEqual([
+      SUMMARY(first.externalEventId),
+      SUMMARY(second.externalEventId, laterEnd),
+    ]);
+  });
+
+  function expectUnchanged(t: ReturnType<typeof processing>, before: Row[], reason: string) {
+    expect(t.prisma.channelConnection.updateMany).not.toHaveBeenCalled();
+    expect(t.connections).toEqual(before);
+    expect(t.events[0]).toMatchObject({ status: WebhookStatus.IGNORED, errorMessage: reason, attempts: 1 });
+    expect(t.events[0].processedAt).toBeInstanceOf(Date);
+    expect(t.logs).toEqual([]);
+    expect(t.queue.add).not.toHaveBeenCalled();
+    expect(t.normalize).not.toHaveBeenCalled();
+  }
+
+  const { data: _data, ...withoutData } = expiration();
+  it.each([
+    ['no data', withoutData],
+    ['data as an array', { ...expiration(), data: [{ expiration_time: String(AUTH_END_SECONDS) }] }],
+    ['no expiration_time', { ...expiration(), data: { message: 'about to expire' } }],
+    ['a fractional expiration_time', expiration(AUTH_END_SECONDS + 0.5)],
+    ['a fractional expiration_time string', expiration(`${AUTH_END_SECONDS}.5`)],
+    ['a negative expiration_time', expiration(-AUTH_END_SECONDS)],
+    ['a negative expiration_time string', expiration(`-${AUTH_END_SECONDS}`)],
+    ['expiration_time 0', expiration(0)],
+    ['an empty expiration_time', expiration('')],
+    ['expiration_time " 1999999999"', expiration(' 1999999999')],
+    ['expiration_time "17e8"', expiration('17e8')],
+    ['expiration_time null', expiration(null)],
+    ['an expiration_time equal to now', expiration(EXPIRATION_NOW.getTime() / 1000)],
+    ['an expiration_time in the past', expiration(String(EXPIRATION_NOW.getTime() / 1000 - 60))],
+  ])('ignores an upcoming expiration with %s and keeps the connection', async (_kind, payload) => {
+    const t = processing();
+    const before = t.connections.map((c) => ({ ...c }));
+    const event = t.addEvent(payload);
+
+    await t.service.executeWebhookEvent(event.id);
+
+    expectUnchanged(t, before, TIKTOK_EXPIRATION_TIME_INVALID);
+  });
+
+  it('ignores an upcoming expiration while the app key and secret are not set', async () => {
+    const t = processing({ configured: false });
+    const before = t.connections.map((c) => ({ ...c }));
+    const event = t.addEvent(expiration());
+
+    await t.service.executeWebhookEvent(event.id);
+
+    expectUnchanged(t, before, 'TikTok Shop credentials are not configured');
+  });
+
+  it.each([ConnectionStatus.EXPIRED, ConnectionStatus.DISCONNECTED])(
+    'ignores an upcoming expiration of a %s live shop',
+    async (status) => {
+      const t = processing({ connections: [connection({ status })] });
+      const before = t.connections.map((c) => ({ ...c }));
+      const event = t.addEvent(expiration());
+
+      await t.service.executeWebhookEvent(event.id);
+
+      expectUnchanged(t, before, 'Shop is not connected');
+    },
+  );
+
+  it.each([
+    ['a sandbox shop', expiration(undefined, SANDBOX_SHOP), SANDBOX_SHOP],
+    ['a simulated event carrying a live shop id', { ...expiration(), [SIMULATED_CONNECTION_KEY]: 'conn-sandbox' }, LIVE_SHOP],
+    ['a shop id OMS does not hold', expiration(undefined, 'tt-unknown'), 'tt-unknown'],
+  ])('changes no connection for an upcoming expiration of %s', async (_kind, payload, shopId) => {
+    const t = processing();
+    const before = t.connections.map((c) => ({ ...c }));
+    const event = t.addEvent(payload, shopId);
+
+    await t.service.executeWebhookEvent(event.id);
+
+    expect(t.prisma.channelConnection.updateMany).not.toHaveBeenCalled();
+    expect(t.connections).toEqual(before);
+    expect(t.events[0]).toMatchObject({ status: WebhookStatus.IGNORED, attempts: 1 });
+    expect(t.logs).toEqual([]);
+    expect(t.queue.add).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['type 17', { ...withoutType, type: 17 }],
+    ['type "07"', { ...withoutType, type: '07' }],
+    ['lower-case event_type upcoming_authorization_expiration', { ...withoutType, event_type: 'upcoming_authorization_expiration' }],
+  ])('is not an upcoming expiration: a live shop event with %s is ignored', async (_kind, payload) => {
+    const t = processing();
+    const before = t.connections.map((c) => ({ ...c }));
+    const event = t.addEvent(payload);
+
+    await t.service.executeWebhookEvent(event.id);
+
+    expectUnchanged(t, before, 'Only TikTok order status changes are handled');
+  });
+
+  it('keeps a reconnect or deauthorization written after the read and ignores the notice', async () => {
+    const t = processing();
+    const reconnected = { refreshTokenEnc: 'enc-refresh-new', refreshTokenExpiresAt: new Date('2027-12-01T00:00:00.000Z') };
+    const original = t.prisma.channelConnection.updateMany.getMockImplementation()!;
+    t.prisma.channelConnection.updateMany.mockImplementationOnce(async (args: Row) => {
+      Object.assign(t.connections[0], reconnected);
+      return original(args);
+    });
+    const event = t.addEvent(expiration());
+
+    await t.service.executeWebhookEvent(event.id);
+
+    expect(t.connections[0]).toMatchObject(reconnected);
+    expect(t.events[0]).toMatchObject({ status: WebhookStatus.IGNORED, errorMessage: 'Shop is not connected', attempts: 1 });
+    expect(t.logs).toEqual([]);
+    expect(t.queue.add).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['type 7 with a digit string', expiration(), AUTH_END],
+    ['type "7" with a number', { type: '7', data: { expiration_time: AUTH_END_SECONDS } }, AUTH_END],
+    [
+      'event_type UPCOMING_AUTHORIZATION_EXPIRATION',
+      { event_type: 'UPCOMING_AUTHORIZATION_EXPIRATION', data: { expiration_time: AUTH_END_SECONDS } },
+      AUTH_END,
+    ],
+    ['type 7 without data', { type: 7 }, null],
+    ['type 7 with a lettered time', { type: 7, data: { expiration_time: '17e8' } }, null],
+  ])('recognizes an upcoming authorization expiration with %s', (_kind, payload, expiresAt) => {
+    expect(tiktokUpcomingAuthorizationExpiration(payload)).toEqual({ expiresAt });
+  });
+
+  it.each([
+    ['type 17', { type: 17 }],
+    ['type "07"', { type: '07' }],
+    ['type " 7"', { type: ' 7' }],
+    ['type 6', { type: 6 }],
+    ['type 1', { type: 1, data: { expiration_time: AUTH_END_SECONDS } }],
+    ['lower-case event_type', { event_type: 'upcoming_authorization_expiration' }],
+    ['event_type with spaces', { event_type: ' UPCOMING_AUTHORIZATION_EXPIRATION ' }],
+    ['only an expiration_time', { data: { expiration_time: AUTH_END_SECONDS } }],
+    ['null', null],
+    ['an array', [{ type: 7 }]],
+    ['a string body', '{"type":7}'],
+  ])('does not recognize %s as an upcoming authorization expiration', (_kind, payload) => {
+    expect(tiktokUpcomingAuthorizationExpiration(payload)).toBeNull();
   });
 });
 

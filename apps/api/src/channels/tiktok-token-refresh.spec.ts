@@ -12,10 +12,12 @@ import { CryptoService } from './crypto.service';
 import { ListingImportService } from './listing-import.service';
 import { ShopeeTokenRefreshService, tokenRefreshFailureOf } from './shopee-token-refresh.service';
 import {
+  TIKTOK_AUTHORIZATION_ENDED_SUMMARY,
   TIKTOK_TOKEN_REFRESH_FAILED_SUMMARY,
   TIKTOK_TOKEN_REFRESH_JOB,
   TIKTOK_TOKEN_REFRESH_SCHEDULER,
   TikTokTokenRefreshService,
+  tiktokAuthorizationEndWarningOf,
 } from './tiktok-token-refresh.service';
 
 type Row = Record<string, any>;
@@ -25,6 +27,9 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 const NEW_EXPIRY = new Date(NOW.getTime() + 7 * DAY);
+const EARLIER_AUTH_END = new Date(NOW.getTime() + 200 * DAY);
+const NEW_AUTH_END = new Date(NOW.getTime() + 365 * DAY);
+const RECONNECT_AUTH_END = new Date(NOW.getTime() + 300 * DAY);
 const APP_KEY = 'tiktok-app-key';
 const APP_SECRET = 'tiktok-app-secret-value';
 const AUTH_HOST = 'https://auth.tiktok-shops.com/';
@@ -51,6 +56,7 @@ function connection(id: string, overrides: Row = {}): Row {
     accessTokenEnc: enc(`access-${id}`),
     refreshTokenEnc: enc(`refresh-${id}`),
     tokenExpiresAt: new Date(NOW.getTime() + 30 * MINUTE),
+    refreshTokenExpiresAt: EARLIER_AUTH_END,
     ...overrides,
   };
 }
@@ -111,6 +117,7 @@ function createTikTok(configured = true) {
       accessToken: `new-access-for-${refreshToken}`,
       refreshToken: `new-${refreshToken}`,
       expiresAt: NEW_EXPIRY,
+      refreshExpiresAt: NEW_AUTH_END,
       shopId,
       shopName: 'Shop VN',
     })),
@@ -183,6 +190,7 @@ describe('TikTokTokenRefreshService', () => {
         expect(row.accessTokenEnc).toBe(enc(`new-access-for-refresh-${id}`));
         expect(row.refreshTokenEnc).toBe(enc(`new-refresh-${id}`));
         expect(row.tokenExpiresAt).toEqual(NEW_EXPIRY);
+        expect(row.refreshTokenExpiresAt).toEqual(NEW_AUTH_END);
         expect(row.status).toBe(ConnectionStatus.CONNECTED);
       }
     });
@@ -242,6 +250,8 @@ describe('TikTokTokenRefreshService', () => {
       expect(rows[0].status).toBe(ConnectionStatus.EXPIRED);
       expect(rows[0].accessTokenEnc).toBe(enc('access-bad1'));
       expect(rows[0].refreshTokenEnc).toBe(enc('refresh-bad1'));
+      expect(rows[0].refreshTokenExpiresAt).toEqual(EARLIER_AUTH_END);
+      expect(rows[1].refreshTokenExpiresAt).toEqual(NEW_AUTH_END);
       expect(rows[1].status).toBe(ConnectionStatus.CONNECTED);
       expect(rows[1].refreshTokenEnc).toBe(enc('new-refresh-good2'));
       expect(prisma.logs).toHaveLength(1);
@@ -279,6 +289,7 @@ describe('TikTokTokenRefreshService', () => {
       await service.refreshDueTokens();
 
       expect(rows[0]).toEqual(before);
+      expect(rows[0].refreshTokenExpiresAt).toEqual(EARLIER_AUTH_END);
       expect(prisma.logs).toHaveLength(0);
       expect(Logger.prototype.warn).toHaveBeenCalledWith(
         `TikTok Shop token refresh of connection flaky will retry: ${error.code}`,
@@ -289,6 +300,7 @@ describe('TikTokTokenRefreshService', () => {
       expect(tiktok.refreshAccessToken).toHaveBeenCalledTimes(2);
       expect(rows[0].accessTokenEnc).toBe(enc('new-access-for-refresh-flaky'));
       expect(rows[0].refreshTokenEnc).toBe(enc('new-refresh-flaky'));
+      expect(rows[0].refreshTokenExpiresAt).toEqual(NEW_AUTH_END);
       expect(rows[0].status).toBe(ConnectionStatus.CONNECTED);
     });
   });
@@ -312,6 +324,7 @@ describe('TikTokTokenRefreshService', () => {
       await service.refreshDueTokens();
 
       expect(rows[0]).toEqual(before);
+      expect(rows[0].refreshTokenExpiresAt).toEqual(EARLIER_AUTH_END);
       expect(rows[1].refreshTokenEnc).toBe(enc('new-refresh-fine'));
       expect(rows[1].status).toBe(ConnectionStatus.CONNECTED);
       expect(prisma.logs).toHaveLength(1);
@@ -383,6 +396,7 @@ describe('TikTokTokenRefreshService', () => {
       await service.refreshDueTokens();
 
       expect(rows[0]).toEqual(before);
+      expect(rows[0].refreshTokenExpiresAt).toEqual(EARLIER_AUTH_END);
       expect(rows[1].refreshTokenEnc).toBe(enc('new-refresh-fine'));
       expect(rows[1].status).toBe(ConnectionStatus.CONNECTED);
       expect(prisma.logs).toHaveLength(1);
@@ -436,6 +450,7 @@ describe('TikTokTokenRefreshService', () => {
       row.accessTokenEnc = enc('reconnected-access');
       row.refreshTokenEnc = enc('reconnected-refresh');
       row.tokenExpiresAt = NEW_EXPIRY;
+      row.refreshTokenExpiresAt = RECONNECT_AUTH_END;
       row.status = ConnectionStatus.CONNECTED;
     }
 
@@ -448,6 +463,7 @@ describe('TikTokTokenRefreshService', () => {
           accessToken: `new-access-for-${refreshToken}`,
           refreshToken: `new-${refreshToken}`,
           expiresAt: new Date(NOW.getTime() + 2 * DAY),
+          refreshExpiresAt: NEW_AUTH_END,
           shopId,
           shopName: 'x',
         };
@@ -458,6 +474,7 @@ describe('TikTokTokenRefreshService', () => {
       expect(rows[0].accessTokenEnc).toBe(enc('reconnected-access'));
       expect(rows[0].refreshTokenEnc).toBe(enc('reconnected-refresh'));
       expect(rows[0].tokenExpiresAt).toEqual(NEW_EXPIRY);
+      expect(rows[0].refreshTokenExpiresAt).toEqual(RECONNECT_AUTH_END);
       expect(prisma.logs).toHaveLength(0);
     });
 
@@ -473,6 +490,7 @@ describe('TikTokTokenRefreshService', () => {
 
       expect(rows[0].status).toBe(ConnectionStatus.CONNECTED);
       expect(rows[0].refreshTokenEnc).toBe(enc('reconnected-refresh'));
+      expect(rows[0].refreshTokenExpiresAt).toEqual(RECONNECT_AUTH_END);
       expect(prisma.logs).toHaveLength(0);
     });
 
@@ -561,6 +579,7 @@ describe('TikTokTokenRefreshService', () => {
       expect(new URL(authUrls[0]).searchParams.get('refresh_token')).toBe('refresh-live');
       expect(rows[0].tokenExpiresAt).toEqual(new Date(expireIn * 1000));
       expect(rows[0].tokenExpiresAt).toEqual(new Date(NOW.getTime() + 7 * DAY));
+      expect(rows[0].refreshTokenExpiresAt).toEqual(new Date((expireIn + 30 * 86_400) * 1000));
       expect(rows[0].accessTokenEnc).toBe(enc('tiktok-new-access'));
       expect(rows[0].refreshTokenEnc).toBe(enc('tiktok-new-refresh'));
       expect(rows[0].status).toBe(ConnectionStatus.CONNECTED);
@@ -638,6 +657,186 @@ describe('TikTokTokenRefreshService', () => {
       for (const secret of [APP_SECRET, 'refresh-echo', 'access-echo', 'auth.tiktok-shops.com', '/api/v2/token/refresh?']) {
         expect(written).not.toContain(secret);
       }
+    });
+  });
+
+  describe('authorization end', () => {
+    const ENDED_A_MINUTE_AGO = new Date(NOW.getTime() - MINUTE);
+
+    function expectEnded(row: Row, before: Row) {
+      expect(row).toEqual({ ...before, status: ConnectionStatus.EXPIRED });
+    }
+
+    function endedLog(id: string, end: Date): Row {
+      return {
+        id: expect.any(String),
+        createdAt: expect.any(Date),
+        organizationId: `org-${id}`,
+        channelConnectionId: id,
+        jobType: 'REFRESH_TOKEN',
+        status: SyncJobStatus.FAILED,
+        summary: TIKTOK_AUTHORIZATION_ENDED_SUMMARY,
+        errorMessage: `TikTok Shop authorization ended on ${end.toISOString()}`,
+        startedAt: expect.any(Date),
+        finishedAt: expect.any(Date),
+      };
+    }
+
+    it('marks a shop whose authorization ended EXPIRED with its tokens kept, without calling TikTok, and still refreshes a due shop', async () => {
+      const rows = [
+        connection('ended', { refreshTokenExpiresAt: ENDED_A_MINUTE_AGO }),
+        connection('endsnow', { refreshTokenExpiresAt: NOW }),
+        connection('due', { refreshTokenExpiresAt: new Date(NOW.getTime() + MINUTE) }),
+      ];
+      const before = rows.map((row) => ({ ...row }));
+      const { service, tiktok, prisma } = build(rows);
+
+      await service.refreshDueTokens();
+
+      expectEnded(rows[0], before[0]);
+      expectEnded(rows[1], before[1]);
+      expect(tiktok.refreshAccessToken).toHaveBeenCalledTimes(1);
+      expect(tiktok.refreshAccessToken).toHaveBeenCalledWith('refresh-due', 'shop-due');
+      expect(rows[2].refreshTokenEnc).toBe(enc('new-refresh-due'));
+      expect(rows[2].status).toBe(ConnectionStatus.CONNECTED);
+      expect(prisma.logs).toEqual([endedLog('ended', ENDED_A_MINUTE_AGO), endedLog('endsnow', NOW)]);
+      for (const log of prisma.logs) expect(log).not.toHaveProperty('payload');
+      expect(tokenRefreshFailureOf(rows[0] as any, prisma.logs[0] as any)).toBeNull();
+    });
+
+    it('refreshes a shop without a stored authorization end as before', async () => {
+      const rows = [connection('noend', { refreshTokenExpiresAt: null })];
+      const { service, tiktok, prisma } = build(rows);
+
+      await service.refreshDueTokens();
+
+      expect(tiktok.refreshAccessToken).toHaveBeenCalledWith('refresh-noend', 'shop-noend');
+      expect(rows[0].status).toBe(ConnectionStatus.CONNECTED);
+      expect(rows[0].refreshTokenExpiresAt).toEqual(NEW_AUTH_END);
+      expect(prisma.logs).toEqual([]);
+    });
+
+    it('leaves sandbox, expired, disconnected and Shopee shops with a past end alone', async () => {
+      const rows = [
+        connection('sandbox', { isSandbox: true, refreshTokenExpiresAt: ENDED_A_MINUTE_AGO }),
+        connection('expired', { status: ConnectionStatus.EXPIRED, refreshTokenExpiresAt: ENDED_A_MINUTE_AGO }),
+        connection('disconnected', { status: ConnectionStatus.DISCONNECTED, refreshTokenExpiresAt: ENDED_A_MINUTE_AGO }),
+        connection('shopee', { channel: SalesChannel.SHOPEE, refreshTokenExpiresAt: ENDED_A_MINUTE_AGO }),
+      ];
+      const before = rows.map((row) => ({ ...row }));
+      const { service, tiktok, prisma } = build(rows);
+
+      await service.refreshDueTokens();
+
+      expect(rows).toEqual(before);
+      expect(tiktok.refreshAccessToken).not.toHaveBeenCalled();
+      expect(prisma.channelConnection.updateMany).not.toHaveBeenCalled();
+      expect(prisma.logs).toEqual([]);
+    });
+
+    it('makes no query without TikTok key and secret', async () => {
+      const rows = [connection('ended', { refreshTokenExpiresAt: ENDED_A_MINUTE_AGO })];
+      const before = rows.map((row) => ({ ...row }));
+      const { service, prisma } = build(rows, { configured: false });
+
+      await service.refreshDueTokens();
+
+      expect(prisma.channelConnection.findMany).not.toHaveBeenCalled();
+      expect(rows).toEqual(before);
+      expect(prisma.logs).toEqual([]);
+    });
+
+    it.each([
+      [
+        'a reconnect',
+        (row: Row) => {
+          row.accessTokenEnc = enc('reconnected-access');
+          row.refreshTokenEnc = enc('reconnected-refresh');
+          row.tokenExpiresAt = NEW_EXPIRY;
+          row.refreshTokenExpiresAt = RECONNECT_AUTH_END;
+        },
+      ],
+      [
+        'a seller deauthorization',
+        (row: Row) => {
+          row.status = ConnectionStatus.EXPIRED;
+          row.accessTokenEnc = null;
+          row.refreshTokenEnc = null;
+          row.tokenExpiresAt = null;
+          row.refreshTokenExpiresAt = null;
+        },
+      ],
+      [
+        'a new authorization end',
+        (row: Row) => {
+          row.refreshTokenExpiresAt = new Date(NOW.getTime() + 20 * DAY);
+        },
+      ],
+    ])('keeps %s written between the read and the write and logs nothing', async (_change, apply) => {
+      const rows = [connection('race', { refreshTokenExpiresAt: ENDED_A_MINUTE_AGO })];
+      const { service, tiktok, prisma } = build(rows);
+      const original = prisma.channelConnection.updateMany.getMockImplementation()!;
+      let afterChange: Row = {};
+      prisma.channelConnection.updateMany.mockImplementationOnce(async (args: Row) => {
+        apply(rows[0]);
+        afterChange = { ...rows[0] };
+        return original(args);
+      });
+
+      await service.refreshDueTokens();
+
+      expect(prisma.channelConnection.updateMany).toHaveBeenCalledTimes(1);
+      expect(rows[0]).toEqual(afterChange);
+      expect(tiktok.refreshAccessToken).not.toHaveBeenCalled();
+      expect(prisma.logs).toEqual([]);
+    });
+
+    it('logs a failed write by connection id and goes on with the other shops', async () => {
+      const rows = [
+        connection('broken', { refreshTokenExpiresAt: ENDED_A_MINUTE_AGO }),
+        connection('ended', { refreshTokenExpiresAt: ENDED_A_MINUTE_AGO }),
+      ];
+      const { service, tiktok, prisma } = build(rows);
+      prisma.channelConnection.updateMany.mockRejectedValueOnce(new TypeError('database unavailable at 10.0.0.5'));
+
+      await service.refreshDueTokens();
+
+      expect(rows[0].status).toBe(ConnectionStatus.CONNECTED);
+      expect(rows[1].status).toBe(ConnectionStatus.EXPIRED);
+      expect(tiktok.refreshAccessToken).not.toHaveBeenCalled();
+      expect(prisma.logs).toEqual([endedLog('ended', ENDED_A_MINUTE_AGO)]);
+      expect(linesAbout('broken')).toEqual([[expect.stringContaining('TypeError')]]);
+      expect(loggerOutput()).not.toContain('10.0.0.5');
+    });
+
+    describe('warning on the card', () => {
+      const live = (overrides: Row = {}) =>
+        ({
+          channel: SalesChannel.TIKTOK_SHOP,
+          isSandbox: false,
+          status: ConnectionStatus.CONNECTED,
+          refreshTokenExpiresAt: new Date(NOW.getTime() + 30 * DAY),
+          ...overrides,
+        }) as Parameters<typeof tiktokAuthorizationEndWarningOf>[0];
+
+      it.each([
+        ['30 days ahead', new Date(NOW.getTime() + 30 * DAY)],
+        ['1 hour ago', new Date(NOW.getTime() - HOUR)],
+      ])('answers an authorization end %s', (_kind, end) => {
+        expect(tiktokAuthorizationEndWarningOf(live({ refreshTokenExpiresAt: end }), NOW)).toEqual(end);
+      });
+
+      it.each([
+        ['an end 30 days and 1 minute ahead', { refreshTokenExpiresAt: new Date(NOW.getTime() + 30 * DAY + MINUTE) }],
+        ['a null end', { refreshTokenExpiresAt: null }],
+        ['a sandbox shop', { isSandbox: true }],
+        ['an EXPIRED shop', { status: ConnectionStatus.EXPIRED }],
+        ['a DISCONNECTED shop', { status: ConnectionStatus.DISCONNECTED }],
+        ['a Shopee shop', { channel: SalesChannel.SHOPEE }],
+        ['a Lazada shop', { channel: SalesChannel.LAZADA }],
+      ])('answers null for %s', (_kind, overrides) => {
+        expect(tiktokAuthorizationEndWarningOf(live(overrides), NOW)).toBeNull();
+      });
     });
   });
 

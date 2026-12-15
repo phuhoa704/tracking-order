@@ -18,6 +18,32 @@ const REFRESH_EVERY_MS = 60 * 60 * 1000;
 const REFRESH_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 export const TIKTOK_TOKEN_REFRESH_FAILED_SUMMARY = 'TikTok Shop token refresh failed';
+export const TIKTOK_AUTHORIZATION_ENDED_SUMMARY = 'TikTok Shop authorization ended';
+
+// The first upcoming authorization expiration webhook arrives 30 days before the end:
+// https://partner.tiktokshop.com/docv2/page/6509579c0fcef602bf11312c
+export const TIKTOK_AUTHORIZATION_WARNING_MS = 30 * 24 * 60 * 60 * 1000;
+
+export function tiktokAuthorizationEndWarningOf(
+  connection: {
+    channel: SalesChannel;
+    isSandbox: boolean;
+    status: ConnectionStatus;
+    refreshTokenExpiresAt: Date | null;
+  },
+  now = new Date(),
+): Date | null {
+  const end = connection.refreshTokenExpiresAt;
+  if (
+    connection.channel !== SalesChannel.TIKTOK_SHOP ||
+    connection.isSandbox ||
+    connection.status !== ConnectionStatus.CONNECTED ||
+    !end
+  ) {
+    return null;
+  }
+  return end.getTime() <= now.getTime() + TIKTOK_AUTHORIZATION_WARNING_MS ? end : null;
+}
 
 interface DueConnection {
   id: string;
@@ -57,6 +83,7 @@ export class TikTokTokenRefreshService implements OnApplicationBootstrap {
   async refreshDueTokens(): Promise<void> {
     if (!this.tiktok.client.isConfigured) return;
 
+    const ended = await this.expireEndedAuthorizations();
     const dueBefore = new Date(Date.now() + REFRESH_WINDOW_MS);
     const connections: DueConnection[] = await this.prisma.channelConnection.findMany({
       where: {
@@ -70,8 +97,60 @@ export class TikTokTokenRefreshService implements OnApplicationBootstrap {
     });
 
     for (const connection of connections) {
+      if (ended.has(connection.id)) continue;
       await this.refreshOne(connection);
     }
+  }
+
+  // The shop keeps its tokens, as after a refused refresh; a reconnect, deauthorization or new end written after the read
+  // matches no row and wins.
+  private async expireEndedAuthorizations(): Promise<Set<string>> {
+    const now = new Date();
+    const rows = await this.prisma.channelConnection.findMany({
+      where: {
+        channel: SalesChannel.TIKTOK_SHOP,
+        isSandbox: false,
+        status: ConnectionStatus.CONNECTED,
+        refreshTokenExpiresAt: { lte: now },
+      },
+      select: { id: true, organizationId: true, refreshTokenEnc: true, refreshTokenExpiresAt: true },
+    });
+
+    const ids = new Set<string>();
+    for (const row of rows) {
+      ids.add(row.id);
+      const end = row.refreshTokenExpiresAt;
+      if (!end) continue;
+      try {
+        const { count } = await this.prisma.channelConnection.updateMany({
+          where: {
+            id: row.id,
+            status: ConnectionStatus.CONNECTED,
+            refreshTokenEnc: row.refreshTokenEnc,
+            refreshTokenExpiresAt: end,
+          },
+          data: { status: ConnectionStatus.EXPIRED },
+        });
+        if (count === 0) continue;
+        await this.prisma.syncJobLog.create({
+          data: {
+            organizationId: row.organizationId,
+            channelConnectionId: row.id,
+            jobType: 'REFRESH_TOKEN',
+            status: SyncJobStatus.FAILED,
+            summary: TIKTOK_AUTHORIZATION_ENDED_SUMMARY,
+            errorMessage: `TikTok Shop authorization ended on ${end.toISOString()}`,
+            startedAt: now,
+            finishedAt: new Date(),
+          },
+        });
+        this.logger.warn(`TikTok Shop authorization of connection ${row.id} ended`);
+      } catch (err) {
+        const name = err instanceof Error ? err.name : 'UnknownError';
+        this.logger.error(`Expiring the TikTok Shop authorization of connection ${row.id} failed: ${name}`);
+      }
+    }
+    return ids;
   }
 
   private async refreshOne(connection: DueConnection): Promise<void> {
@@ -88,6 +167,7 @@ export class TikTokTokenRefreshService implements OnApplicationBootstrap {
           accessTokenEnc: this.crypto.encrypt(tokens.accessToken),
           refreshTokenEnc: this.crypto.encrypt(tokens.refreshToken),
           tokenExpiresAt: tokens.expiresAt,
+          refreshTokenExpiresAt: tokens.refreshExpiresAt ?? null,
         },
       });
     } catch (err) {

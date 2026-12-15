@@ -481,6 +481,7 @@ describe('TikTokShopAdapter token refresh', () => {
       accessToken: 'acc-1',
       refreshToken: 'ref-1',
       expiresAt: new Date(1660556783000),
+      refreshExpiresAt: new Date(1691487031000),
       shopId: 'shop-1',
       shopName: 'Shop VN',
     });

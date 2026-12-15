@@ -347,6 +347,7 @@ model ChannelConnection {
   accessTokenEnc  String?
   refreshTokenEnc String?
   tokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
   lastSyncedAt    DateTime?
   autoPushStock   Boolean          @default(false)
   createdAt       DateTime         @default(now())

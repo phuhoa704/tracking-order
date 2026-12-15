@@ -180,7 +180,8 @@
     "tiktokCallbackDenied": "Ủy quyền TikTok Shop chưa được chấp thuận. Hãy bắt đầu lại từ trang Kênh bán.",
     "tiktokAuthorizeLinkRefused": "Liên kết ủy quyền TikTok Shop không thuộc trang của TikTok Shop nên không được mở.",
     "tiktokExpiredNotice": "Ủy quyền TikTok Shop đã hết hạn. Chủ sở hữu (Owner) hoặc Quản lý (Manager) cần kết nối lại gian hàng.",
-    "tiktokRefreshFailedNotice": "Làm mới token TikTok Shop thất bại ({error}) lúc {time}. Lần kiểm tra tiếp theo sẽ thử lại."
+    "tiktokRefreshFailedNotice": "Làm mới token TikTok Shop thất bại ({error}) lúc {time}. Lần kiểm tra tiếp theo sẽ thử lại.",
+    "tiktokAuthorizationEndsNotice": "Ủy quyền TikTok Shop kết thúc vào {date}. Chủ sở hữu (Owner) hoặc Quản lý (Manager) cần kết nối lại gian hàng trước thời điểm đó."
   },
   "fulfillment": {
     "pendingTitle": "Đơn chờ tạo vận đơn",

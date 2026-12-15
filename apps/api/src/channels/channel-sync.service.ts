@@ -28,11 +28,17 @@ import {
 } from './adapters/channel-adapter.interface';
 import { ShopeeAdapter } from './adapters/shopee.adapter';
 import { oneLine } from './adapters/shopee-values';
-import { TikTokShopAdapter, tiktokOrderStatusChange } from './adapters/tiktok.adapter';
+import {
+  TikTokShopAdapter,
+  tiktokOrderStatusChange,
+  tiktokSellerDeauthorization,
+  tiktokUpcomingAuthorizationExpiration,
+} from './adapters/tiktok.adapter';
 import { LazadaAdapter } from './adapters/lazada.adapter';
 
 export const CHANNEL_SYNC_QUEUE = 'channel-sync';
 export const SIMULATED_CONNECTION_KEY = 'simulatedConnectionId';
+const SIMULATED_WEBHOOK_SANDBOX_ONLY = 'Simulated webhooks are only available for sandbox connections';
 export const ORDER_SYNC_MAX_LOOKBACK_MS = 15 * 24 * 60 * 60_000;
 export const ORDER_SYNC_OVERLAP_MS = 10 * 60_000;
 export const ORDER_SYNC_SPREAD_MS = 5 * 60_000;
@@ -67,6 +73,7 @@ export const AUTO_PUSH_CHANNELS: readonly SalesChannel[] = [SalesChannel.SHOPEE,
 export const AUTO_PUSH_DELAY_MS = 60_000;
 export const AUTO_PUSH_SCHEDULE_TIME_LIMIT_MS = 2_000;
 export const JOB_QUEUE_UNAVAILABLE = 'Job queue is unavailable. Try again in a minute.';
+export const TIKTOK_EXPIRATION_TIME_INVALID = 'TikTok Shop authorization expiration time is missing or not valid';
 
 export function autoPushInventoryDeduplicationId(channelConnectionId: string): string {
   return `auto-push-inventory-${channelConnectionId}`;
@@ -913,6 +920,7 @@ export class ChannelSyncService {
 
     try {
       if (event.provider === SalesChannel.TIKTOK_SHOP && (await this.handleLiveTikTokWebhook(event))) return;
+      if (event.provider === SalesChannel.SHOPEE && (await this.handleLiveShopeeWebhook(event))) return;
       const adapter = this.getAdapter(event.provider);
       const normalized = adapter.normalizeWebhookPayload(event.payload);
       if (!normalized) {
@@ -925,11 +933,12 @@ export class ChannelSyncService {
 
       const payload = event.payload as Record<string, unknown> | null;
       const simulatedConnectionId = payload?.[SIMULATED_CONNECTION_KEY];
+      const simulated = typeof simulatedConnectionId === 'string';
       const conn = !event.shopId
         ? null
-        : typeof simulatedConnectionId === 'string'
+        : simulated
           ? await this.prisma.channelConnection.findFirst({
-              where: { id: simulatedConnectionId, channel: event.provider, shopId: event.shopId },
+              where: { id: simulatedConnectionId, channel: event.provider, shopId: event.shopId, isSandbox: true },
             })
           : await this.prisma.channelConnection.findFirst({
               where: { channel: event.provider, shopId: event.shopId },
@@ -937,17 +946,14 @@ export class ChannelSyncService {
             });
 
       if (!conn) {
-        await this.prisma.webhookEvent.update({
-          where: { id: event.id },
-          data: {
-            status: WebhookStatus.IGNORED,
-            errorMessage: event.shopId
-              ? `No connected ${event.provider} shop ${event.shopId}`
-              : 'Webhook has no shop id',
-            processedAt: new Date(),
-            attempts: { increment: 1 },
-          },
-        });
+        await this.ignoreWebhookEvent(
+          event.id,
+          !event.shopId
+            ? 'Webhook has no shop id'
+            : simulated
+              ? SIMULATED_WEBHOOK_SANDBOX_ONLY
+              : `No connected ${event.provider} shop ${event.shopId}`,
+        );
         return;
       }
 
@@ -1013,7 +1019,9 @@ export class ChannelSyncService {
     }
   }
 
-  // The live order webhook carries only the order id and status, so the shop's order sync reads the order from TikTok.
+  // Lifecycle events change the connection (a deauthorization erases the tokens, an upcoming expiration stores the
+  // authorization end); the live order webhook carries only the order id and status, so an order status change queues
+  // the shop's order sync, which reads the order from TikTok.
   private async handleLiveTikTokWebhook(event: {
     id: string;
     shopId: string | null;
@@ -1029,6 +1037,66 @@ export class ChannelSyncService {
     });
     if (!conn) return false;
 
+    if (tiktokSellerDeauthorization(event.payload)) {
+      if (!this.tiktokAdapter.client.isConfigured) {
+        await this.ignoreWebhookEvent(event.id, 'TikTok Shop credentials are not configured');
+        return true;
+      }
+      await this.prisma.channelConnection.updateMany({
+        where: { id: conn.id, channel: SalesChannel.TIKTOK_SHOP, isSandbox: false },
+        data: {
+          status: ConnectionStatus.EXPIRED,
+          accessTokenEnc: null,
+          refreshTokenEnc: null,
+          tokenExpiresAt: null,
+          refreshTokenExpiresAt: null,
+        },
+      });
+      await this.completeWebhookEvent(
+        event.id,
+        conn,
+        `Webhook ${event.externalEventId}: the seller removed the TikTok Shop authorization; reconnect the shop`,
+      );
+      this.logger.warn(`TikTok Shop connection ${conn.id}: authorization removed by the seller`);
+      return true;
+    }
+
+    const expiration = tiktokUpcomingAuthorizationExpiration(event.payload);
+    if (expiration) {
+      const expiresAt = expiration.expiresAt;
+      const ignored = !this.tiktokAdapter.client.isConfigured
+        ? 'TikTok Shop credentials are not configured'
+        : conn.status !== ConnectionStatus.CONNECTED
+          ? 'Shop is not connected'
+          : !expiresAt || expiresAt.getTime() <= Date.now()
+            ? TIKTOK_EXPIRATION_TIME_INVALID
+            : null;
+      if (ignored || !expiresAt) {
+        await this.ignoreWebhookEvent(event.id, ignored);
+        return true;
+      }
+      const { count } = await this.prisma.channelConnection.updateMany({
+        where: {
+          id: conn.id,
+          channel: SalesChannel.TIKTOK_SHOP,
+          isSandbox: false,
+          status: ConnectionStatus.CONNECTED,
+          refreshTokenEnc: conn.refreshTokenEnc,
+        },
+        data: { refreshTokenExpiresAt: expiresAt },
+      });
+      if (count === 0) {
+        await this.ignoreWebhookEvent(event.id, 'Shop is not connected');
+        return true;
+      }
+      await this.completeWebhookEvent(
+        event.id,
+        conn,
+        `Webhook ${event.externalEventId}: TikTok Shop authorization ends on ${expiresAt.toISOString()}`,
+      );
+      return true;
+    }
+
     const change = tiktokOrderStatusChange(event.payload);
     const ignoredReason = !change
       ? 'Only TikTok order status changes are handled'
@@ -1038,21 +1106,64 @@ export class ChannelSyncService {
           ? 'Shop is not connected'
           : null;
     if (!change || ignoredReason) {
-      await this.prisma.webhookEvent.update({
-        where: { id: event.id },
-        data: {
-          status: WebhookStatus.IGNORED,
-          errorMessage: ignoredReason,
-          processedAt: new Date(),
-          attempts: { increment: 1 },
-        },
-      });
+      await this.ignoreWebhookEvent(event.id, ignoredReason);
       return true;
     }
 
     await this.enqueueOrderSync(conn.organizationId, conn.id);
+    await this.completeWebhookEvent(
+      event.id,
+      conn,
+      `Webhook ${event.externalEventId}: order ${change.orderId} changed to ${change.orderStatus}; order sync queued`,
+    );
+    return true;
+  }
+
+  // The Shopee push format is unverified, so the payload is not read; the shop's order sync reads the orders from Shopee.
+  private async handleLiveShopeeWebhook(event: {
+    id: string;
+    shopId: string | null;
+    externalEventId: string;
+    payload: Prisma.JsonValue;
+  }): Promise<boolean> {
+    if (!event.shopId) return false;
+    const payload = event.payload as Record<string, unknown> | null;
+    if (typeof payload?.[SIMULATED_CONNECTION_KEY] === 'string') return false;
+    const conn = await this.prisma.channelConnection.findFirst({
+      where: { channel: SalesChannel.SHOPEE, shopId: event.shopId, isSandbox: false },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (!conn) return false;
+
+    const ignoredReason = !this.shopeeAdapter.client.isConfigured
+      ? 'Shopee credentials are not configured'
+      : conn.status !== ConnectionStatus.CONNECTED
+        ? 'Shop is not connected'
+        : null;
+    if (ignoredReason) {
+      await this.ignoreWebhookEvent(event.id, ignoredReason);
+      return true;
+    }
+
+    await this.enqueueOrderSync(conn.organizationId, conn.id);
+    await this.completeWebhookEvent(event.id, conn, `Webhook ${event.externalEventId}: order sync queued`);
+    return true;
+  }
+
+  private async ignoreWebhookEvent(webhookEventId: string, errorMessage: string | null): Promise<void> {
     await this.prisma.webhookEvent.update({
-      where: { id: event.id },
+      where: { id: webhookEventId },
+      data: { status: WebhookStatus.IGNORED, errorMessage, processedAt: new Date(), attempts: { increment: 1 } },
+    });
+  }
+
+  private async completeWebhookEvent(
+    webhookEventId: string,
+    conn: { id: string; organizationId: string },
+    summary: string,
+  ): Promise<void> {
+    await this.prisma.webhookEvent.update({
+      where: { id: webhookEventId },
       data: { status: WebhookStatus.PROCESSED, processedAt: new Date(), attempts: { increment: 1 } },
     });
     await this.prisma.syncJobLog.create({
@@ -1061,12 +1172,11 @@ export class ChannelSyncService {
         channelConnectionId: conn.id,
         jobType: 'PROCESS_WEBHOOK',
         status: SyncJobStatus.COMPLETED,
-        summary: `Webhook ${event.externalEventId}: order ${change.orderId} changed to ${change.orderStatus}; order sync queued`,
+        summary,
         startedAt: new Date(),
         finishedAt: new Date(),
       },
     });
-    return true;
   }
 
   private async ingestNormalizedOrder(
