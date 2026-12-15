@@ -117,6 +117,7 @@ export class TikTokOAuthService {
       accessTokenEnc: this.crypto.encrypt(tokens.accessToken),
       refreshTokenEnc: this.crypto.encrypt(tokens.refreshToken),
       tokenExpiresAt: tokens.expiresAt,
+      refreshTokenExpiresAt: tokens.refreshExpiresAt ?? null,
     };
 
     try {

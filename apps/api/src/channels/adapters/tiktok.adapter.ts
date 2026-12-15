@@ -122,6 +122,7 @@ export class TikTokShopAdapter implements IChannelAdapter {
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken,
       expiresAt: tokens.expiresAt,
+      refreshExpiresAt: tokens.refreshExpiresAt,
       shopId: shopId ?? '',
       shopName: oneLine(tokens.sellerName) || 'TikTok Shop',
     };
@@ -162,6 +163,7 @@ export class TikTokShopAdapter implements IChannelAdapter {
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken,
       expiresAt: tokens.expiresAt,
+      refreshExpiresAt: tokens.refreshExpiresAt,
       shopId,
       shopName: oneLine(tokens.sellerName) || 'TikTok Shop',
     };

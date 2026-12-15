@@ -4,6 +4,8 @@ export interface OAuthTokenResult {
   accessToken: string;
   refreshToken: string;
   expiresAt: Date;
+  /** TikTok only: absolute date the refresh token, and so the shop's authorization, ends. */
+  refreshExpiresAt?: Date;
   shopId: string;
   shopName: string;
 }
