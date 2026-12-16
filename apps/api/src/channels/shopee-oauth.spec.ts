@@ -268,6 +268,18 @@ describe('without Shopee credentials', () => {
 describe('completing the Shopee authorization', () => {
   it.each(MANAGERS)('creates the live connection with encrypted tokens and the shop name for %s', async (user) => {
     const state = await authorize(user);
+    let exchangeAt = 0;
+    adapter.exchangeAuthCode.mockImplementationOnce(async (_code: string, shopId: string) => {
+      exchangeAt = Date.now();
+      return {
+        accessToken: 'live-access-token',
+        refreshToken: 'live-refresh-token',
+        expiresAt: TOKEN_EXPIRY,
+        shopId,
+        shopName: `Shopee shop ${shopId}`,
+      };
+    });
+    const sentAt = Date.now();
     const res = await callback(user, { code: AUTH_CODE, shopId: '123456', state });
     expect(res.status).toBe(201);
 
@@ -278,6 +290,11 @@ describe('completing the Shopee authorization', () => {
     expect(args.where).toEqual({
       organizationId_channel_shopId: { organizationId: ORG, channel: SalesChannel.SHOPEE, shopId: '123456' },
     });
+    const authorizedAt = args.update.lastAuthorizedAt;
+    expect(authorizedAt).toBeInstanceOf(Date);
+    expect(authorizedAt.getTime()).toBeGreaterThanOrEqual(sentAt);
+    expect(authorizedAt.getTime()).toBeLessThanOrEqual(exchangeAt);
+    expect(args.create.lastAuthorizedAt).toEqual(authorizedAt);
     const written = {
       shopName: 'Real Shop Name',
       isSandbox: false,
@@ -285,6 +302,7 @@ describe('completing the Shopee authorization', () => {
       accessTokenEnc: 'enc(live-access-token)',
       refreshTokenEnc: 'enc(live-refresh-token)',
       tokenExpiresAt: TOKEN_EXPIRY,
+      lastAuthorizedAt: authorizedAt,
     };
     expect(args.update).toMatchObject(written);
     expect(args.create).toMatchObject({
@@ -304,6 +322,7 @@ describe('completing the Shopee authorization', () => {
       isSandbox: false,
       tokenExpiresAt: TOKEN_EXPIRY.toISOString(),
     });
+    expect(body).not.toHaveProperty('lastAuthorizedAt');
     const text = JSON.stringify(body);
     expect(text).not.toContain('live-access-token');
     expect(text).not.toContain('live-refresh-token');

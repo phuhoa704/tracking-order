@@ -61,6 +61,7 @@ export class ShopeeOAuthService {
   }
 
   async completeCallback(user: AuthUser, dto: ShopeeCallbackDto) {
+    const authorizedAt = new Date();
     this.assertConfigured();
     if (!(await takeOAuthState(this.queue, STATE_KEY_PREFIX, dto.state, user))) {
       throw new BadRequestException(INVALID_STATE_MESSAGE);
@@ -94,6 +95,7 @@ export class ShopeeOAuthService {
       accessTokenEnc: this.crypto.encrypt(tokens.accessToken),
       refreshTokenEnc: this.crypto.encrypt(tokens.refreshToken),
       tokenExpiresAt: tokens.expiresAt,
+      lastAuthorizedAt: authorizedAt,
     };
 
     try {
