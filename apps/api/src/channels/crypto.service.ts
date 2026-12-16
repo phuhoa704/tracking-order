@@ -2,12 +2,28 @@ import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
 
+const EXAMPLE_ENCRYPTION_KEY = 'dev-oms-aes256-encryption-secret-key-32bytes';
+
 @Injectable()
 export class CryptoService {
   private readonly key: Buffer;
 
   constructor(config: ConfigService) {
-    const rawKey = config.get<string>('ENCRYPTION_KEY', 'dev-oms-aes256-encryption-secret-key-32bytes');
+    const rawKey = config.get<string>('ENCRYPTION_KEY', EXAMPLE_ENCRYPTION_KEY);
+    const configuredKey = (rawKey ?? '').trim();
+    const shopeeConfigured =
+      (config.get<string>('SHOPEE_PARTNER_ID', '') ?? '').trim() !== '' ||
+      (config.get<string>('SHOPEE_PARTNER_KEY', '') ?? '').trim() !== '';
+    const tiktokConfigured =
+      (config.get<string>('TIKTOK_APP_KEY', '') ?? '').trim() !== '' ||
+      (config.get<string>('TIKTOK_APP_SECRET', '') ?? '').trim() !== '';
+    if ((shopeeConfigured || tiktokConfigured) && (configuredKey === '' || configuredKey === EXAMPLE_ENCRYPTION_KEY)) {
+      throw new Error(
+        shopeeConfigured
+          ? 'ENCRYPTION_KEY must be set to a secret value when Shopee credentials are configured'
+          : 'ENCRYPTION_KEY must be set to a secret value when TikTok Shop credentials are configured',
+      );
+    }
     this.key = crypto.createHash('sha256').update(rawKey).digest();
   }
 

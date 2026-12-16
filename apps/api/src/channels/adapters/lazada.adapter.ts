@@ -25,10 +25,12 @@ export class LazadaAdapter implements IChannelAdapter {
   private readonly logger = new Logger(LazadaAdapter.name);
   private readonly appKey: string;
   private readonly appSecret: string;
+  private readonly production: boolean;
 
   constructor(config: ConfigService) {
     this.appKey = config.get<string>('LAZADA_APP_KEY', '');
-    this.appSecret = config.get<string>('LAZADA_APP_SECRET', '');
+    this.appSecret = (config.get<string>('LAZADA_APP_SECRET', '') ?? '').trim();
+    this.production = (config.get<string>('NODE_ENV', '') ?? '').trim().toLowerCase() === 'production';
   }
 
   getAuthorizationUrl(state: string): string {
@@ -107,10 +109,14 @@ export class LazadaAdapter implements IChannelAdapter {
   }
 
   verifyWebhookSignature(rawBody: string, signatureHeader: string | undefined): boolean {
-    if (!this.appSecret) return true;
+    // Without the app secret the webhook cannot be verified, so it is accepted only outside production.
+    if (!this.appSecret) return !this.production;
     if (!signatureHeader) return false;
     const expected = crypto.createHmac('sha256', this.appSecret).update(rawBody).digest('hex');
-    return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signatureHeader));
+    const expectedBuf = Buffer.from(expected);
+    const actualBuf = Buffer.from(signatureHeader);
+    if (expectedBuf.length !== actualBuf.length) return false;
+    return crypto.timingSafeEqual(expectedBuf, actualBuf);
   }
 
   normalizeWebhookPayload(payload: any): NormalizedExternalOrder | null {

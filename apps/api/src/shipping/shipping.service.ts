@@ -1,25 +1,51 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import {
-  CarrierCode,
-  OrderStatus,
-  ShipmentStatus,
-  StockMovementType,
-} from '@oms/database';
+  BadRequestException,
+  HttpException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { CarrierCode, OrderStatus, ShipmentStatus } from '@oms/database';
 import { PrismaService } from '../prisma/prisma.module';
+import { ChannelSyncService } from '../channels/channel-sync.service';
 import { CryptoService } from '../channels/crypto.service';
+import { lockOrder, moveOrderStock, OrderStockStep } from '../orders/order-stock';
 import { ICarrierAdapter, NormalizedTrackingEvent } from './adapters/carrier-adapter.interface';
 import { GhnAdapter } from './adapters/ghn.adapter';
 import { GhtkAdapter } from './adapters/ghtk.adapter';
 import { ViettelPostAdapter } from './adapters/vtp.adapter';
+import { hashWebhookSecret, isWebhookSecret } from './carrier-webhook-secret';
+
+const WAYBILL_STATUSES = new Set<OrderStatus>([OrderStatus.NEW, OrderStatus.CONFIRMED, OrderStatus.PACKING]);
+
+// Prisma messages quote query arguments such as the recipient phone and address, and a carrier error may quote
+// a token or the carrier's answer, so only OMS's own refusals reach the waybill result.
+export function waybillErrorText(err: unknown): string {
+  return err instanceof HttpException ? err.message : 'Failed to create waybill';
+}
+
+export function waybillFailureName(err: unknown): string {
+  if (!(err instanceof Error)) return 'UnknownError';
+  const name = err.name || 'Error';
+  if (name.startsWith('PrismaClient')) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === 'string' && code !== '') return `${name} ${code}`;
+  }
+  return name;
+}
 
 @Injectable()
 export class ShippingService {
+  private readonly logger = new Logger(ShippingService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly crypto: CryptoService,
     private readonly ghnAdapter: GhnAdapter,
     private readonly ghtkAdapter: GhtkAdapter,
     private readonly vtpAdapter: ViettelPostAdapter,
+    private readonly channelSync: ChannelSyncService,
   ) {}
 
   getAdapter(carrier: CarrierCode): ICarrierAdapter {
@@ -88,8 +114,10 @@ export class ShippingService {
     const isSandbox = conn?.isSandbox ?? true;
 
     const results: { orderId: string; orderCode: string; trackingNumber?: string; error?: string }[] = [];
+    const movedVariantIds: string[] = [];
 
     for (const orderId of orderIds) {
+      let orderCode = 'N/A';
       try {
         const order = await this.prisma.order.findFirst({
           where: { id: orderId, organizationId },
@@ -99,12 +127,21 @@ export class ShippingService {
           results.push({ orderId, orderCode: 'N/A', error: 'Order not found' });
           continue;
         }
+        orderCode = order.orderCode;
         if (order.trackingNumber) {
           results.push({
             orderId: order.id,
             orderCode: order.orderCode,
             trackingNumber: order.trackingNumber,
             error: 'Already has tracking number',
+          });
+          continue;
+        }
+        if (!WAYBILL_STATUSES.has(order.status)) {
+          results.push({
+            orderId: order.id,
+            orderCode: order.orderCode,
+            error: `Order status ${order.status} cannot get a waybill`,
           });
           continue;
         }
@@ -142,43 +179,31 @@ export class ShippingService {
           isSandbox,
         );
 
-        await this.prisma.$transaction(async (tx) => {
-          // If order is still NEW, reserve stock before moving to READY_TO_SHIP
-          if (order.status === OrderStatus.NEW) {
-            for (const item of order.items) {
-              const level = await tx.inventoryLevel.findUnique({
-                where: { warehouseId_variantId: { warehouseId: order.warehouseId, variantId: item.variantId } },
-              });
-              const available = (level?.onHand ?? 0) - (level?.reserved ?? 0);
-              if (available < item.quantity) {
-                throw new BadRequestException(`Insufficient stock for SKU ${item.sku}`);
-              }
-              await tx.inventoryLevel.update({
-                where: { warehouseId_variantId: { warehouseId: order.warehouseId, variantId: item.variantId } },
-                data: { reserved: { increment: item.quantity } },
-              });
-              await tx.stockMovement.create({
-                data: {
-                  warehouseId: order.warehouseId,
-                  variantId: item.variantId,
-                  type: StockMovementType.RESERVE,
-                  quantity: item.quantity,
-                  referenceId: order.id,
-                  note: `Reserved on waybill creation (${waybill.trackingNumber})`,
-                },
-              });
-            }
+        const moved = await this.prisma.$transaction(async (tx) => {
+          await lockOrder(tx, orderId, organizationId);
+          const locked = await tx.order.findFirst({
+            where: { id: orderId, organizationId },
+            include: { items: true },
+          });
+          if (!locked) throw new NotFoundException('Order not found');
+          if (locked.trackingNumber) throw new BadRequestException('Already has tracking number');
+          if (!WAYBILL_STATUSES.has(locked.status)) {
+            throw new BadRequestException(`Order status ${locked.status} cannot get a waybill`);
           }
+
+          const steps = await moveOrderStock(tx, locked, OrderStatus.READY_TO_SHIP, {
+            refuseShortage: locked.status === OrderStatus.NEW,
+          });
 
           await tx.shipment.create({
             data: {
               organizationId,
-              orderId: order.id,
+              orderId: locked.id,
               carrier,
               trackingNumber: waybill.trackingNumber,
               status: ShipmentStatus.CREATED,
               shippingFee: waybill.shippingFee,
-              codAmount: order.codAmount,
+              codAmount: locked.codAmount,
               weightGrams,
               serviceName: waybill.serviceName,
               rawResponse: waybill.rawResponse,
@@ -195,7 +220,7 @@ export class ShippingService {
           });
 
           await tx.order.update({
-            where: { id: order.id },
+            where: { id: locked.id },
             data: {
               status: OrderStatus.READY_TO_SHIP,
               carrierCode: carrier,
@@ -203,7 +228,7 @@ export class ShippingService {
               shippingFee: waybill.shippingFee,
               statusHistory: {
                 create: {
-                  fromState: order.status,
+                  fromState: locked.status,
                   toState: OrderStatus.READY_TO_SHIP,
                   note: `Created ${carrier} waybill ${waybill.trackingNumber}`,
                   changedBy: userEmail,
@@ -211,16 +236,26 @@ export class ShippingService {
               },
             },
           });
+
+          return steps.length ? locked.items.map((i) => i.variantId) : [];
         });
+        movedVariantIds.push(...moved);
 
         results.push({
           orderId: order.id,
           orderCode: order.orderCode,
           trackingNumber: waybill.trackingNumber,
         });
-      } catch (err: any) {
-        results.push({ orderId, orderCode: orderId, error: err.message || 'Failed to create waybill' });
+      } catch (err: unknown) {
+        if (!(err instanceof HttpException)) {
+          this.logger.warn(`Waybill for ${orderCode} failed: ${waybillFailureName(err)}`);
+        }
+        results.push({ orderId, orderCode, error: waybillErrorText(err) });
       }
+    }
+
+    if (movedVariantIds.length > 0) {
+      await this.channelSync.scheduleAutomaticStockPush(organizationId, movedVariantIds);
     }
 
     return { carrier, count: results.filter((r) => !r.error).length, results };
@@ -265,22 +300,41 @@ export class ShippingService {
     };
   }
 
-  async applyTrackingEvent(event: NormalizedTrackingEvent) {
+  async authenticateWebhook(carrier: CarrierCode, token: unknown): Promise<string> {
+    if (!isWebhookSecret(token)) throw new UnauthorizedException('Invalid webhook token');
+    const connection = await this.prisma.carrierConnection.findUnique({
+      where: { webhookSecretHash: hashWebhookSecret(token) },
+      select: { carrier: true, organizationId: true },
+    });
+    if (!connection || connection.carrier !== carrier) {
+      throw new UnauthorizedException('Invalid webhook token');
+    }
+    return connection.organizationId;
+  }
+
+  async applyTrackingEvent(event: NormalizedTrackingEvent, organizationId: string) {
     const shipment = await this.prisma.shipment.findUnique({
       where: {
         carrier_trackingNumber: {
           carrier: event.carrier,
           trackingNumber: event.trackingNumber,
         },
+        organizationId,
       },
-      include: { order: { include: { items: true } } },
     });
 
     if (!shipment) {
       throw new NotFoundException(`Shipment ${event.carrier}/${event.trackingNumber} not found`);
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const { shipment: updated, movedVariantIds } = await this.prisma.$transaction(async (tx) => {
+      await lockOrder(tx, shipment.orderId, shipment.organizationId);
+      const order = await tx.order.findFirst({
+        where: { id: shipment.orderId, organizationId: shipment.organizationId },
+        include: { items: true },
+      });
+      if (!order) throw new NotFoundException('Order not found');
+
       await tx.shipment.update({
         where: { id: shipment.id },
         data: {
@@ -296,30 +350,12 @@ export class ShippingService {
         },
       });
 
-      const order = shipment.order;
       let targetOrderStatus: OrderStatus | null = null;
-
       if (
         (event.status === ShipmentStatus.PICKED || event.status === ShipmentStatus.IN_TRANSIT || event.status === ShipmentStatus.DELIVERING) &&
         order.status === OrderStatus.READY_TO_SHIP
       ) {
         targetOrderStatus = OrderStatus.SHIPPING;
-        for (const item of order.items) {
-          await tx.inventoryLevel.update({
-            where: { warehouseId_variantId: { warehouseId: order.warehouseId, variantId: item.variantId } },
-            data: { onHand: { decrement: item.quantity }, reserved: { decrement: item.quantity } },
-          });
-          await tx.stockMovement.create({
-            data: {
-              warehouseId: order.warehouseId,
-              variantId: item.variantId,
-              type: StockMovementType.DEDUCT,
-              quantity: -item.quantity,
-              referenceId: order.id,
-              note: `Picked up by ${event.carrier} (${event.trackingNumber})`,
-            },
-          });
-        }
       } else if (event.status === ShipmentStatus.DELIVERED && order.status !== OrderStatus.DELIVERED) {
         targetOrderStatus = OrderStatus.DELIVERED;
       } else if (event.status === ShipmentStatus.DELIVERY_FAILED) {
@@ -328,23 +364,13 @@ export class ShippingService {
         targetOrderStatus = OrderStatus.RETURNING;
       } else if (event.status === ShipmentStatus.RETURNED && order.status !== OrderStatus.RETURNED) {
         targetOrderStatus = OrderStatus.RETURNED;
-        for (const item of order.items) {
-          await tx.inventoryLevel.update({
-            where: { warehouseId_variantId: { warehouseId: order.warehouseId, variantId: item.variantId } },
-            data: { onHand: { increment: item.quantity } },
-          });
-          await tx.stockMovement.create({
-            data: {
-              warehouseId: order.warehouseId,
-              variantId: item.variantId,
-              type: StockMovementType.RESTOCK,
-              quantity: item.quantity,
-              referenceId: order.id,
-              note: `Restocked from ${event.carrier} return (${event.trackingNumber})`,
-            },
-          });
-        }
-        if (order.customerId) {
+      }
+
+      let steps: OrderStockStep[] = [];
+      if (targetOrderStatus && targetOrderStatus !== order.status) {
+        steps = await moveOrderStock(tx, order, targetOrderStatus, { refuseShortage: false });
+
+        if (targetOrderStatus === OrderStatus.RETURNED && order.customerId) {
           const cust = await tx.customer.update({
             where: { id: order.customerId },
             data: { returnedOrders: { increment: 1 } },
@@ -353,9 +379,7 @@ export class ShippingService {
             await tx.customer.update({ where: { id: order.customerId }, data: { riskFlag: true } });
           }
         }
-      }
 
-      if (targetOrderStatus && targetOrderStatus !== order.status) {
         await tx.order.update({
           where: { id: order.id },
           data: {
@@ -372,10 +396,18 @@ export class ShippingService {
         });
       }
 
-      return tx.shipment.findUnique({
-        where: { id: shipment.id },
-        include: { events: { orderBy: { occurredAt: 'desc' } }, order: true },
-      });
+      return {
+        shipment: await tx.shipment.findUnique({
+          where: { id: shipment.id },
+          include: { events: { orderBy: { occurredAt: 'desc' } }, order: true },
+        }),
+        movedVariantIds: steps.length ? order.items.map((i) => i.variantId) : [],
+      };
     });
+
+    if (movedVariantIds.length > 0) {
+      await this.channelSync.scheduleAutomaticStockPush(shipment.organizationId, movedVariantIds);
+    }
+    return updated;
   }
 }

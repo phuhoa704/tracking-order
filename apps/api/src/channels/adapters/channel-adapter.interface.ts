@@ -4,6 +4,8 @@ export interface OAuthTokenResult {
   accessToken: string;
   refreshToken: string;
   expiresAt: Date;
+  /** TikTok only: absolute date the refresh token, and so the shop's authorization, ends. */
+  refreshExpiresAt?: Date;
   shopId: string;
   shopName: string;
 }
@@ -41,18 +43,38 @@ export interface StockPushItem {
   availableStock: number;
 }
 
+export interface StockPushFailure {
+  externalSku: string;
+  reason: string;
+}
+
+export interface StockPushResult {
+  updated: number;
+  mode: 'LIVE' | 'SANDBOX';
+  /** Listings the marketplace did not take; their last pushed stock stays as it was. */
+  failed?: StockPushFailure[];
+}
+
 export interface IChannelAdapter {
   readonly channel: SalesChannel;
   getAuthorizationUrl(state: string): string;
   exchangeAuthCode(code: string, shopId?: string): Promise<OAuthTokenResult>;
+  /** Tokens for a sandbox shop; never calls the marketplace. */
+  sandboxConnectTokens?(shopId: string): OAuthTokenResult;
   refreshAccessToken(refreshToken: string, shopId: string): Promise<OAuthTokenResult>;
-  fetchRecentOrders(accessToken: string, shopId: string, isSandbox: boolean): Promise<NormalizedExternalOrder[]>;
+  /** `since`: only orders updated at or after this time; adapters without a time filter ignore it. */
+  fetchRecentOrders(
+    accessToken: string,
+    shopId: string,
+    isSandbox: boolean,
+    since?: Date,
+  ): Promise<NormalizedExternalOrder[]>;
   pushInventory(
     accessToken: string,
     shopId: string,
     items: StockPushItem[],
     isSandbox: boolean,
-  ): Promise<{ updated: number; mode: 'LIVE' | 'SANDBOX' }>;
-  verifyWebhookSignature(rawBody: string, signatureHeader: string | undefined, url?: string): boolean;
+  ): Promise<StockPushResult>;
+  verifyWebhookSignature(rawBody: string, signatureHeader: string | undefined): boolean;
   normalizeWebhookPayload(payload: any): NormalizedExternalOrder | null;
 }

@@ -11,3 +11,8 @@ allowBuilds:
   "@parcel/watcher": false
   "@scarf/scarf": false
   "msgpackr-extract": false
+
+overrides:
+  "next>postcss": "^8.5.34"
+  "@prisma/config>deepmerge-ts": "^8.0.2"
+  "@prisma/config>effect": "^3.22.6"

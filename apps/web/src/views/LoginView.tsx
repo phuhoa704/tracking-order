@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 import { useTranslations } from 'next-intl';
+import { LOGIN_RATE_LIMITED, LOGIN_UNAVAILABLE } from '@/hooks/useAuth';
 import { Lock, Mail, ArrowRight } from 'lucide-react';
 import { LanguageSwitcher } from '@/components/LanguageSwitcher';
 
@@ -52,7 +53,11 @@ export function LoginView({ authError, loggingIn, onLogin }: Props) {
 
         {authError && (
           <div className="mb-5 rounded-xl bg-red-50 px-3.5 py-2.5 text-sm text-error border border-red-200">
-            {authError}
+            {authError === LOGIN_RATE_LIMITED
+              ? t('tooManyAttempts')
+              : authError === LOGIN_UNAVAILABLE
+                ? t('signInUnavailable')
+                : authError}
           </div>
         )}
 

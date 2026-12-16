@@ -279,6 +279,7 @@ model Order {
   reconciliationItems CodReconciliationItem[]
 
   @@unique([organizationId, orderCode])
+  @@unique([organizationId, channel, externalOrderId])
   @@index([organizationId, status])
   @@index([organizationId, channel])
   @@index([recipientPhone])
@@ -346,7 +347,10 @@ model ChannelConnection {
   accessTokenEnc  String?
   refreshTokenEnc String?
   tokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  lastAuthorizedAt DateTime?
   lastSyncedAt    DateTime?
+  autoPushStock   Boolean          @default(false)
   createdAt       DateTime         @default(now())
   updatedAt       DateTime         @updatedAt
 
@@ -355,6 +359,7 @@ model ChannelConnection {
   syncJobLogs  SyncJobLog[]
 
   @@unique([organizationId, channel, shopId])
+  @@unique([channel, shopId])
   @@index([organizationId])
 }
 
@@ -435,16 +440,18 @@ enum ShipmentStatus {
 }
 
 model CarrierConnection {
-  id             String           @id @default(cuid())
-  organizationId String
-  carrier        CarrierCode
-  accountName    String
-  shopId         String?
-  apiTokenEnc    String?
-  isSandbox      Boolean          @default(true)
-  status         ConnectionStatus @default(CONNECTED)
-  createdAt      DateTime         @default(now())
-  updatedAt      DateTime         @updatedAt
+  id                 String           @id @default(cuid())
+  organizationId     String
+  carrier            CarrierCode
+  accountName        String
+  shopId             String?
+  apiTokenEnc        String?
+  webhookSecretHash  String?          @unique
+  webhookSecretSetAt DateTime?
+  isSandbox          Boolean          @default(true)
+  status             ConnectionStatus @default(CONNECTED)
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 

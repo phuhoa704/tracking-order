@@ -21,6 +21,10 @@ const jetbrainsMono = JetBrains_Mono({
 export const metadata: Metadata = {
   title: 'VietOMS — Omnichannel Order Management',
   description: 'Vietnam Omnichannel Order, Inventory, and 3PL Fulfillment Management System',
+  icons: {
+    icon: '/images/loading-truck.png',
+    apple: '/images/loading-truck.png',
+  },
 };
 
 export default async function RootLayout({ children }: { children: React.ReactNode }) {

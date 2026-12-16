@@ -8,8 +8,18 @@ import {
   ICarrierAdapter,
   NormalizedTrackingEvent,
 } from './carrier-adapter.interface';
+import {
+  CARRIER_CODE_MAX_LENGTH,
+  CARRIER_TEXT_MAX_LENGTH,
+  CarrierStatusMap,
+  carrierStatus,
+  carrierTime,
+  firstCarrierCode,
+  firstCarrierText,
+  isPlainObject,
+} from './carrier-payload';
 
-const GHN_STATUS_MAP: Record<string, ShipmentStatus> = {
+const GHN_STATUS_MAP: CarrierStatusMap = {
   ready_to_pick: ShipmentStatus.CREATED,
   picking: ShipmentStatus.PICKING,
   picked: ShipmentStatus.PICKED,
@@ -81,20 +91,28 @@ export class GhnAdapter implements ICarrierAdapter {
     };
   }
 
-  normalizeTrackingWebhook(payload: any): NormalizedTrackingEvent | null {
-    const trackingNumber = payload?.OrderCode || payload?.order_code || payload?.trackingNumber;
+  normalizeTrackingWebhook(payload: unknown): NormalizedTrackingEvent | null {
+    if (!isPlainObject(payload)) return null;
+    const trackingNumber = firstCarrierText(
+      CARRIER_CODE_MAX_LENGTH,
+      payload.OrderCode,
+      payload.order_code,
+      payload.trackingNumber,
+    );
     if (!trackingNumber) return null;
 
-    const rawStatus = String(payload?.Status || payload?.status || '').toLowerCase();
-    const status = GHN_STATUS_MAP[rawStatus] ?? ShipmentStatus.IN_TRANSIT;
+    const rawStatus = firstCarrierCode(payload.Status, payload.status).toLowerCase();
+    const status = carrierStatus(GHN_STATUS_MAP, rawStatus);
+    if (!status) return null;
 
     return {
       carrier: CarrierCode.GHN,
-      trackingNumber: String(trackingNumber),
+      trackingNumber,
       status,
-      description: payload?.Description || payload?.Reason || `GHN status: ${rawStatus || status}`,
-      location: payload?.Warehouse || payload?.location || 'Bưu cục GHN',
-      occurredAt: payload?.Time ? new Date(payload.Time) : new Date(),
+      description:
+        firstCarrierText(CARRIER_TEXT_MAX_LENGTH, payload.Description, payload.Reason) || `GHN status: ${rawStatus}`,
+      location: firstCarrierText(CARRIER_TEXT_MAX_LENGTH, payload.Warehouse, payload.location) || 'Bưu cục GHN',
+      occurredAt: carrierTime(payload.Time, new Date()),
     };
   }
 }

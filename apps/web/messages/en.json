@@ -38,7 +38,9 @@
     "password": "Password",
     "signingIn": "Signing in...",
     "signIn": "Sign In",
-    "demoAccount": "Demo account:"
+    "demoAccount": "Demo account:",
+    "tooManyAttempts": "Too many sign-in attempts. Try again later.",
+    "signInUnavailable": "Sign-in is temporarily unavailable. Try again later."
   },
   "kpi": {
     "activeOrders": "Active Orders",
@@ -133,6 +135,7 @@
     "syncOrders": "Sync Orders",
     "pushStock": "Push Stock",
     "simulateWebhook": "Simulate Webhook",
+    "importListings": "Import Listings",
     "connectTitle": "Connect Marketplace Store (OAuth / Sandbox)",
     "shopIdPlaceholder": "Shop ID (e.g. 992100)",
     "storeNamePlaceholder": "Store Name",
@@ -147,12 +150,38 @@
     "masterSku": "Master SKU",
     "lastPushed": "Last Pushed Stock",
     "logsTitle": "BullMQ Sync & Webhook Logs",
+    "allJobTypes": "All",
     "recentWebhooks": "Recent Webhook Events:",
     "jobType": "Job Type",
     "summaryError": "Summary / Error",
     "retry": "Retry",
     "allStores": "All Connected Stores",
-    "noLogs": "No sync jobs yet. Click \"Sync Orders\", \"Push Stock\", or \"Simulate Webhook\" above."
+    "noLogs": "No sync jobs yet. Click \"Sync Orders\", \"Push Stock\", or \"Simulate Webhook\" above.",
+    "connectShopee": "Connect Shopee shop",
+    "shopeeConnecting": "Connecting your Shopee shop…",
+    "shopeeConnected": "Shopee shop {name} connected",
+    "shopeeCallbackFailed": "Could not connect the Shopee shop",
+    "shopeeCallbackMissing": "Shopee did not return an authorization code and shop. Start again from Channels.",
+    "shopeeAuthorizeLinkRefused": "The Shopee authorization link is not on Shopee's partner site, so it was not opened.",
+    "backToChannels": "Back to Channels",
+    "expiredNotice": "Shopee authorization expired. An Owner or Manager must reconnect the shop.",
+    "refreshFailedNotice": "Shopee token refresh failed ({error}) at {time}. The next check tries again.",
+    "reconnect": "Reconnect",
+    "autoPushStock": "Auto push stock",
+    "autoPushStockOn": "Auto push stock: On",
+    "autoPushStockOff": "Auto push stock: Off",
+    "autoPushStockTurnedOn": "Auto push stock turned on for {shop}",
+    "autoPushStockTurnedOff": "Auto push stock turned off for {shop}",
+    "connectTikTok": "Connect TikTok Shop",
+    "tiktokConnecting": "Connecting your TikTok Shop…",
+    "tiktokConnected": "TikTok Shop {name} connected",
+    "tiktokCallbackFailed": "Could not connect the TikTok Shop",
+    "tiktokCallbackMissing": "TikTok Shop did not return an authorization code. Start again from Channels.",
+    "tiktokCallbackDenied": "The TikTok Shop authorization was not approved. Start again from Channels.",
+    "tiktokAuthorizeLinkRefused": "The TikTok Shop authorization link is not on TikTok Shop's site, so it was not opened.",
+    "tiktokExpiredNotice": "TikTok Shop authorization expired. An Owner or Manager must reconnect the shop.",
+    "tiktokRefreshFailedNotice": "TikTok Shop token refresh failed ({error}) at {time}. The next check tries again.",
+    "tiktokAuthorizationEndsNotice": "TikTok Shop authorization ends on {date}. An Owner or Manager must reconnect the shop before then."
   },
   "fulfillment": {
     "pendingTitle": "Pending Waybill Creation",
@@ -181,7 +210,17 @@
     "delivered": "Delivered",
     "failed": "Failed",
     "restockReturn": "Restock Return",
-    "noShipments": "No shipments created yet. Select an order above and click \"Create Waybill(s)\"."
+    "noShipments": "No shipments created yet. Select an order above and click \"Create Waybill(s)\".",
+    "webhookUrlLabel": "Webhook URL",
+    "webhookNotSet": "Not set: this carrier cannot report tracking yet",
+    "webhookSetAt": "Set {time}",
+    "makeWebhookUrl": "Make webhook URL",
+    "replaceWebhookUrl": "Replace webhook URL",
+    "webhookUrlOnce": "Shown only once. Copy it now and register it in the {carrier} portal.",
+    "copy": "Copy",
+    "webhookUrlMade": "{carrier} webhook URL made. Copy it now: it is shown only once.",
+    "webhookUrlCopied": "Webhook URL copied",
+    "webhookCopyFailed": "Could not copy. Select the URL and copy it by hand."
   },
   "cod": {
     "pendingCod": "Pending COD",
@@ -274,6 +313,10 @@
     "settleCodTitle": "Confirm & Settle COD Batch?",
     "settleCodDesc": "Batch {ref} with actual COD of {amount} will be finalized and all matched orders will be marked as COD settled.",
     "removeItemTitle": "Remove Order Item?",
-    "removeItemDesc": "Are you sure you want to remove this product line from the draft order?"
+    "removeItemDesc": "Are you sure you want to remove this product line from the draft order?",
+    "makeWebhookTitle": "Make {carrier} webhook URL?",
+    "makeWebhookDesc": "OMS makes a secret webhook URL for {carrier} and shows it only once. Register it in the {carrier} portal so tracking updates reach OMS.",
+    "replaceWebhookTitle": "Replace {carrier} webhook URL?",
+    "replaceWebhookDesc": "The current {carrier} webhook URL stops working at once: {carrier} tracking updates are refused until you register the new URL in the {carrier} portal."
   }
 }

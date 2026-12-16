@@ -38,7 +38,9 @@
     "password": "Mật khẩu",
     "signingIn": "Đang đăng nhập...",
     "signIn": "Đăng nhập",
-    "demoAccount": "Tài khoản demo:"
+    "demoAccount": "Tài khoản demo:",
+    "tooManyAttempts": "Quá nhiều lần thử đăng nhập. Vui lòng thử lại sau.",
+    "signInUnavailable": "Đăng nhập tạm thời không khả dụng. Vui lòng thử lại sau."
   },
   "kpi": {
     "activeOrders": "Đơn hàng hoạt động",
@@ -133,6 +135,7 @@
     "syncOrders": "Đồng bộ đơn",
     "pushStock": "Đẩy tồn kho",
     "simulateWebhook": "Giả lập Webhook",
+    "importListings": "Nhập sản phẩm từ Shopee",
     "connectTitle": "Kết nối gian hàng TMĐT (OAuth / Sandbox)",
     "shopIdPlaceholder": "Mã gian hàng (vd: 992100)",
     "storeNamePlaceholder": "Tên gian hàng",
@@ -147,12 +150,38 @@
     "masterSku": "SKU kho chuẩn",
     "lastPushed": "Tồn đẩy gần nhất",
     "logsTitle": "Nhật ký BullMQ Sync & Webhook",
+    "allJobTypes": "Tất cả",
     "recentWebhooks": "Webhook gần đây:",
     "jobType": "Loại tác vụ",
     "summaryError": "Tóm tắt / Lỗi",
     "retry": "Thử lại",
     "allStores": "Tất cả gian hàng",
-    "noLogs": "Chưa có tác vụ đồng bộ nào. Nhấn \"Đồng bộ đơn\", \"Đẩy tồn kho\" hoặc \"Giả lập Webhook\"."
+    "noLogs": "Chưa có tác vụ đồng bộ nào. Nhấn \"Đồng bộ đơn\", \"Đẩy tồn kho\" hoặc \"Giả lập Webhook\".",
+    "connectShopee": "Kết nối shop Shopee",
+    "shopeeConnecting": "Đang kết nối shop Shopee…",
+    "shopeeConnected": "Đã kết nối shop Shopee {name}",
+    "shopeeCallbackFailed": "Không thể kết nối shop Shopee",
+    "shopeeCallbackMissing": "Shopee không trả về mã ủy quyền và gian hàng. Hãy bắt đầu lại từ trang Kênh bán.",
+    "shopeeAuthorizeLinkRefused": "Liên kết ủy quyền Shopee không thuộc trang đối tác của Shopee nên không được mở.",
+    "backToChannels": "Quay lại Kênh bán",
+    "expiredNotice": "Ủy quyền Shopee đã hết hạn. Chủ sở hữu (Owner) hoặc Quản lý (Manager) cần kết nối lại gian hàng.",
+    "refreshFailedNotice": "Làm mới token Shopee thất bại ({error}) lúc {time}. Lần kiểm tra tiếp theo sẽ thử lại.",
+    "reconnect": "Kết nối lại",
+    "autoPushStock": "Tự động đẩy tồn kho",
+    "autoPushStockOn": "Tự động đẩy tồn kho: Bật",
+    "autoPushStockOff": "Tự động đẩy tồn kho: Tắt",
+    "autoPushStockTurnedOn": "Đã bật tự động đẩy tồn kho cho {shop}",
+    "autoPushStockTurnedOff": "Đã tắt tự động đẩy tồn kho cho {shop}",
+    "connectTikTok": "Kết nối TikTok Shop",
+    "tiktokConnecting": "Đang kết nối TikTok Shop…",
+    "tiktokConnected": "Đã kết nối TikTok Shop {name}",
+    "tiktokCallbackFailed": "Không thể kết nối TikTok Shop",
+    "tiktokCallbackMissing": "TikTok Shop không trả về mã ủy quyền. Hãy bắt đầu lại từ trang Kênh bán.",
+    "tiktokCallbackDenied": "Ủy quyền TikTok Shop chưa được chấp thuận. Hãy bắt đầu lại từ trang Kênh bán.",
+    "tiktokAuthorizeLinkRefused": "Liên kết ủy quyền TikTok Shop không thuộc trang của TikTok Shop nên không được mở.",
+    "tiktokExpiredNotice": "Ủy quyền TikTok Shop đã hết hạn. Chủ sở hữu (Owner) hoặc Quản lý (Manager) cần kết nối lại gian hàng.",
+    "tiktokRefreshFailedNotice": "Làm mới token TikTok Shop thất bại ({error}) lúc {time}. Lần kiểm tra tiếp theo sẽ thử lại.",
+    "tiktokAuthorizationEndsNotice": "Ủy quyền TikTok Shop kết thúc vào {date}. Chủ sở hữu (Owner) hoặc Quản lý (Manager) cần kết nối lại gian hàng trước thời điểm đó."
   },
   "fulfillment": {
     "pendingTitle": "Đơn chờ tạo vận đơn",
@@ -181,7 +210,17 @@
     "delivered": "Đã giao",
     "failed": "Thất bại",
     "restockReturn": "Hoàn kho",
-    "noShipments": "Chưa có vận đơn nào. Chọn đơn ở trên và nhấn \"Tạo vận đơn\"."
+    "noShipments": "Chưa có vận đơn nào. Chọn đơn ở trên và nhấn \"Tạo vận đơn\".",
+    "webhookUrlLabel": "URL webhook",
+    "webhookNotSet": "Chưa có: ĐVVC này chưa thể gửi cập nhật vận đơn",
+    "webhookSetAt": "Đã tạo {time}",
+    "makeWebhookUrl": "Tạo URL webhook",
+    "replaceWebhookUrl": "Tạo lại URL webhook",
+    "webhookUrlOnce": "Chỉ hiển thị một lần. Hãy sao chép ngay và đăng ký trên cổng quản trị {carrier}.",
+    "copy": "Sao chép",
+    "webhookUrlMade": "Đã tạo URL webhook {carrier}. Hãy sao chép ngay: URL chỉ hiển thị một lần.",
+    "webhookUrlCopied": "Đã sao chép URL webhook",
+    "webhookCopyFailed": "Không sao chép được. Hãy chọn URL và sao chép thủ công."
   },
   "cod": {
     "pendingCod": "COD chờ đối soát",
@@ -274,6 +313,10 @@
     "settleCodTitle": "Xác nhận chốt đối soát COD?",
     "settleCodDesc": "Đợt đối soát {ref} với số tiền thực nhận {amount} sẽ được đánh dấu hoàn tất và các đơn khớp sẽ chuyển sang trạng thái đã đối soát.",
     "removeItemTitle": "Xóa sản phẩm khỏi đơn?",
-    "removeItemDesc": "Bạn có chắc muốn gỡ dòng sản phẩm này khỏi đơn hàng đang tạo?"
+    "removeItemDesc": "Bạn có chắc muốn gỡ dòng sản phẩm này khỏi đơn hàng đang tạo?",
+    "makeWebhookTitle": "Tạo URL webhook {carrier}?",
+    "makeWebhookDesc": "OMS sẽ tạo một URL webhook bí mật cho {carrier} và chỉ hiển thị một lần. Hãy đăng ký URL này trên cổng quản trị {carrier} để cập nhật vận đơn được gửi về OMS.",
+    "replaceWebhookTitle": "Tạo lại URL webhook {carrier}?",
+    "replaceWebhookDesc": "URL webhook {carrier} hiện tại sẽ ngừng hoạt động ngay: cập nhật vận đơn từ {carrier} sẽ bị từ chối cho đến khi bạn đăng ký URL mới trên cổng quản trị {carrier}."
   }
 }

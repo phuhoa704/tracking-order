@@ -210,7 +210,7 @@ export class ProductsController {
       throw new BadRequestException('Warehouse not found');
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       const existing = await tx.inventoryLevel.upsert({
         where: { warehouseId_variantId: { warehouseId: warehouse.id, variantId } },
         update: { onHand: { increment: dto.delta } },
@@ -232,11 +232,13 @@ export class ProductsController {
       });
 
       return { ...existing, available: existing.onHand - existing.reserved };
-    }).then(async (result) => {
-      // Automatically broadcast updated stock to connected Shopee/TikTok Shop listings
-      await this.channelSync.enqueueInventoryPush(user.organizationId, undefined, variantId).catch(() => {});
-      return result;
     });
+
+    await Promise.all([
+      this.channelSync.queueStockAdjustmentBroadcast(user.organizationId, variantId),
+      this.channelSync.scheduleAutomaticStockPush(user.organizationId, [variantId]),
+    ]);
+    return result;
   }
 }
 

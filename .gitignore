@@ -7,3 +7,11 @@ dist/
 *.log
 coverage/
 .DS_Store
+.harness/work/
+.harness/wt/
+.harness/state.json
+.harness/sprint.md
+.harness/metrics.jsonl
+.harness/tools/
+.harness/test-runs/
+.claude/settings.local.json
